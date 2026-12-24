@@ -1,0 +1,140 @@
+<a id="01MAN06ZAQTHE3C2WBN6C7FG35"></a>
+
+## Compare Rust items by identity and content
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-ITEM-HASHES |
+| Status | Accepted |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Justifies | [REQ-ITEM-CHANGES](#01MAN06ZB972HFNQC4XVCT8KGG) |
+| Justifies | [REQ-UNCERTAIN-CHANGES](#01MAN06ZC8GHAHRNZH1DWM83SG) |
+
+Coverage tells us which functions a test ran. A hash tells us whether a function changed. Match each function or method by its identity in the Rust source, then compare its normalized content with the version the test ran.
+
+For example, an ordinary comment above `search` moves its lines. Its hash stays the same. Replacing `<` with `<=` in the function changes the hash and selects tests that ran `search`.
+
+Git line ranges need the original revision. Hashing whole files would also rerun tests of unrelated functions. A hash alone cannot tell two methods with identical bodies apart.
+
+---
+
+<a id="01MAN06ZB0967B2FT1T9FVXBNC"></a>
+
+## Use Git when the workspace has it
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-OPTIONAL-GIT |
+| Status | Accepted |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-WORKSPACE-CHANGES](#01MAN06ZBG5DTM75EK74RT8V5W) |
+| Justifies | [REQ-PATH-BASE](baseline.mara.md#01MAN08925C9F1M6GNRDQHDHZS) |
+
+A source archive and a checkout can contain the same Rust program. Both can supply the source and coverage Ripple needs.
+
+Use Git to narrow the list of files to compare and to report revision history in CI. A commit alone cannot identify uncommitted changes. Requiring access to the collection commit would also rule out a copied baseline in a shallow checkout.
+
+---
+
+<a id="01MAN06ZB972HFNQC4XVCT8KGG"></a>
+
+## Select tests that executed a changed item
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-ITEM-CHANGES |
+| Status | Draft |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+
+Compare each item's normalized hash with the hash recorded for the test that ran it. A change to a function's signature, attributes, or body selects its covering tests. Ignore ordinary comments, formatting, and line shifts when they leave the item's meaning unchanged.
+
+---
+
+<a id="01MAN06ZBG5DTM75EK74RT8V5W"></a>
+
+## Find changes with or without Git
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-WORKSPACE-CHANGES |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+
+Selection compares the current workspace with the baseline, including additions, edits, deletions, and both paths of a rename. In Git this includes intervening commits, staged and unstaged changes, and untracked inputs. Without Git, selection and incremental collection work from the saved input identities and content.
+
+---
+
+<a id="01MAN06ZBRWNE7Q7225458V7JV"></a>
+
+## Respect the requested nextest suite
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-TEST-SCOPE |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
+
+The eligible tests are those nextest would run for the requested packages, targets, profile, filters, and ignored-test settings. Within that set, include matches from coverage or path rules, new tests, and tests with missing or known incomplete coverage. Identify a test by package, nextest binary ID, and test name.
+
+---
+
+<a id="01MAN06ZC0V1V70D1DP820SEM9"></a>
+
+## Select tests by changed path
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-INPUT-RULES |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
+| Mitigates | [RISK-INDIRECT-INPUTS](#01MAN06ZD2595PAT8RAX52RD7Y) |
+
+A workspace rule pairs path globs with a nextest filterset. A matching change adds all eligible tests that satisfy the filterset, even when they have no coverage of that path. Rules can select a whole test binary or individual tests by name.
+
+Mara uses one rule for the host tests when a Node or browser input changes. Another selects named tests that interrupt the CLI when its Rust sources change.
+
+---
+
+<a id="01MAN06ZC8GHAHRNZH1DWM83SG"></a>
+
+## Widen the selection when a change cannot be attributed
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-UNCERTAIN-CHANGES |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Mitigates | [RISK-INDIRECT-INPUTS](#01MAN06ZD2595PAT8RAX52RD7Y) |
+
+If an item disappears or its identity is ambiguous, include all tests linked to any possible match. Widen to the affected suites when a change can alter code outside those mappings. Examples include module declarations, macros, and a line shift that changes the value of `line!()`. If Ripple cannot bound the impact, request the full eligible suite.
+
+---
+
+<a id="01MAN06ZCKEKQ5B22QH9RX7SWJ"></a>
+
+## Run the selection or explain the full run
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-RUN-PLAN |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+
+For the same inputs, `run` executes the tests that `select` names. A valid empty selection runs no tests. If the baseline is absent or incompatible, or Ripple cannot establish a safe selection, `select` reports why and `run` executes the full eligible suite. Both commands explain the reason for each selection or fallback.
+
+---
+
+<a id="01MAN06ZD2595PAT8RAX52RD7Y"></a>
+
+## A test can depend on code it never executes directly
+
+| Type | Risk |
+| --- | --- |
+| ID | RISK-INDIRECT-INPUTS |
+| Status | Accepted |
+| Kind | Operational |
+| Threatens | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+
+A build script can read a fixture, a constant can be inlined, and a browser can load WebAssembly built from Rust sources. Runtime coverage alone cannot show every dependency. Keep explicit input rules and full suites for changes that coverage cannot explain.
