@@ -1,0 +1,17 @@
+{
+  "name": "@convesoft/ripple-source",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "test": "nx run-many -t test --output-style=static",
+    "check": "nx run-many -t fmt-check lint --output-style=static",
+    "check:assumptions": "scripts/check-assumptions.sh",
+    "checks": "nx run-many -t fmt-check lint test --output-style=static && scripts/check-assumptions.sh"
+  },
+  "devDependencies": {
+    "@convesoft/nx-rust": "1.0.0-rc.7",
+    "@convesoft/zban": "1.0.0",
+    "nx": "24.0.6"
+  },
+  "packageManager": "pnpm@12.21.0"
+}

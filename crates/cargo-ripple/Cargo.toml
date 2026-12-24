@@ -1,0 +1,13 @@
+[package]
+name = "cargo-ripple"
+description = "Runs only the tests a change affects."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Published by the release workflow only, once there is one.
+publish = false
+
+[[bin]]
+name = "cargo-ripple"
+path = "src/main.rs"

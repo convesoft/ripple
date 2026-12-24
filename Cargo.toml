@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/convesoft/ripple"
+
+# Every `test` task runs its crate's tests with cargo-nextest, then its doctests (nx-rust).
+[workspace.metadata.nx]
+testRunner = "nextest"

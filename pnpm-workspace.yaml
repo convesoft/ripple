@@ -1,0 +1,9 @@
+allowBuilds:
+  nx: true
+minimumReleaseAgeExclude:
+  - "@convesoft/nx-rust@1.0.0-rc.7"
+  - "@convesoft/zban-darwin-arm64@1.0.0"
+  - "@convesoft/zban-darwin-x64@1.0.0"
+  - "@convesoft/zban-linux-arm64@1.0.0"
+  - "@convesoft/zban-linux-x64@1.0.0"
+  - "@convesoft/zban@1.0.0"

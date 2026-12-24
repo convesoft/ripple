@@ -1,0 +1,166 @@
+format_version = 1
+schema = ".mara/schema.toml"
+
+[documents]
+format_version = 1
+include = ["docs/**/*.mara.md"]
+
+[code]
+format_version = 1
+
+# Every Rust file of the crates, tests included: only comments hold markers.
+[code.languages.rust]
+include = ["crates/**/*.rs"]
+comment_prefixes = ["//", "///"]
+grammar = { version = "0.24.2", checksum = "blake3:f03b54d5fcef88042d4645c2820c4a4bedbd4edaed2e01ad85e67b325c2d7149" }
+tests = { commit = "3238eb12e14ee90dadc5549333728cc2b1ec1558", checksum = "blake3:a46bee31d5c205104d46b25e3629d2611afa554e496b21d7f033453e049ed51e" }
+
+[rules]
+programs = [".mara/rules/*.dl"]
+
+[queries.requirement-basis]
+program = ".mara/rules/invariants.dl"
+relation = "requirement_basis"
+description = "Each basis candidate of a requirement, with its type, relation, and status"
+
+[queries.relation-lifecycle]
+program = ".mara/rules/invariants.dl"
+relation = "relation_lifecycle"
+description = "Each classified link of an item, with target, both statuses, and lifecycle class"
+
+[queries.enforcement-links]
+program = ".mara/rules/grounding.dl"
+relation = "code_enforcement_links"
+description = "All @mara code links (implements, enforces, verifies) pointing to a requirement or decision"
+
+[queries.unmatched-cases]
+program = ".mara/rules/results.dl"
+relation = "unmatched_cases"
+description = "Each reported test case that fits no test in source, or several"
+inputs = ["candidate", "test_case"]
+
+[queries.verification-snapshot]
+program = ".mara/rules/changes.dl"
+relation = "verification_snapshot"
+description = "Contracts, code links, tests, decisions and waivers of one revision, to supply as the baseline of verification-changes and test-changes"
+inputs = ["snapshot_revision"]
+
+[views.grounding]
+program = ".mara/rules/grounding.dl"
+relation = "grounding"
+description = "Governing intent fences for a requirement or decision: self, ancestor REQs, parent GOALs, governing ADRs, and active RISKs"
+
+[views.file-grounding]
+program = ".mara/rules/grounding.dl"
+relation = "file_grounding"
+description = "Governing items for repo-relative paths (--input path=src/foo.rs, path=src/ or path=@paths.json)"
+inputs = ["path"]
+
+[views.enforcement-map]
+program = ".mara/rules/grounding.dl"
+relation = "enforcement_map"
+description = "Live rule-to-enforcement table for every non-retired requirement and decision"
+
+[views.affected-tests]
+program = ".mara/rules/grounding.dl"
+relation = "affected_tests"
+description = "Each file with @mara verifies for a contract linked from the input paths"
+inputs = ["path"]
+
+[views.affected-enforcement]
+program = ".mara/rules/grounding.dl"
+relation = "affected_enforcement"
+description = "Each file with @mara enforces for a contract linked from the input paths"
+inputs = ["path"]
+
+[views.affected-risks]
+program = ".mara/rules/grounding.dl"
+relation = "affected_risks"
+description = "Active risks in each affected contract's grounding, with the threatened item and any accepting decision"
+inputs = ["path"]
+
+[views.verification-gaps]
+program = ".mara/rules/grounding.dl"
+relation = "verification_gaps"
+description = "Affected accepted contracts with a required check missing or unavailable after an incomplete scan"
+inputs = ["path"]
+
+[views.change-impact]
+program = ".mara/rules/grounding.dl"
+relation = "change_impact"
+description = "Other @mara implements locations for each affected contract outside the input paths"
+inputs = ["path"]
+
+[views.test-results]
+program = ".mara/rules/results.dl"
+relation = "test_results"
+description = "Result of each test case of each test linked with @mara verifies, for one candidate"
+inputs = ["candidate", "test_case"]
+
+[views.test-execution]
+program = ".mara/rules/results.dl"
+relation = "test_execution"
+description = "Result of each test case of every test in source, linked or not, for one candidate; a row without a path names missing evidence"
+inputs = ["candidate", "test_case"]
+
+[views.verification-changes]
+program = ".mara/rules/changes.dl"
+relation = "verification_changes"
+description = "Checks, obligations and governing decisions lost or changed since an exported baseline; only a row with outcome complete establishes that nothing else was lost"
+inputs = ["baseline", "baseline_revision", "snapshot_revision"]
+
+[views.test-changes]
+program = ".mara/rules/changes.dl"
+relation = "test_changes"
+description = "Tests in source, linked or not, that are gone, fewer or possibly moved since an exported baseline; it does not say whether any test ran"
+inputs = ["baseline", "baseline_revision", "snapshot_revision"]
+
+[gates.tests-passed]
+program = ".mara/rules/results.dl"
+description = "Every test linked to the named requirements and decisions passed for one candidate; it does not say whether the tests cover them"
+subjects = ["contract"]
+conditions = ["no_linked_test", "linked_test_not_passed"]
+unavailable = ["results_unavailable", "unplaced_failure"]
+inputs = ["candidate", "test_case"]
+
+[invariants.requirement-has-basis]
+program = ".mara/rules/invariants.dl"
+relation = "requirement_without_basis"
+severity = "error"
+message = "Accepted requirement has no accepted basis: link `Contributes to` an accepted Goal, `Decomposes` or `Derives from` an accepted Requirement, `Mitigates` an accepted Risk, justify it with an accepted Decision, or keep it Draft"
+
+[invariants.requirement-enforced]
+program = ".mara/rules/invariants.dl"
+relation = "unenforced_requirement"
+severity = "error"
+message = "Accepted requirement has no automated check: add an `@mara enforces` or `@mara verifies` code marker, document the gap with an accepted Risk (`Kind: verification-gap`) + accepting Decision, or keep the requirement Draft"
+
+[invariants.structural-enforcement]
+program = ".mara/rules/invariants.dl"
+relation = "missing_structural_enforcement"
+severity = "error"
+message = "Accepted item with `Enforcement: structural` has no `@mara enforces` code marker (type, visibility boundary, lint, or CI check): add one, document the gap with an accepted Risk (`Kind: verification-gap`) + accepting Decision, or keep it Draft"
+
+[invariants.decision-enforced]
+program = ".mara/rules/invariants.dl"
+relation = "unenforced_decision"
+severity = "error"
+message = "Accepted decision with `Enforcement: behavioral` has no `@mara enforces` or `@mara verifies` code marker: add one, remove the `Enforcement` field if it is a pure scope/tradeoff decision, document a Risk (`Kind: verification-gap`) + accepting Decision, or keep it Draft"
+
+[invariants.risk-has-target]
+program = ".mara/rules/invariants.dl"
+relation = "risk_without_target"
+severity = "error"
+message = "Accepted risk threatens no accepted Goal, Requirement, or Decision: add `Threatens` to one, or keep the risk Draft"
+
+[invariants.links-to-accepted]
+program = ".mara/rules/invariants.dl"
+relation = "link_to_unaccepted"
+severity = "error"
+message = "Accepted item links through a strict relation (`Contributes to`, `Decomposes`, `Derives from`, `Threatens`, `Mitigates`, `Accepts`) to an item that is not accepted: accept the target, remove the link, or keep this item Draft"
+
+[invariants.supersedes-retired]
+program = ".mara/rules/invariants.dl"
+relation = "unretired_supersession"
+severity = "error"
+message = "Accepted or retired item supersedes an item that is not retired: retire the superseded item or remove the `Supersedes` link"

@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/nx/schemas/nx-schema.json",
+  "cacheDirectory": ".nx/cache",
+  "plugins": [
+    {
+      "plugin": "@convesoft/nx-rust",
+      "options": {
+        "locked": true
+      }
+    }
+  ],
+  "targetDefaults": {
+    "@convesoft/nx-rust:cargo": {},
+    "@convesoft/nx-rust:cargo-outputs": {},
+    "@convesoft/nx-rust:run": {},
+    "@convesoft/nx-rust:lockfile": {},
+    "@convesoft/nx-rust:release-publish": {}
+  }
+}
