@@ -1,6 +1,8 @@
 # Ripple
 
-Ripple runs only the tests a change affects, for Rust workspaces tested with [cargo-nextest](https://nexte.st). It succeeds cargo-affected for the projects of convesoft. Nothing is implemented yet: the crate `cargo-ripple` on crates.io is a placeholder.
+Ripple will run only the tests a change affects in Rust workspaces that use [cargo-nextest](https://nexte.st). It will replace cargo-affected in convesoft projects.
+
+The Rust library defines shared types for source items, tests, and build artifacts. The command and the `cargo-ripple` crate on crates.io are still placeholders.
 
 - [docs/index.mara.md](docs/index.mara.md) is the entry to the documentation, kept with [Mara](https://github.com/convesoft/mara).
 - [AGENTS.md](AGENTS.md) holds the commands and the rules for contributors and coding agents.

@@ -4,7 +4,7 @@
 
 Ripple runs only the tests a change affects, for Rust workspaces tested with cargo-nextest. It succeeds cargo-affected for the projects of convesoft and is to ship the crate `cargo-ripple` and a binary for Node that nx-rust uses. The Rust workspace is in `crates/`, Nx runs every build and check through `@convesoft/nx-rust`, `docs/` specifies the behavior with Mara and zban tracks the work in `.zban/`.
 
-Nothing is implemented yet. [Background](docs/background.mara.md) holds what Mara and nx-rust learnt from cargo-affected; it decides nothing.
+The library defines shared types for the first collection workflow. The command is still a placeholder. [Background](docs/background.mara.md) records what Mara and nx-rust learnt from cargo-affected.
 
 ## Workflow
 
@@ -32,11 +32,11 @@ Nothing is implemented yet. [Background](docs/background.mara.md) holds what Mar
 
 ## Commands
 
-Run from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`. Register every command for a skill in [t3.json](t3.json) with `/set-up-project-commands`. Durations are for the placeholder crate.
+Run from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`. Register every command for a skill in [t3.json](t3.json) with `/set-up-project-commands`. Durations are approximate.
 
 | Name | Runs | Duration | Tests run |
 | --- | --- | --- | --- |
-| `test` | The full suites of every project: `pnpm run test`. | 1 s | 1 nextest case. |
+| `test` | The full suites of every project: `pnpm run test`. | 1 s | All nextest cases and doctests. |
 | `check` | Formatting and Clippy: `pnpm run check`. | 1 s | None. |
 | `check:assumptions` | `mara project validate` and `zban check`: `pnpm run check:assumptions`. | 1 s | None. |
 

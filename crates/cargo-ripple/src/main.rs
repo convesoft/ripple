@@ -1,4 +1,4 @@
-//! `cargo ripple`: runs only the tests a change affects. Nothing is implemented yet.
+//! Placeholder for the `cargo ripple` command.
 
 use std::process::ExitCode;
 

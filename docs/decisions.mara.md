@@ -48,3 +48,27 @@ A binary alone makes the core harder to reuse. A separate library package would 
 Distribute the same Rust program in platform packages. The TypeScript API invokes it directly and reads the versioned result. The executable can also act as nextest's target runner. If the executable crashes, the Node process can report the failure.
 
 A Node-API addon would avoid a process launch but still need an executable for collection. Consider it if repeated baseline inspection accounts for a substantial share of Nx task hashing time. Start with Mara's two Linux architectures. Leave macOS and Windows support for later.
+
+---
+
+<a id="01MAN16G4B3TK037YZVDPT9KWQ"></a>
+
+## Separate identities from the results of one build
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-SHARED-IDENTITIES |
+| Status | Accepted |
+| Enforcement | Structural |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-TEST-SCOPE](selection.mara.md#01MAN06ZBRWNE7Q7225458V7JV) |
+| Justifies | [REQ-ATTRIBUTION](collection.mara.md#01MAN07Q5Q8C5GYXP0QBGJARSX) |
+| Justifies | [REQ-ITEM-CHANGES](selection.mara.md#01MAN06ZB972HFNQC4XVCT8KGG) |
+
+Source analysis, nextest discovery, and the build can produce their records independently. Join those records by value. Numeric IDs from a shared registry would depend on registration order and require all three producers to share state.
+
+- Identify a Rust item by its source path relative to the chosen root and its qualified name, including the enclosing module or implementation. Keep the content hash and source span on the observed item. Two methods can have the same body.
+- Identify a test binary by the workspace package name and the opaque binary ID from nextest. Add the test name to identify a case. Keep retries separate from the case identity.
+- Distinguish a test binary from a workspace executable, even when both have the same name. Identify the executable by package and target name. Keep the local path on the build artifact so a worktree move preserves its identity.
+
+These keys describe the Rust values shared during collection. The database and JSON formats have their own versions.
