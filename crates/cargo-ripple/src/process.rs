@@ -159,7 +159,16 @@ fn prepare() -> io::Result<()> {
 /// a background job, which the terminal stops when it reads and can stop when it writes.
 // @mara implements ADR-INTERRUPTION
 fn has_the_terminal() -> bool {
-    File::open("/dev/tty").is_ok_and(|terminal| tcgetpgrp(&terminal) == Ok(getpgrp()))
+    let own = getpgrp();
+    match File::open("/dev/tty") {
+        Ok(terminal) => tcgetpgrp(&terminal) == Ok(own),
+        // A sandbox can lack the device while a standard stream is still the terminal.
+        Err(_) => {
+            tcgetpgrp(io::stdin()) == Ok(own)
+                || tcgetpgrp(io::stdout()) == Ok(own)
+                || tcgetpgrp(io::stderr()) == Ok(own)
+        }
+    }
 }
 
 /// Fail after a signal.
