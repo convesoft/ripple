@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -92,8 +92,8 @@ esac
 PATH="$REAL_PATH" exec cargo "$@"
 "#;
 
-/// A checkout with a baseline for these options of nextest.
-fn collected(suite: &[&str]) -> Project {
+/// The files of the fixture, without Git or ignore rules.
+fn workspace() -> Project {
     let project = Project::new();
     let root = project.root();
     write(&root, "Cargo.toml", MANIFEST);
@@ -118,12 +118,19 @@ fn collected(suite: &[&str]) -> Project {
     write(&root, "schemas/table.json", "{}");
     write(&root, "broken/notes.txt", "1");
     write(&root, "shared.txt", "1");
-    write(&root, ".gitignore", "target/\n");
     write(
         &root,
         ".config/nextest.toml",
         "[profile.ci]\ndefault-filter = \"not test(writes)\"\n",
     );
+    project
+}
+
+/// A checkout with a baseline for these options of nextest.
+fn collected(suite: &[&str]) -> Project {
+    let project = workspace();
+    let root = project.root();
+    write(&root, ".gitignore", "target/\n");
     git(&root, &["init", "-q"]);
     project.commit();
 
@@ -600,4 +607,142 @@ impl Project {
             "{log}"
         );
     }
+}
+
+/// A continuous integration run restores only the baseline, so `target` has no cache mark.
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn build_outputs_are_no_change_after_only_the_baseline_was_restored() {
+    for in_git in [true, false] {
+        let mut project = workspace();
+        let root = project.root();
+        if in_git {
+            git(&root, &["init", "-q"]);
+            project.commit();
+        }
+        let output = project.run(&["collect", "--full", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let baseline = root.join(DEFAULT_PATH);
+        let content = fs::read(&baseline).unwrap();
+        fs::remove_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(baseline.parent().unwrap()).unwrap();
+        fs::write(&baseline, content).unwrap();
+
+        let select = |project: &Project, args: &[&str]| -> Json {
+            let output = project.run(&[&["select", "--json"], args].concat());
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        project.edit(LIBRARY, "{ 1 }", "{ 9 }");
+        let first = select(&project, &[]);
+        assert_eq!(first["changes"].as_array().unwrap().len(), 1, "{first}");
+        assert_eq!(first["selection"], "tests", "{first}");
+        assert!(root.join("target/debug").exists());
+        assert!(!root.join("target/CACHEDIR.TAG").exists());
+        assert_eq!(select(&project, &[]), first, "in Git: {in_git}");
+
+        // The caller can move the directory, and then `target` still holds outputs.
+        fs::create_dir(root.join("moved")).unwrap();
+        for _ in 0..2 {
+            let moved = select(&project, &["--", "--target-dir", "moved"]);
+            assert_eq!(moved, first, "in Git: {in_git}");
+        }
+        assert!(root.join("moved/debug").exists());
+        fs::remove_dir_all(root.join("moved")).unwrap();
+        // Cargo no longer names `target`, so nothing leaves out what is in it.
+        fs::remove_dir_all(root.join("target/debug")).unwrap();
+        fs::remove_file(root.join("target/.rustc_info.json")).unwrap();
+        fs::create_dir(root.join("variable")).unwrap();
+        project
+            .environment
+            .insert("CARGO_TARGET_DIR".into(), "variable".into());
+        for _ in 0..2 {
+            assert_eq!(select(&project, &[]), first, "in Git: {in_git}");
+        }
+        assert!(root.join("variable/debug").exists());
+    }
+}
+
+/// A workspace without Git, whose packages have one test each. `shared` includes `data/math.rs`.
+fn sources_in_other_directories() -> Project {
+    let project = Project::new();
+    let root = project.root();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"member\", \"shared\"]\nresolver = \"3\"\n",
+    );
+    write(&root, "other/manifest.toml", &package("member"));
+    write(
+        &root,
+        "member/src/lib.rs",
+        "#[test] fn reads() { assert_eq!(std::fs::read_to_string(\"value.txt\").unwrap(), \"1\"); }\n",
+    );
+    write(&root, "member/value.txt", "1");
+    symlink("../other/manifest.toml", root.join("member/Cargo.toml")).unwrap();
+    write(&root, "shared/Cargo.toml", &package("shared"));
+    write(
+        &root,
+        "shared/src/lib.rs",
+        "include!(\"../../data/math.rs\");\n\
+         #[test] fn adds() { assert_eq!(one(), 1); }\n\
+         #[test] fn names() { assert_eq!(include_str!(\"../../data/name.txt\"), \"1\"); }\n",
+    );
+    write(&root, "data/math.rs", "pub fn one() -> u8 { 1 }\n");
+    write(&root, "data/name.txt", "1");
+    project
+}
+
+impl Project {
+    fn collect(&self, args: &[&str]) -> Json {
+        let output = self.run(&[&["collect", "--full", "--json"], args].concat());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The changed paths and the selected tests, or null if everything runs.
+    fn selected(&self, args: &[&str]) -> (Vec<String>, Json) {
+        let output = self.run(&[&["select", "--json"], args].concat());
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        let changes = report["changes"].as_array();
+        let changes = changes.unwrap_or_else(|| panic!("{report}")).iter();
+        let paths = changes.map(|change| change["path"].as_str().unwrap().to_owned());
+        let tests = match report["tests"].is_null() {
+            true => Json::Null,
+            false => json!(names(&report)),
+        };
+        (paths.collect(), tests)
+    }
+}
+
+/// The manifest of the package is a link, so its real path lies outside the directory.
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_target_directory_never_hides_a_package_with_a_linked_manifest() {
+    let project = sources_in_other_directories();
+    let args = ["--", "--target-dir", "member"];
+    assert_eq!(project.collect(&args)["result"], "new-coverage");
+    // The build does not read this file, only the test does.
+    project.edit("member/value.txt", "1", "2");
+    let (paths, tests) = project.selected(&args);
+    assert_eq!(paths, ["member/value.txt"]);
+    assert_eq!(tests, json!(["member reads"]));
+}
+
+/// The second collection must keep what the first one recorded.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_collection_keeps_the_recorded_inputs_in_its_target_directory() {
+    let project = sources_in_other_directories();
+    // Neither the build nor a hit names this file.
+    write(&project.root(), "data/table.csv", "1");
+    let args = ["--", "--target-dir", "data"];
+    assert_eq!(project.collect(&[])["result"], "new-coverage");
+    assert_eq!(project.collect(&args)["result"], "unchanged-coverage");
+    project.edit("data/math.rs", "{ 1 }", "{ 2 }");
+    project.edit("data/table.csv", "1", "2");
+    let (paths, _) = project.selected(&args);
+    assert_eq!(paths, ["data/math.rs", "data/table.csv"]);
 }

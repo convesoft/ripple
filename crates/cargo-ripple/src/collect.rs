@@ -20,7 +20,7 @@ use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
-use crate::items::workspace::{PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
+use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
 use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
@@ -391,12 +391,19 @@ fn replace(
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
     let own = BaselineFiles::of(file).map_err(Stop::Store)?;
+    let mut outputs = Outputs::of(&workspace.output_directories);
+    // What the previous baseline lists there is no output.
+    // @mara implements ADR-COLLECTION-INPUTS
+    if let Some(previous) = previous.filter(|previous| previous.path_base == base.workspace) {
+        let inputs = previous.inputs.keys();
+        outputs.keep(inputs.map(|path| base.root.join(path.as_path())));
+    }
     // @mara implements ADR-COLLECTION-INPUTS
     let require_clean = |except: Option<&Path>| {
         if checkout.is_none() {
             return Ok(());
         }
-        let mut paths = uncommitted(&base.root).map_err(Stop::Checkout)?;
+        let mut paths = uncommitted(&base.root, &outputs).map_err(Stop::Checkout)?;
         paths.retain(|path| Some(path.as_path()) != except && !own.contains(&base.root.join(path)));
         match paths.is_empty() {
             true => Ok(()),
@@ -432,7 +439,8 @@ fn replace(
     })
     .map_err(Stop::Setup)?;
     let capture = |known| {
-        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known, Some(&own));
+        let root = &workspace.root;
+        let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
         snapshot.map_err(Stop::Checkout)
     };
     let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);

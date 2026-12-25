@@ -1,6 +1,6 @@
 //! Finds the baseline, compares the workspace with it, and decides which tests to run. `select`
-//! reports the decision, and `collect --diff` refreshes what it names. Nothing here writes to the
-//! baseline or prints.
+//! reports the decision, `run` carries it out, and `collect --diff` refreshes what it names. Nothing
+//! here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ pub struct Decision<'a> {
     pub identity: Option<Identity>,
     /// Every changed path. `None` unless the inputs were compared.
     pub changes: Option<Changes<'a>>,
+    /// Every test in [`Answer::Tests`] is eligible in it. `None` if no test was listed.
+    pub suite: Option<TestSuite>,
     pub answer: Result<Answer<'a>, Stop>,
 }
 
@@ -81,6 +83,7 @@ pub fn decide<T>(
         file,
         identity,
         changes: None,
+        suite: None,
         answer,
     };
     let place = Place::find(nextest, path)?;
@@ -107,7 +110,8 @@ pub fn decide<T>(
         }
         Err(stop) => return Ok(then(without_changes(file, identity, Err(stop)))),
     };
-    let (effects, answer) = compared.select(&baseline, Judged::Eligible, &mut None, || {
+    let mut suite = None;
+    let (effects, answer) = compared.select(&baseline, Judged::Eligible, &mut suite, || {
         list(nextest).map_err(Stop::Discovery)
     });
     let effects = effects.into_iter();
@@ -116,12 +120,13 @@ pub fn decide<T>(
         file,
         identity,
         changes: Some(changes.collect()),
+        suite,
         answer,
     }))
 }
 
 /// Build the tests that `nextest` requests and list them.
-fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
+pub(crate) fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
     // Unsorted, the caller's filters would count as part of the build and of each rule.
     let request = nextest.for_listing().map_err(DiscoveryError::Unsupported)?;
     request.discover()
@@ -171,7 +176,8 @@ impl Compared {
             inputs: baseline.inputs.clone(),
             baseline_files: BTreeSet::new(),
         };
-        let now = WorkspaceSnapshot::capture(&fit.workspace.root, Some(&before), Some(&own));
+        let (root, outputs) = (&fit.workspace.root, &fit.workspace.output_directories);
+        let now = WorkspaceSnapshot::capture(root, Some(&before), Some(&own), outputs);
         let now = now.map_err(|error| Stop::Unknown(FitError::Checkout(error)))?;
         let changes = before.changes_to(&now).map_err(Stop::Moved)?;
         let explained = fit.workspace.configuration.explained(changes.keys());

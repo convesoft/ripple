@@ -978,10 +978,10 @@ fn the_executable_bit_of_a_declared_file_counts() {
     // Cargo reads this file too, and the declaration still wins.
     assert!(paths(&[".cargo/config.toml"]).is_disjoint(&current.files));
     let root = project.base.join("ws");
-    let before = WorkspaceSnapshot::capture(&root, None, None).unwrap();
+    let before = WorkspaceSnapshot::capture(&root, None, None, &[]).unwrap();
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(root.join("tools/schema"), executable).unwrap();
-    let after = WorkspaceSnapshot::capture(&root, None, None).unwrap();
+    let after = WorkspaceSnapshot::capture(&root, None, None, &[]).unwrap();
 
     let nextest = request(&project);
     let workspace = Workspace::read(&nextest).unwrap();
