@@ -334,3 +334,54 @@ A collection that runs no test is refused with `no-tests`, whether a baseline ex
 If Ripple cannot write the result of a successful collection, it exits with 1 and says on standard error that the new baseline was published and where. This is the one error after which the baseline is new.
 
 The options after `--` are those of `cargo nextest run`. Ripple passes each to the build, the listing, or the run that takes it. An option that it does not know is an error, because the build could differ from the one that the user asked for. An option without its value, or a second value for an option that takes one, is an invalid request for `collect` and `status`. Ripple checks this before it reads a workspace.
+
+---
+
+<a id="01MAPPBZ8FS9AJPVB1PTZ1TCVB"></a>
+
+## Answer a selection with the tests or with the reason for the full suite
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-SELECT-REPORT |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-SELECTION-REPORT](#01MAN08ZAK65TW097YNKWT505E) |
+| Justifies | [REQ-RUN-PLAN](selection.mara.md#01MAN06ZCKEKQ5B22QH9RX7SWJ) |
+| Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+
+`cargo ripple select` takes `--baseline <path>` and the options for nextest after `--`, as `status` does. The field `selection` of its report is `tests` or `full-suite`.
+
+With `tests`, the outcome is `success`. `tests` lists every selected test with its `package`, `binary`, `test`, and `reasons`. An empty list means that successful discovery found no affected test. The list can also hold every eligible test.
+
+With `full-suite`, the outcome is `no-safe-selection`, the exit status is 4, and `tests` is absent. The caller runs the suite that it requested. `cause` holds one of these codes.
+
+| Cause | Meaning |
+| --- | --- |
+| `missing-baseline` | No file exists. |
+| `incompatible-baseline` | The path base or an input differs. `reasons` names each, as in `status`. |
+| `other-format` | Another version of Ripple wrote the file. |
+| `unbounded-change` | A changed path has the effect `unbounded`. |
+
+A full-suite answer costs no build, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects.
+
+Whenever a baseline was read, the report holds its `baseline` file and `identity`. Whenever the inputs were compared, `changes` lists every changed path.
+
+| Field | Content |
+| --- | --- |
+| `path` | The path from the reported root. |
+| `change` | `added`, `removed`, or `modified`. A rename appears as one of each. |
+| `effect` | `harmless`, `tests`, `packages`, or `unbounded`. |
+| `causes` | Why the effect is wider than `tests`, as stable codes. |
+| `packages` | For `packages`, the names of the packages whose tests the change selects. |
+| `covering_tests` | The number of stored tests with hits in the path. |
+| `programs` | The programs that those tests ran, as `status` names them. |
+
+A caller that knows more than Ripple can use `changes` to run less than the full suite after status 4. It then takes the responsibility for the paths that Ripple could not bound.
+
+Each reason of a test holds its `reason` code. It also holds the `path` and the `items` of a changed function, the `rule` and `paths` of a path rule, the `gaps` of a coverage gap, or the `path` and `cause` of an uncertain change.
+
+- Listing the eligible tests in a full-suite answer would need a build to say that everything runs.
+- Status 0 with a flag for the full suite would let a caller that reads only `tests` run nothing.

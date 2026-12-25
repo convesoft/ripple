@@ -151,3 +151,55 @@ For the same inputs, `run` executes the tests that `select` names. A valid empty
 | Threatens | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 A build script can read a fixture, a constant can be inlined, and a browser can load WebAssembly built from Rust sources. Runtime coverage alone cannot show every dependency. Keep explicit input rules and full suites for changes that coverage cannot explain.
+
+---
+
+<a id="01MAPPBZ8F4CDDH67B12DZZ5MC"></a>
+
+## Give each changed path one effect, then judge each eligible test
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-CHANGE-EFFECTS |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Justifies | [REQ-ITEM-CHANGES](#01MAN06ZB972HFNQC4XVCT8KGG) |
+| Justifies | [REQ-UNCERTAIN-CHANGES](#01MAN06ZC8GHAHRNZH1DWM83SG) |
+| Justifies | [REQ-TEST-SCOPE](#01MAN06ZBRWNE7Q7225458V7JV) |
+| Justifies | [REQ-RUN-PLAN](#01MAN06ZCKEKQ5B22QH9RX7SWJ) |
+
+A selection takes two steps, and one function owns both. `select` prints its answer, `run` executes it, and `collect --diff` collects it.
+
+The first step needs no build. Compare the current inputs with those of the refresh point and give each changed path the widest effect that applies.
+
+| Effect | When | Tests |
+| --- | --- | --- |
+| `harmless` | Only comments or formatting of a Rust file differ. Or the context read the file, as it reads a manifest or the lockfile, and its input matches. | None |
+| `tests` | A function differs, a file with hits outside every function differs, or unchanged code moved and can observe its position. | Those that recorded the function or the file |
+| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package. | Every eligible test of that package and of the local packages that depend on it |
+| `unbounded` | The same, and the path lies in no local package. | The full eligible suite |
+
+A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
+
+A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains the paths it matches. A rule with the filterset `none()` therefore declares that its paths affect no test. A package depends on another through its normal, development, and build dependencies, directly or not.
+
+The second step needs the eligible tests, so Ripple builds and lists them only if no path is `unbounded`. Each eligible test gets every reason that applies. A test without a reason is left out.
+
+| Reason | Meaning |
+| --- | --- |
+| `changed-item` | The test recorded a function that differs. |
+| `changed-file` | The test has hits in a changed file that name no function. |
+| `uncertain-change` | The test belongs to a package that a change can reach. `cause` says why. |
+| `path-rule` | A rule matches a changed path, and its filterset matches the test. |
+| `new-test` | The baseline has no evidence for the test. |
+| `coverage-gap` | The test's coverage is incomplete or missing. |
+
+Only eligible tests are judged, so the plan holds no test that the build lacks or the request excludes. A stored test that is absent or excluded now gets no verdict and stays in the baseline.
+
+The package of a path is the local package whose directory is nearest above it. This misses a file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
+
+- A selector that collects tests path by path spreads the reasons of one test over several passes. Nothing then shows that every eligible test was considered.
+- Treating an unexplained path as harmless loses the tests of a fixture that only a build script reads.
+- Widening to the package of the path alone, as nx-rust does today, misses a dependent crate that inlines the changed code.
