@@ -37,6 +37,10 @@ pub struct Workspace {
     pub default_members: BTreeSet<String>,
     /// By manifest.
     members: BTreeMap<PathBuf, Member>,
+    /// The directories that hold the build outputs of the request, for [`WorkspaceSnapshot`].
+    ///
+    /// [`WorkspaceSnapshot`]: crate::items::workspace::WorkspaceSnapshot
+    pub output_directories: Vec<PathBuf>,
     pub configuration: Configuration,
 }
 
@@ -101,6 +105,7 @@ impl Workspace {
             .iter()
             .filter(|package| metadata.workspace_default_members.contains(&package.id));
         Ok(Self {
+            output_directories: metadata.output_directories(nextest)?,
             default_members: default_members
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
@@ -196,6 +201,37 @@ impl Metadata {
             });
         }
         serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)
+    }
+
+    /// The target directory that Cargo reports, and the one that `--target-dir` names. Cargo does
+    /// not report the second, and an instrumented build still uses the first.
+    ///
+    /// Each path starts at the canonical workspace root if it lies below the root. No other link is
+    /// followed, since one could lead to sources. A directory that holds a package of the workspace
+    /// holds sources, so the result does not name it. The manifest can be a link, so its real path
+    /// does not tell where the package lies.
+    // @mara implements REQ-WORKSPACE-CHANGES
+    fn output_directories(&self, nextest: &Nextest) -> Result<Vec<PathBuf>, ConfigError> {
+        let root = canonical(&self.workspace_root)?;
+        let mut packages = Vec::new();
+        for manifest in self.packages.iter().map(|package| &package.manifest_path) {
+            packages.push(canonical(manifest)?);
+            packages.push(canonical(manifest.parent().unwrap_or(manifest))?);
+        }
+        let requested = nextest.option_values("--target-dir").pop();
+        let requested = requested.map(|path| nextest.working_directory.join(path));
+        let directories = [Some(self.target_directory.clone()), requested];
+        let directories = directories.into_iter().flatten().filter_map(|directory| {
+            let directory = match directory.strip_prefix(&self.workspace_root) {
+                Ok(below) => root.join(below),
+                Err(_) => directory,
+            };
+            without_parents(&directory)
+        });
+        Ok(directories
+            .filter(|directory| !root.starts_with(directory))
+            .filter(|directory| !packages.iter().any(|path| path.starts_with(directory)))
+            .collect())
     }
 
     fn members(&self) -> BTreeMap<PathBuf, Member> {
@@ -541,6 +577,8 @@ impl std::error::Error for RuleError {
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
+    /// As configured, so it can hold `..`.
+    target_directory: PathBuf,
     /// Package IDs.
     workspace_default_members: Vec<String>,
     metadata: Value,
@@ -576,6 +614,23 @@ fn canonical(path: &Path) -> Result<PathBuf, ConfigError> {
         path: path.into(),
         source,
     })
+}
+
+/// Resolve `.` and `..`. `None` if `..` follows a link, since the system then goes to the parent of
+/// what the link names.
+fn without_parents(path: &Path) -> Option<PathBuf> {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if result.is_symlink() => return None,
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other),
+        }
+    }
+    Some(result)
 }
 
 /// Resolve `.` and `..` as Cargo does, without looking at symbolic links.

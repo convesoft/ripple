@@ -356,7 +356,7 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
     ] {
         let (first, second) = (tree(in_git), tree(in_git));
         let workspace = |tree: &TempDir| tree.path().join("tools");
-        let collected = WorkspaceSnapshot::capture(&workspace(&first), None, None).unwrap();
+        let collected = WorkspaceSnapshot::capture(&workspace(&first), None, None, &[]).unwrap();
         assert_eq!(collected.workspace, Path::new(path_base));
         let mut original = baseline('a');
         original.path_base = collected.workspace;
@@ -377,7 +377,7 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
             baseline_files: BTreeSet::new(),
         };
         let changes = |workspace: &Path| {
-            let current = WorkspaceSnapshot::capture(workspace, None, None).unwrap();
+            let current = WorkspaceSnapshot::capture(workspace, None, None, &[]).unwrap();
             let changes = stored.changes_to(&current)?;
             Ok::<_, PathBaseMismatch>(changes.into_keys().collect::<Vec<_>>())
         };
@@ -412,7 +412,8 @@ fn a_baseline_inside_the_tree_is_not_an_input() {
             let (first, second) = (new_tree(), new_tree());
             let file = first.path().join(place);
             let files = BaselineFiles::of(&file).unwrap();
-            let collected = WorkspaceSnapshot::capture(first.path(), None, Some(&files)).unwrap();
+            let collected =
+                WorkspaceSnapshot::capture(first.path(), None, Some(&files), &[]).unwrap();
             let mut original = baseline('a');
             original.path_base = collected.workspace;
             original.inputs = collected.inputs;
@@ -441,7 +442,8 @@ fn a_baseline_inside_the_tree_is_not_an_input() {
             };
             let changes = |stored: &WorkspaceSnapshot| {
                 let files = BaselineFiles::of(&copy).unwrap();
-                let current = WorkspaceSnapshot::capture(root, Some(stored), Some(&files)).unwrap();
+                let current =
+                    WorkspaceSnapshot::capture(root, Some(stored), Some(&files), &[]).unwrap();
                 let changes = stored.changes_to(&current).unwrap();
                 changes.into_keys().collect::<Vec<_>>()
             };
@@ -468,7 +470,7 @@ fn a_path_that_only_resembles_or_reaches_the_baseline_is_an_input() {
     let write = |name: &str| fs::write(root.join(name), name).unwrap();
     let inputs = |baseline: &str| {
         let files = BaselineFiles::of(&root.join(baseline)).unwrap();
-        let snapshot = WorkspaceSnapshot::capture(&root, None, Some(&files)).unwrap();
+        let snapshot = WorkspaceSnapshot::capture(&root, None, Some(&files), &[]).unwrap();
         let names = snapshot.inputs.into_keys();
         let names = names.map(|path| path.as_path().to_str().unwrap().to_owned());
         names.collect::<BTreeSet<_>>()

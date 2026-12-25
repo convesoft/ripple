@@ -65,6 +65,8 @@ Compare the current workspace with the inputs at the last successful refresh. In
 
 The baseline in use is no input, wherever it lies and even if Git tracks it. The same holds for its lock file, its temporary file, and the files that SQLite names after it. If a stored baseline lists such a path as an input, the comparison ignores it.
 
+What lies in the target directory of the request is no input either, whether or not the directory has a cache mark or an ignore rule. This covers the directory that Cargo reports and the one that `--target-dir` names. A file there still counts if Git tracks it or the stored baseline lists it. Ripple recognizes the directory by its exact path and follows no link below the workspace root to find it. If a package of the workspace lies in it, even one whose manifest is a link, only a cache mark or an ignore rule leaves its files out.
+
 A change handled by a successful refresh cannot widen later selections unless that input changes again. Retained coverage from an older revision does not move the comparison point back.
 
 ---

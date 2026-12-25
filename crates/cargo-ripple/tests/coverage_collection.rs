@@ -737,7 +737,7 @@ fn an_unusable_profile_costs_only_its_own_hits() {
     for (test, result) in &collection.tests {
         assert_eq!(result.passed, *test != failing, "{test}");
     }
-    let snapshot = WorkspaceSnapshot::capture(&built.root, None, None).unwrap();
+    let snapshot = WorkspaceSnapshot::capture(&built.root, None, None, &[]).unwrap();
     let outcome = |name: &str| {
         let [attempt] = &collection.tests[&test("calls", name)].attempts[..] else {
             panic!("one attempt")

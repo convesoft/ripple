@@ -7,8 +7,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use cargo_ripple::config::Workspace;
 use cargo_ripple::items::workspace::{InputChange, SnapshotError, WorkspaceSnapshot};
 use cargo_ripple::items::{ItemId, SourcePath};
+use cargo_ripple::nextest::Nextest;
 use tempfile::TempDir;
 
 mod common;
@@ -101,7 +103,7 @@ const EXPECTED: &[&str] = &[
 ];
 
 fn capture(workspace: &Path) -> WorkspaceSnapshot {
-    WorkspaceSnapshot::capture(workspace, None, None).unwrap()
+    WorkspaceSnapshot::capture(workspace, None, None, &[]).unwrap()
 }
 
 // @mara verifies REQ-WORKSPACE-CHANGES
@@ -178,11 +180,11 @@ fn a_snapshot_applies_to_a_shallow_clone_and_an_unpacked_copy() {
     assert_eq!(describe(&changes, ""), expected);
 
     fs::remove_dir_all(clone.join(".git")).unwrap();
-    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None).unwrap();
+    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None, &[]).unwrap();
     let changes = before.changes_to(&after).unwrap();
     assert_eq!(describe(&changes, ""), expected);
     write(&clone, "debug.log", "2");
-    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None).unwrap();
+    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None, &[]).unwrap();
     let changes = before.changes_to(&after).unwrap();
     assert!(describe(&changes, "").contains(&"modified debug.log".into()));
 }
@@ -493,13 +495,91 @@ fn a_cache_marker_that_is_a_pipe_does_not_block() {
 #[test]
 fn a_broken_checkout_and_a_missing_workspace_are_errors() {
     let scratch = TempDir::new().unwrap();
-    let missing = WorkspaceSnapshot::capture(scratch.path(), None, None);
+    let missing = WorkspaceSnapshot::capture(scratch.path(), None, None, &[]);
     assert!(matches!(missing, Err(SnapshotError::Io { .. })));
     populate(scratch.path());
     write(scratch.path(), ".git", "gitdir: nowhere\n");
-    let broken = WorkspaceSnapshot::capture(scratch.path(), None, None);
+    let broken = WorkspaceSnapshot::capture(scratch.path(), None, None, &[]);
     assert!(
         matches!(broken, Err(SnapshotError::Git { .. })),
         "{broken:?}"
     );
+}
+
+/// The inputs of a request with these options, by the directories that `Workspace` found for it.
+fn requested(directory: &Path, options: &[&str]) -> WorkspaceSnapshot {
+    let request = Nextest {
+        working_directory: directory.into(),
+        environment: BTreeMap::from([("CARGO_TARGET_DIR".into(), None)]),
+        common_args: options.iter().map(Into::into).collect(),
+        filter_args: vec![],
+    };
+    let workspace = Workspace::read(&request).unwrap();
+    WorkspaceSnapshot::capture(&workspace.root, None, None, &workspace.output_directories).unwrap()
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn only_the_exact_target_directory_is_left_out() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().canonicalize().unwrap();
+    let root = base.join("ws");
+    let package = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    let manifest = package("app") + "\n[workspace]\nmembers = [\"crates/member\"]\n";
+    write(&root, "Cargo.toml", &manifest);
+    write(&root, "crates/member/Cargo.toml", &package("member"));
+    write(&root, "crates/member/src/lib.rs", "");
+    for path in [
+        "src/lib.rs",
+        "target/a",
+        "target-b/a",
+        "nested/target/a",
+        "out/a",
+    ] {
+        write(&root, path, "");
+    }
+    symlink("src", root.join("link")).unwrap();
+    symlink("ws", base.join("alias")).unwrap();
+    let is_input = |options: &[&str], path: &str| has(&requested(&root, options), path);
+
+    assert!(!is_input(&[], "target/a"));
+    for path in ["target-b/a", "nested/target/a", "out/a", "src/lib.rs"] {
+        assert!(is_input(&[], path), "{path}");
+    }
+    let setting = "--config=build.target-dir=\"nested/../out\"";
+    assert!(!is_input(&[setting], "out/a"));
+    assert!(is_input(&[setting], "target/a"));
+    assert!(!is_input(&["--target-dir", "nested/../out"], "out/a"));
+    // The workspace can be named through a link.
+    let manifest = base.join("alias/Cargo.toml");
+    let manifest = ["--manifest-path", manifest.to_str().unwrap()];
+    assert!(!is_input(&manifest, "target/a"));
+
+    // None of these may hide a source.
+    for directory in [".", "..", "link", "link/../src", "src/.."] {
+        let options = ["--target-dir", directory];
+        assert!(is_input(&options, "src/lib.rs"), "{directory}");
+        assert!(is_input(&options, "link"), "{directory}");
+    }
+
+    for directory in ["crates", "crates/member"] {
+        let options = ["--target-dir", directory];
+        assert!(
+            is_input(&options, "crates/member/src/lib.rs"),
+            "{directory}"
+        );
+    }
+
+    // Git tracks one file in the directory, so that one stays an input.
+    git(&root, &["init", "-q"]);
+    write(&root, "target/tracked", "");
+    git(&root, &["add", "target/tracked"]);
+    assert!(is_input(&[], "target/tracked"));
+    assert!(!is_input(&[], "target/a"));
+
+    // A link in place of the directory is an input, and what it names is no output directory.
+    fs::remove_dir_all(root.join("target")).unwrap();
+    symlink("out", root.join("target")).unwrap();
+    assert!(is_input(&[], "target"));
+    assert!(is_input(&[], "out/a"));
 }
