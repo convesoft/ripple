@@ -385,7 +385,31 @@ impl Request<'_> {
         if !names.is_empty() {
             sources.insert("--features".into(), json!(names));
         }
+        // The old resolver applies these to the package of the request's own manifest, even if the
+        // request names other packages.
+        if !sources.is_empty() {
+            sources.insert(
+                "directory".into(),
+                text_of(self.directory().as_os_str()).into(),
+            );
+        }
         self.text_or(sources, "default")
+    }
+
+    /// Where the manifest that Cargo starts from lies, as seen from the reported root.
+    fn directory(&self) -> PathBuf {
+        let start = &self.nextest.working_directory;
+        let given = self.nextest.option_values("--manifest-path").pop();
+        let directory = match given {
+            Some(path) => start.join(path).parent().map(real),
+            None => {
+                let start = real(start);
+                let mut above = start.ancestors();
+                let found = above.find(|directory| directory.join("Cargo.toml").exists());
+                found.map(Path::to_owned)
+            }
+        };
+        relative(self.root, &directory.unwrap_or_else(|| real(start)))
     }
 
     /// Which `target` tables apply takes a compiler call to decide, so name them all.

@@ -823,6 +823,29 @@ fn the_packages_built_together_are_an_input() {
     );
 }
 
+/// With the old resolver, feature options apply to the package of the current directory.
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_directory_counts_only_beside_feature_options() {
+    let project = Project::new();
+    members(&project);
+    let context = |directory: &str, args: &[&str]| {
+        let directory = project.root().join(directory);
+        project.context(&directory, &[&["--package", "shared"], args].concat())
+    };
+    assert_eq!(context("a", &[]), context("shared", &[]));
+    let features = ["--features", "loud"];
+    let shared = context("shared", &features);
+    let differences = context("a", &features).differences(&shared);
+    let names = differences.iter().map(|found| &found.input);
+    assert!(names.eq([&InputName::Features]), "{differences:?}");
+    // Cargo finds the manifest above, and an option names the same one.
+    assert_eq!(context("shared/src", &features), shared);
+    let manifest = [&features[..], &["--manifest-path", "../shared/Cargo.toml"]].concat();
+    assert_eq!(context("a", &manifest), shared);
+}
+
 // @mara verifies REQ-CONTEXT
 // @mara verifies ADR-CONTEXT-INPUTS
 #[test]

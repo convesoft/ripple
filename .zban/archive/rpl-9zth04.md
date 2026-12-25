@@ -52,3 +52,34 @@ Limits:
 
 - The search of the whole workspace uses `--all-targets`. If a target does not build, for example a benchmark that needs a nightly compiler, the refresh fails and removes nothing.
 - A new, renamed, or deleted test file affects its whole package and the packages that depend on it. This is the selection rule of ADR-CHANGE-EFFECTS.
+
+## Follow-up: review findings of PR 31
+
+Two reviews found that a refresh could delete the coverage of a live test. The search of the whole workspace was meant to prove that an absent test is gone, but it does not prove that. This replaces the rule described above.
+
+- Only a compatible baseline can lose a test. Its context equals the current one, so the request builds the same packages, targets, and features. The complete inventory of that request must then lack the test.
+- With an incompatible baseline, an absent test counts as hidden. The refresh stops with `hidden-tests` and stores nothing. This also holds for a test that was deleted, until the options and manifests agree again or `collect --full` runs.
+- The listing with `--workspace --all-targets` is gone. A target that does not build no longer fails a refresh that does not request it.
+- `collect --diff` reports a baseline without read permission as `unreadable-baseline`. `collect --full` still reports `storage-failed`.
+- A decision builds the set of judged tests once instead of copying the suite. The plan puts each test into one of four sets in one pass.
+
+The context inputs that establish the scope:
+
+- `packages` holds `--package`, `--exclude`, and `--workspace` as given, or the default members with their versions.
+- `options` holds `--lib`, `--bin`, `--test`, `--all-targets`, and the other target options, and every option that Ripple does not read by name.
+- `features` holds the three feature options. It now also holds the directory of the current manifest if one of them is given. The old resolver applies the options to that package, even if `--package` names another one. Without it, a refresh from another directory removed a live test although the contexts were equal.
+- `manifests` and `lockfile` give these options their meaning. `target`, `toolchain`, `compiler-flags`, `cargo-profile`, and `cargo-configuration` cover the other sources of `cfg`.
+
+Proof: `cargo nextest run -p cargo-ripple --test diff_collection` passes 20 cases against the built binary. These failed at the merged head before the fix:
+
+- `a_package_that_a_new_version_excludes_keeps_its_coverage`
+- `a_target_that_cargo_does_not_test_by_default_keeps_its_coverage`
+- `a_test_that_a_feature_of_another_package_disables_keeps_its_coverage`
+- `a_refresh_refuses_a_baseline_without_read_permission`
+- `an_incompatible_baseline_collects_in_full_and_names_the_inputs`, with a deleted test
+
+`a_test_behind_a_feature_of_the_current_package_keeps_its_coverage` fails without the directory in `features`. `pnpm run checks` passes.
+
+Ruled out: a wider listing of the workspace to confirm removals. Package specifications, `test = false`, and feature unification each hide a live test from it.
+
+Limit: a build script can set a `cfg` from an environment variable that the workspace does not declare. The context does not record that variable, so a test behind the `cfg` looks deleted. ADR-CONTEXT-INPUTS asks the user to declare it.

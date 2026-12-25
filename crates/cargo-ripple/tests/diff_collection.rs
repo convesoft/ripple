@@ -739,6 +739,33 @@ fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
     assert_eq!(names(&report["hidden"]), EVERY[2..]);
 }
 
+/// The old resolver applies `--features` to the package of the current manifest, even if the request
+/// names another package.
+// @mara verifies REQ-DIFF-COLLECTION
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_test_behind_a_feature_of_the_current_package_keeps_its_coverage() {
+    let project = workspace(true);
+    project.edit("Cargo.toml", "resolver = \"3\"", "resolver = \"1\"");
+    for package in ["store", "app"] {
+        let features = "[features]\nloud = []\n\n[dependencies]";
+        let manifest = format!("crates/{package}/Cargo.toml");
+        project.edit(&manifest, "[dependencies]", features);
+    }
+    project.edit(DATA, "#[test]", "#[cfg(feature = \"loud\")] #[test]");
+    let request = |manifest| {
+        let options = ["--package", "store", "--features", "loud"];
+        [&options[..], &["--manifest-path", manifest]].concat()
+    };
+    let store = request("crates/store/Cargo.toml");
+    let full = project.run(&[&["collect", "--full", "--"][..], &store].concat());
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    assert_eq!(project.ran(), EVERY[2..]);
+    let report = project.refused(&request("crates/app/Cargo.toml"), "hidden-tests");
+    assert_eq!(names(&report["hidden"]), ["store::data reads"]);
+    assert_eq!(report["reasons"][0]["input"], "features");
+}
+
 /// A refresh can leave no test to run and none to keep.
 // @mara verifies REQ-DIFF-COLLECTION
 #[test]
