@@ -43,7 +43,7 @@ Use Git to narrow the list of files to compare and to report revision history in
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-ITEM-CHANGES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
 
 Compare each item's normalized hash with the hash recorded for the test that ran it. A change to a function's signature, attributes, or body selects its covering tests. Ignore ordinary comments, formatting, and line shifts when they leave the item's meaning unchanged.
@@ -57,7 +57,7 @@ Compare each item's normalized hash with the hash recorded for the test that ran
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-WORKSPACE-CHANGES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 
@@ -76,7 +76,7 @@ A change handled by a successful refresh cannot widen later selections unless th
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-TEST-SCOPE |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
 | Mitigates | [RISK-PROFILE-OVERRIDE](background.mara.md#01MAP10F2WXG4H8WCEKT6PSHJD) |
@@ -119,7 +119,7 @@ Mara uses one rule for the host tests when a Node or browser input changes. Anot
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-UNCERTAIN-CHANGES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-INDIRECT-INPUTS](#01MAN06ZD2595PAT8RAX52RD7Y) |
 
@@ -163,7 +163,7 @@ A build script can read a fixture, a constant can be inlined, and a browser can 
 | Type | Decision |
 | --- | --- |
 | ID | ADR-CHANGE-EFFECTS |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
