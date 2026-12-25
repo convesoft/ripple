@@ -9,7 +9,7 @@ closed_at: 2026-12-25T08:37:08Z
 
 Compare a source snapshot with the working tree. A new line above a function can shift its coverage ranges without changing the function. Identical method bodies can also belong to different types.
 
-See [ADR-ITEM-HASHES, ADR-OPTIONAL-GIT, REQ-ITEM-CHANGES, REQ-WORKSPACE-CHANGES, REQ-UNCERTAIN-CHANGES](../docs/selection.mara.md), [REQ-PATH-BASE](../docs/baseline.mara.md).
+See [ADR-ITEM-HASHES, ADR-OPTIONAL-GIT, REQ-ITEM-CHANGES, REQ-WORKSPACE-CHANGES, REQ-UNCERTAIN-CHANGES](../../docs/selection.mara.md), [REQ-PATH-BASE](../../docs/baseline.mara.md).
 
 - [x] Match functions and methods by identity. Compare normalized hashes and report changed, removed, new, and ambiguous items.
 - [x] Exercise signature, attribute, and body changes, a moved function, a comment, duplicate bodies, a macro, and a position-sensitive input.
@@ -44,3 +44,5 @@ Proof: `pnpm run checks` passed with 22 tests, 16 of them new. A disposable prob
 
 - Token hashing without a syntax tree. It cannot tell a trailing comma in a call from a one-element tuple.
 - Git line ranges, as ADR-ITEM-HASHES explains.
+
+Compared `55ab5f4` with the implementation commit `e0c7ad3` in Mara. Both views were complete and reported no lost test or verification link.
