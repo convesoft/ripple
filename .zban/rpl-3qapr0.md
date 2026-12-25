@@ -20,3 +20,5 @@ See [ADR-EXPLICIT-COLLECTION, REQ-FULL-COLLECTION, REQ-COLLECTION-RESULTS](../do
 ## Shared contracts
 
 Build a `baseline::Baseline` from the workspace snapshot and `TestCoverage::of`. Publish it against the identity read before the build ([ADR-EVIDENCE-IDENTITY](../docs/baseline.mara.md)).
+
+Return a `report::Report` and list `collect` and the `child-coverage` feature in `capabilities` ([ADR-RESULT-OUTCOME, ADR-BUILD-IDENTIFIER](../docs/interface.mara.md)).
