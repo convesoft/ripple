@@ -1,0 +1,589 @@
+//! Normalized functions and methods of one Rust file.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use proc_macro2::{Delimiter, Group, Ident, Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
+use sha2::{Digest, Sha256};
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Attribute, Block, ImplItem, Item, Meta, Signature, Token, TraitItem};
+
+use super::{ItemHash, ItemId, SourceItem, SourcePath};
+
+/// One Rust file. A file that does not parse keeps its content digest, so an edit still shows.
+#[derive(Clone, Debug)]
+pub struct RustSource {
+    pub path: SourcePath,
+    /// A digest of the raw bytes.
+    pub content: ItemHash,
+    /// The parser's message when the functions are unknown.
+    pub items: Result<RustItems, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RustItems {
+    /// In source order. Several entries can share an [`ItemId`], for example under opposite `cfg`s.
+    pub functions: Vec<Function>,
+    /// A digest of everything outside `functions`: types, constants, imports, module
+    /// declarations, macros, `impl` headers, and required trait methods.
+    pub outside: ItemHash,
+    pub outside_positions: Positions,
+}
+
+/// A function or method with a body. Functions nested in the body belong to it.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub item: SourceItem,
+    /// Carries an attribute named `test`, such as `#[test]` or `#[tokio::test]`.
+    pub is_test: bool,
+    pub reach: BTreeSet<Reach>,
+    pub positions: Positions,
+    /// How many macro definitions precede a function that invokes macros. Textual macro scope
+    /// depends on source order, so moving the function past a definition can change its meaning.
+    pub macro_scope: Option<usize>,
+}
+
+/// Why an edit to a function can affect code that never executes it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Reach {
+    /// A `const fn` or a procedural macro can run during compilation.
+    CompileTime,
+    /// An attribute macro on the function or around it can generate other code.
+    AttributeMacro,
+    /// The body holds an `impl`, a macro, or an `extern` block, which can apply outside it.
+    LocalDeclaration,
+}
+
+/// Digests of the source positions that the code can observe.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Positions {
+    /// Where the code invokes `line!()` or `column!()`.
+    pub explicit: Option<Vec<u8>>,
+    /// Where every token is, if a macro that Ripple does not know could read a position.
+    pub opaque: Option<Vec<u8>>,
+}
+
+impl RustSource {
+    // @mara implements ADR-ITEM-HASHES
+    pub fn parse(path: SourcePath, bytes: &[u8]) -> Self {
+        let items = std::str::from_utf8(bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|text| parse_items(&path, text).map_err(|error| error.to_string()));
+        Self {
+            path,
+            content: digest(Sha256::new_with_prefix(bytes)),
+            items,
+        }
+    }
+
+    /// The functions whose span intersects a byte range. An empty result means that the range
+    /// lies outside every known function, or that the file did not parse.
+    pub fn functions_at(&self, range: Range<usize>) -> impl Iterator<Item = &Function> {
+        self.items
+            .iter()
+            .flat_map(|items| &items.functions)
+            .filter(move |function| {
+                let span = function.item.byte_range();
+                span.start < range.end && range.start < span.end
+            })
+    }
+}
+
+fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
+    let mut file = syn::parse_file(text)?;
+    // syn removes both prefixes before it assigns spans.
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let offset = bom + file.shebang.as_ref().map_or(0, String::len);
+    TrailingCommas.visit_file_mut(&mut file);
+
+    let mut extract = Extract {
+        path,
+        offset,
+        functions: Vec::new(),
+        macro_definitions: 0,
+    };
+    extract.items(&mut file.items, "", false);
+    let outside = Fingerprint::of(file.to_token_stream(), false);
+    Ok(RustItems {
+        functions: extract.functions,
+        outside: outside.hash,
+        outside_positions: outside.positions,
+    })
+}
+
+/// Moves functions out of the syntax tree, leaving the code around them.
+struct Extract<'a> {
+    path: &'a SourcePath,
+    offset: usize,
+    functions: Vec<Function>,
+    macro_definitions: usize,
+}
+
+impl Extract<'_> {
+    fn items(&mut self, items: &mut Vec<Item>, scope: &str, in_macro: bool) {
+        items.retain_mut(|item| {
+            match item {
+                Item::Fn(function) => {
+                    let tokens = function.to_token_stream();
+                    self.function(
+                        scope,
+                        &function.attrs,
+                        &function.sig,
+                        &function.block,
+                        tokens,
+                        in_macro,
+                    );
+                    return false;
+                }
+                Item::Mod(module) => {
+                    if module.attrs.iter().any(|a| a.path().is_ident("macro_use")) {
+                        self.macro_definitions += 1;
+                    }
+                    let in_macro = in_macro || module.attrs.iter().any(is_opaque);
+                    let scope = format!("{scope}{}::", module.ident);
+                    if let Some((_, items)) = &mut module.content {
+                        self.items(items, &scope, in_macro);
+                    }
+                }
+                Item::Impl(implementation) => {
+                    let in_macro = in_macro || implementation.attrs.iter().any(is_opaque);
+                    let target = implementation.self_ty.to_token_stream();
+                    let scope = match &implementation.trait_ {
+                        Some((path, _)) => {
+                            format!("{scope}<{} for {target}>::", path.to_token_stream())
+                        }
+                        None => format!("{scope}<{target}>::"),
+                    };
+                    implementation.items.retain(|item| {
+                        let ImplItem::Fn(method) = item else {
+                            return true;
+                        };
+                        let tokens = method.to_token_stream();
+                        self.function(
+                            &scope,
+                            &method.attrs,
+                            &method.sig,
+                            &method.block,
+                            tokens,
+                            in_macro,
+                        );
+                        false
+                    });
+                }
+                Item::Trait(definition) => {
+                    let in_macro = in_macro || definition.attrs.iter().any(is_opaque);
+                    let scope = format!("{scope}<trait {}>::", definition.ident);
+                    definition.items.retain(|item| {
+                        let TraitItem::Fn(method) = item else {
+                            return true;
+                        };
+                        let Some(block) = &method.default else {
+                            return true;
+                        };
+                        let tokens = method.to_token_stream();
+                        self.function(&scope, &method.attrs, &method.sig, block, tokens, in_macro);
+                        false
+                    });
+                }
+                Item::Macro(_) => self.macro_definitions += 1,
+                _ => {}
+            }
+            true
+        });
+    }
+
+    fn function(
+        &mut self,
+        scope: &str,
+        attributes: &[Attribute],
+        signature: &Signature,
+        block: &Block,
+        tokens: TokenStream,
+        in_macro: bool,
+    ) {
+        let in_macro = in_macro || attributes.iter().any(is_opaque);
+        let mut reach = BTreeSet::new();
+        if signature.constness.is_some()
+            || attributes.iter().any(|attribute| {
+                ["proc_macro", "proc_macro_attribute", "proc_macro_derive"]
+                    .iter()
+                    .any(|name| attribute.path().is_ident(name))
+            })
+        {
+            reach.insert(Reach::CompileTime);
+        }
+        if in_macro {
+            reach.insert(Reach::AttributeMacro);
+        }
+        let mut local = LocalDeclarations(false);
+        local.visit_block(block);
+        if local.0 {
+            reach.insert(Reach::LocalDeclaration);
+        }
+
+        let span = byte_span(&tokens, self.offset);
+        let fingerprint = Fingerprint::of(tokens, in_macro);
+        let id = ItemId {
+            source: self.path.clone(),
+            qualified_name: format!("{scope}{}", signature.ident),
+        };
+        self.functions.push(Function {
+            item: SourceItem::new(id, fingerprint.hash, span)
+                .expect("a parsed function has at least the `fn` token"),
+            is_test: attributes.iter().any(is_test),
+            reach,
+            positions: fingerprint.positions,
+            macro_scope: fingerprint.invokes_macros.then_some(self.macro_definitions),
+        });
+    }
+}
+
+fn byte_span(tokens: &TokenStream, offset: usize) -> Range<usize> {
+    let mut tokens = tokens.clone().into_iter();
+    let first = tokens.next().map(|token| token.span().byte_range());
+    let last = tokens.last().map(|token| token.span().byte_range());
+    let start = first.as_ref().map_or(0, |range| range.start);
+    let end = last.or(first).map_or(0, |range| range.end);
+    start + offset..end + offset
+}
+
+struct LocalDeclarations(bool);
+
+impl<'ast> Visit<'ast> for LocalDeclarations {
+    fn visit_item(&mut self, item: &'ast Item) {
+        self.0 |= matches!(item, Item::Impl(_) | Item::Macro(_) | Item::ForeignMod(_));
+        visit::visit_item(self, item);
+    }
+}
+
+/// Drops the commas that rustfmt adds when it wraps a list. `(a,)` keeps its comma because it is
+/// a tuple. Macro arguments are not part of the syntax tree and stay verbatim.
+struct TrailingCommas;
+
+impl VisitMut for TrailingCommas {
+    fn visit_expr_call_mut(&mut self, call: &mut syn::ExprCall) {
+        call.args.pop_punct();
+        visit_mut::visit_expr_call_mut(self, call);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
+        call.args.pop_punct();
+        visit_mut::visit_expr_method_call_mut(self, call);
+    }
+
+    fn visit_expr_array_mut(&mut self, array: &mut syn::ExprArray) {
+        array.elems.pop_punct();
+        visit_mut::visit_expr_array_mut(self, array);
+    }
+
+    fn visit_expr_tuple_mut(&mut self, tuple: &mut syn::ExprTuple) {
+        if tuple.elems.len() > 1 {
+            tuple.elems.pop_punct();
+        }
+        visit_mut::visit_expr_tuple_mut(self, tuple);
+    }
+
+    fn visit_expr_struct_mut(&mut self, literal: &mut syn::ExprStruct) {
+        if literal.dot2_token.is_none() {
+            literal.fields.pop_punct();
+        }
+        visit_mut::visit_expr_struct_mut(self, literal);
+    }
+
+    fn visit_signature_mut(&mut self, signature: &mut Signature) {
+        if signature.variadic.is_none() {
+            signature.inputs.pop_punct();
+        }
+        visit_mut::visit_signature_mut(self, signature);
+    }
+
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        // syn prints the comma between arms wherever the syntax requires one.
+        arm.comma = None;
+        visit_mut::visit_arm_mut(self, arm);
+    }
+}
+
+struct Fingerprint {
+    hash: ItemHash,
+    positions: Positions,
+    invokes_macros: bool,
+}
+
+impl Fingerprint {
+    fn of(tokens: TokenStream, in_macro: bool) -> Self {
+        let mut hasher = TokenHasher {
+            content: Sha256::new(),
+            all_positions: Sha256::new(),
+            explicit: None,
+            opaque: in_macro,
+            invokes_macros: false,
+        };
+        hasher.stream(tokens, false);
+        Self {
+            hash: digest(hasher.content),
+            positions: Positions {
+                explicit: hasher.explicit.map(|hash| hash.finalize().to_vec()),
+                opaque: hasher
+                    .opaque
+                    .then(|| hasher.all_positions.finalize().to_vec()),
+            },
+            invokes_macros: hasher.invokes_macros,
+        }
+    }
+}
+
+struct TokenHasher {
+    content: Sha256,
+    all_positions: Sha256,
+    explicit: Option<Sha256>,
+    opaque: bool,
+    invokes_macros: bool,
+}
+
+impl TokenHasher {
+    /// A `macro_rules!` body is a template. Its positions matter only where it is invoked.
+    fn stream(&mut self, tokens: TokenStream, template: bool) {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        let mut template_body = None;
+        for (index, token) in tokens.iter().enumerate() {
+            position(&mut self.all_positions, token);
+            match token {
+                TokenTree::Ident(ident) => {
+                    self.leaf(b'i', &ident.to_string());
+                    if !template {
+                        match invocation(ident, &tokens[index + 1..]) {
+                            Some(Invocation::Definition) => template_body = Some(index + 3),
+                            Some(Invocation::Macro) => self.invocation(ident, token),
+                            None => {}
+                        }
+                    }
+                }
+                TokenTree::Literal(literal) => self.leaf(b'l', &literal.to_string()),
+                TokenTree::Punct(punct) => {
+                    let kind = match punct.spacing() {
+                        Spacing::Alone => b'p',
+                        Spacing::Joint => b'j',
+                    };
+                    self.leaf(kind, punct.as_char().encode_utf8(&mut [0; 4]));
+                }
+                TokenTree::Group(group) => {
+                    if !template && is_attribute(&tokens[..index], group) {
+                        self.opaque |=
+                            syn::parse2(group.stream()).map_or(true, |meta| opaque_meta(&meta));
+                    }
+                    let kind = match group.delimiter() {
+                        Delimiter::Parenthesis => b'(',
+                        Delimiter::Brace => b'{',
+                        Delimiter::Bracket => b'[',
+                        Delimiter::None => b'n',
+                    };
+                    self.content.update([kind]);
+                    self.stream(group.stream(), template || template_body == Some(index));
+                    self.content.update(b")");
+                }
+            }
+        }
+    }
+
+    /// The length keeps adjacent tokens from running together.
+    fn leaf(&mut self, kind: u8, text: &str) {
+        self.content.update([kind]);
+        self.content.update((text.len() as u64).to_le_bytes());
+        self.content.update(text);
+    }
+
+    fn invocation(&mut self, name: &Ident, token: &TokenTree) {
+        self.invokes_macros = true;
+        let name = name.to_string();
+        if name == "line" || name == "column" {
+            position(self.explicit.get_or_insert_default(), token);
+        } else if !POSITION_FREE_MACROS.contains(&name.as_str()) {
+            self.opaque = true;
+        }
+    }
+}
+
+fn position(hash: &mut Sha256, token: &TokenTree) {
+    let start = token.span().start();
+    hash.update((start.line as u64).to_le_bytes());
+    hash.update((start.column as u64).to_le_bytes());
+}
+
+enum Invocation {
+    Definition,
+    Macro,
+}
+
+fn invocation(ident: &Ident, rest: &[TokenTree]) -> Option<Invocation> {
+    let bang = matches!(rest.first(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!');
+    // In `if !(a)` or `return ![..]`, the word before `!` is a keyword.
+    if !bang || syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err() {
+        return None;
+    }
+    match (rest.get(1), rest.get(2)) {
+        (Some(TokenTree::Ident(_)), Some(TokenTree::Group(_))) if ident == "macro_rules" => {
+            Some(Invocation::Definition)
+        }
+        (Some(TokenTree::Group(_)), _) => Some(Invocation::Macro),
+        _ => None,
+    }
+}
+
+fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
+    let punct = |token: Option<&TokenTree>, expected| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected);
+    let mut before = before.iter().rev();
+    let last = before.next();
+    group.delimiter() == Delimiter::Bracket
+        && (punct(last, '#') || (punct(last, '!') && punct(before.next(), '#')))
+}
+
+fn is_test(attribute: &Attribute) -> bool {
+    let path = attribute.path();
+    path.segments
+        .last()
+        .is_some_and(|name| name.ident == "test")
+}
+
+fn is_opaque(attribute: &Attribute) -> bool {
+    opaque_meta(&attribute.meta)
+}
+
+/// Whether an attribute can run a macro that Ripple does not know.
+fn opaque_meta(meta: &Meta) -> bool {
+    let path = meta.path();
+    let (Some(first), Some(last)) = (path.segments.first(), path.segments.last()) else {
+        return true;
+    };
+    if path.is_ident("derive") || path.is_ident("cfg_attr") {
+        let Ok(arguments) = meta
+            .require_list()
+            .and_then(|list| list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated))
+        else {
+            return true;
+        };
+        return if path.is_ident("derive") {
+            arguments.iter().any(|derive| {
+                derive
+                    .path()
+                    .segments
+                    .last()
+                    .is_none_or(|name| !BUILT_IN_DERIVES.contains(&name.ident.to_string().as_str()))
+            })
+        } else {
+            arguments.into_iter().skip(1).any(|meta| opaque_meta(&meta))
+        };
+    }
+    let first = first.ident.to_string();
+    let built_in = if path.segments.len() == 1 {
+        BUILT_IN_ATTRIBUTES.contains(&first.as_str())
+    } else {
+        ["clippy", "diagnostic", "miri", "rustfmt"].contains(&first.as_str())
+    };
+    !(built_in || last.ident == "test")
+}
+
+fn digest(hash: Sha256) -> ItemHash {
+    ItemHash(hash.finalize().to_vec().into())
+}
+
+/// Standard macros whose value ignores the call site. A panic message still names its line.
+const POSITION_FREE_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "compile_error",
+    "concat",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "include",
+    "include_bytes",
+    "include_str",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "thread_local",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+const BUILT_IN_DERIVES: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+];
+
+const BUILT_IN_ATTRIBUTES: &[&str] = &[
+    "allow",
+    "automatically_derived",
+    "cfg",
+    "cold",
+    "crate_name",
+    "crate_type",
+    "default",
+    "deny",
+    "deprecated",
+    "doc",
+    "expect",
+    "export_name",
+    "feature",
+    "forbid",
+    "global_allocator",
+    "ignore",
+    "inline",
+    "instruction_set",
+    "link",
+    "link_name",
+    "link_ordinal",
+    "link_section",
+    "macro_export",
+    "macro_use",
+    "must_use",
+    "naked",
+    "no_implicit_prelude",
+    "no_link",
+    "no_main",
+    "no_mangle",
+    "no_std",
+    "non_exhaustive",
+    "panic_handler",
+    "path",
+    "proc_macro",
+    "proc_macro_attribute",
+    "proc_macro_derive",
+    "recursion_limit",
+    "repr",
+    "should_panic",
+    "target_feature",
+    "track_caller",
+    "type_length_limit",
+    "unsafe",
+    "used",
+    "warn",
+    "windows_subsystem",
+];

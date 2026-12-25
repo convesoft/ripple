@@ -3,6 +3,10 @@
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
+pub mod changes;
+pub mod rust;
+pub mod workspace;
+
 /// A file relative to the repository root, or the workspace root without Git.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SourcePath(PathBuf);
