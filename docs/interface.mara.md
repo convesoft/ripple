@@ -460,3 +460,71 @@ Rejected alternatives:
 
 - Exit status 4 after a full suite that passed would make a caller run the suite twice.
 - An `error` for a failed test beside missing ones would hide the failure behind the tests that nextest cancelled.
+
+---
+
+<a id="01MAPY1399CE0TVYCHJFFT18G9"></a>
+
+## Return a report or a process error from every Node call
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-NODE-API |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-NODE-API](#01MAN08ZBC36FEG1DY4H1XT8W5) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+| Justifies | [REQ-FORMAT-VERSIONS](#01MAN08Z91Y1A71A8BTV44AY25) |
+
+`@convesoft/ripple` exports one function for each command. Each function starts the packaged executable with `--json` and never throws for something that Ripple or its process did.
+
+| Function | Command | Returns |
+| --- | --- | --- |
+| `capabilitiesSync()` | `capabilities` | A result |
+| `statusSync(options)` | `status` | A result |
+| `selectSync(options)` | `select`, which can build the tests | A result |
+| `run(options)` | `run` | A promise of a result |
+| `collect(options)` | `collect --full` or `collect --diff`, as `mode` says | A promise of a result |
+
+A result has one of two kinds.
+
+| `kind` | Content |
+| --- | --- |
+| `report` | `report` is the object that the CLI prints, with the same field names. A refusal, a failed test, and a missing safe selection are reports. A request that Ripple cannot parse gives the report `usage`. |
+| `process-error` | `error` says why there is no report to trust. It has a `code` and a `message`. |
+
+| Error code | Meaning |
+| --- | --- |
+| `unsupported-platform` | No package exists for this operating system and architecture. |
+| `missing-executable` | The package for this platform is not installed. A system without glibc gives this error too. |
+| `not-started` | The operating system could not start the executable, for example in a directory that does not exist. |
+| `cancelled` | The caller cancelled the call before Ripple could report. |
+| `terminated` | A signal ended Ripple. |
+| `no-report` | Standard output does not hold one JSON report. |
+| `unsupported-version` | The report has a version that this package does not read. |
+| `malformed-report` | The report has another name than expected, or a field is missing, unknown, or has an unknown code. |
+| `status-mismatch` | The exit status does not belong to the outcome in the report. |
+
+The package checks the name and the version of a report first, then every field. An unknown field is an error, because the version covers every field and both parts come from one release. The TypeScript types derive from the same description that checks the fields. A test in the crate writes a sample of every variant and code of every report, and the package must accept each one.
+
+| Option | Functions | Content |
+| --- | --- | --- |
+| `cwd` | All but `capabilitiesSync` | The directory to start in. The default is that of the Node process. |
+| `env` | All but `capabilitiesSync` | The complete environment. The default is that of the Node process. |
+| `baseline` | All but `capabilitiesSync` | The value of `--baseline`. |
+| `nextestArgs` | All but `capabilitiesSync` | The options after `--`. |
+| `output` | All but `capabilitiesSync` | Where the output of the tools goes: `inherit`, which is the default, or `ignore`. `run` and `collect` also accept a function that receives each chunk of bytes. |
+| `signal` | `run` and `collect` | An `AbortSignal`. |
+
+An abort sends SIGTERM to Ripple, which stops the tools and reports an `error`, as [ADR-INTERRUPTION](collection.mara.md#01MAPJPR6FYP7797QTKGQPR4YT) says. If Ripple has already finished, the caller gets that report. The promise settles only after Ripple has ended. A process that a tool left behind can delay it by one second at most. After a process error from `collect`, `statusSync` tells which baseline is there.
+
+`@convesoft/ripple-linux-x64-gnu` and `@convesoft/ripple-linux-arm64-gnu` hold the executable for glibc. They are optional dependencies of `@convesoft/ripple` with its exact version, so a package manager installs only the one that fits. The packaging script takes the version from Cargo and refuses an executable for another architecture. The package is an ES module for Node 22.12 or newer, where CommonJS callers such as nx-rust can load it with `require`.
+
+Rejected alternatives:
+
+- An exception for a refusal or a failed test would mix answers that the caller acts on with a broken installation.
+- Types written by hand beside the parser could describe fields that nobody checks.
+- Ignoring unknown fields would hide a change of a report until a caller misses the data.
+- A schema library would add a runtime dependency for a few kinds of values.
+- Killing Ripple at an abort would leave the tests that it started.

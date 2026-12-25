@@ -1,0 +1,25 @@
+{
+  "name": "@convesoft/ripple",
+  "private": true,
+  "description": "Runs only the Rust tests that a change affects, through a typed Node API",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/convesoft/ripple.git",
+    "directory": "packages/ripple"
+  },
+  "homepage": "https://github.com/convesoft/ripple",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ]
+}

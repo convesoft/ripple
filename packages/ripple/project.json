@@ -1,0 +1,31 @@
+{
+  "name": "ripple",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "targets": {
+    "build": {
+      "command": "tsc --project packages/ripple/tsconfig.json",
+      "cache": true,
+      "inputs": [
+        "{projectRoot}/src/**/*",
+        "{projectRoot}/tsconfig.json",
+        { "externalDependencies": ["typescript", "@types/node"] }
+      ],
+      "outputs": ["{projectRoot}/dist"]
+    },
+    "typecheck": {
+      "command": "tsc --project packages/ripple/tests/tsconfig.json",
+      "cache": true,
+      "dependsOn": ["build"],
+      "inputs": [
+        "default",
+        { "externalDependencies": ["typescript", "@types/node"] }
+      ]
+    },
+    "test": {
+      "command": "mkdir -p target/node-test && node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=target/node-test/ripple.xml 'packages/ripple/tests/**/*.test.ts'",
+      "cache": false,
+      "parallelism": false,
+      "dependsOn": ["build", { "projects": ["cargo-ripple"], "target": "build" }]
+    }
+  }
+}

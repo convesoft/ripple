@@ -288,7 +288,7 @@ impl TestReason {
 impl Cause {
     /// The stable code in the report.
     // @mara implements ADR-SELECT-REPORT
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Unparsed => "unparsed",
             Self::OutsideFunctions => "outside-functions",
@@ -305,7 +305,9 @@ impl Cause {
 
 impl Change {
     // @mara implements ADR-SELECT-REPORT
-    fn of((path, (change, found)): (&&SourcePath, &(&InputChange, PathEffect<'_>))) -> Self {
+    pub(crate) fn of(
+        (path, (change, found)): (&&SourcePath, &(&InputChange, PathEffect<'_>)),
+    ) -> Self {
         let none = Default::default();
         let (effect, causes, packages) = match &found.effect {
             Effect::Harmless => ("harmless", None, none),

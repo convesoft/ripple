@@ -38,15 +38,17 @@ jobs:
         with:
           path: ~/.cache/mara
           key: mara-grammars-${{ hashFiles('pnpm-lock.yaml', '.mara/config.toml') }}
-      - name: Add the pinned grammar
+      - name: Add the pinned grammars
         run: |
           # The servers sometimes answer 503.
-          for delay in 5 20 60; do
-            if pnpm exec mara code add rust; then break; fi
-            echo "mara code add rust failed; trying again in $delay s" >&2
-            sleep "$delay"
+          for language in rust typescript; do
+            for delay in 5 20 60; do
+              if pnpm exec mara code add "$language"; then break; fi
+              echo "mara code add $language failed; trying again in $delay s" >&2
+              sleep "$delay"
+            done
+            pnpm exec mara code add "$language"
           done
-          pnpm exec mara code add rust
           git diff --exit-code -- .mara
       # Saved before the checks, so a failing check does not cost the next run its grammar.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

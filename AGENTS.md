@@ -2,7 +2,7 @@
 
 ## Project
 
-Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) has shared Rust types and the `capabilities` command.
+Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) holds the library and the command. The [Node API](packages/ripple/) starts the packaged command.
 
 Use `$increment` for each issue, from grounding through merge. This file takes precedence. Start with the [docs index](docs/index.mara.md). The [background](docs/background.mara.md) explains why Mara and nx-rust need a replacement for cargo-affected.
 
@@ -21,8 +21,8 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 | Name | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
 | `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
-| `test` | `pnpm run test` | 1 s | All nextest cases and doctests | Nextest JUnit XML at `target/nx-rust/junit/<crate>.xml` |
-| `check` | `pnpm run check` runs rustfmt and Clippy | 1 s | None | None |
+| `test` | `pnpm run test`. The Node tests also need Git, npm, and `strip`. | 3 min, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
+| `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 1 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
 
 ## Verification
@@ -50,7 +50,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Track open questions as bullets under `## Open questions` on the topic page. Remove each bullet when settled.
 - Before writing production code, record new or changed goals, requirements, and decisions. Mark agreed goals and decisions without `Enforcement` as Accepted.
 - Start every new requirement in Draft. Do the same for decisions with `Enforcement`. Once the checks pass, mark the item Accepted before validation. Preserve Accepted status when editing an item with maintainer approval.
-- Preserve `@mara` markers. Only comments in `crates/**/*.rs` count. Use `@mara implements <ID>` for production code, `@mara enforces <ID>` for structural checks, and `@mara verifies <ID>` for tests.
+- Preserve `@mara` markers. Only comments in `crates/**/*.rs` and in the `src` and `tests` directories of `packages/ripple` count. Use `@mara implements <ID>` for production code, `@mara enforces <ID>` for structural checks, and `@mara verifies <ID>` for tests.
 - For each Accepted requirement and each Accepted decision with `Enforcement`, provide `@mara enforces` or `@mara verifies`. Structural enforcement requires `@mara enforces`. An `@mara implements` marker alone provides no proof.
 - Report missing proof to the maintainer. Never lower acceptance or invent a waiver. A [waiver](.mara/rules/invariants.dl) requires maintainer approval, an Accepted risk with `Kind: verification-gap` that threatens the item, and a separate Accepted decision that accepts the risk.
 - Keep the schema, rules, and configuration in `.mara/` aligned with the shipped lean template except for the indexed code languages.
