@@ -13,6 +13,7 @@ use target_spec::summaries::PlatformSummary;
 use super::options::Options;
 use super::{Nextest, NextestConfig, TestBinaryId, TestId};
 use crate::PackageName;
+use crate::collection::{CollectError, requested};
 use crate::process;
 
 /// A longer plan goes into a file. Linux rejects one argument of 128 KiB, and limits all arguments
@@ -28,10 +29,19 @@ pub struct TestBinary {
     pub cases: BTreeSet<String>,
 }
 
+/// A baseline that no listing may damage.
+#[derive(Clone, Debug)]
+pub(crate) struct Protected {
+    pub baseline: PathBuf,
+    /// The root of the Cargo workspace.
+    pub workspace: PathBuf,
+}
+
 /// The complete inventory of the requested build and the tests nextest would run from it.
 #[derive(Clone, Debug)]
 pub struct TestSuite {
     nextest: Nextest,
+    protected: Option<Protected>,
     binaries: BTreeMap<TestBinaryId, TestBinary>,
     eligible: BTreeSet<TestId>,
     platforms: Platforms,
@@ -60,10 +70,19 @@ impl Nextest {
     // @mara implements REQ-TEST-SCOPE
     // @mara implements ADR-TWO-INVENTORIES
     pub fn discover(&self) -> Result<TestSuite, DiscoveryError> {
+        self.discover_beside(None)
+    }
+
+    /// The same, unless a listing would damage the baseline. This also holds for each later listing
+    /// of the suite.
+    pub(crate) fn discover_beside(
+        &self,
+        protected: Option<Protected>,
+    ) -> Result<TestSuite, DiscoveryError> {
         self.require_own_build()
             .map_err(DiscoveryError::Unsupported)?;
-        let (complete, platforms) =
-            self.list(&["--ignore-default-filter", "--run-ignored", "all"], &[])?;
+        let scope = ["--ignore-default-filter", "--run-ignored", "all"];
+        let (complete, platforms) = self.list(protected.as_ref(), &scope, &[])?;
         let mut binaries = BTreeMap::new();
         let mut incomplete = Vec::new();
         for (id, suite) in complete {
@@ -82,21 +101,32 @@ impl Nextest {
             return Err(DiscoveryError::Incomplete(incomplete));
         }
 
-        let (filtered, _) = self.list(&[], &self.filter_args)?;
+        let (filtered, _) = self.list(protected.as_ref(), &[], &self.filter_args)?;
         let eligible = matching_cases(&binaries, filtered, self.omits_binaries())?;
         Ok(TestSuite {
             nextest: self.clone(),
+            protected,
             binaries,
             eligible,
             platforms,
         })
     }
 
+    /// Every listing starts here. A build script in an earlier one can have changed the
+    /// configuration, so each one checks it again.
+    // @mara implements REQ-READ-ONLY
     fn list(
         &self,
+        protected: Option<&Protected>,
         scope: &[&str],
         filters: &[OsString],
     ) -> Result<(BTreeMap<TestBinaryId, ListedSuite>, Platforms), DiscoveryError> {
+        if let Some(protected) = protected {
+            let report = requested(self, &protected.workspace);
+            let report = report.map_err(DiscoveryError::Unsupported)?;
+            let apart = report.require_listing_apart(&protected.baseline);
+            apart.map_err(|error| DiscoveryError::Conflict(Box::new(error)))?;
+        }
         let mut command = self.command("list");
         command
             .args(["--message-format", "json"])
@@ -208,9 +238,11 @@ impl TestSuite {
         tests: &BTreeSet<TestId>,
     ) -> Result<BTreeSet<TestId>, DiscoveryError> {
         let scope = ["--ignore-default-filter", "--run-ignored", "all"];
-        let (filtered, _) = self
-            .nextest
-            .list(&scope, &["-E".into(), filterset.into()])?;
+        let (filtered, _) = self.nextest.list(
+            self.protected.as_ref(),
+            &scope,
+            &["-E".into(), filterset.into()],
+        )?;
         let mut matching = matching_cases(&self.binaries, filtered, false)?;
         matching.retain(|test| tests.contains(test));
         Ok(matching)
@@ -359,6 +391,8 @@ fn escape(name: &str) -> String {
 pub enum DiscoveryError {
     /// Ripple cannot work with this request.
     Unsupported(io::Error),
+    /// The listing would damage the baseline, or nothing shows whether it would.
+    Conflict(Box<CollectError>),
     Start(io::Error),
     /// A build, configuration, filter, or test binary failed.
     Failed {
@@ -376,6 +410,7 @@ impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(error) => error.fmt(f),
+            Self::Conflict(error) => error.fmt(f),
             Self::Start(error) => write!(f, "could not start cargo nextest: {error}"),
             Self::Failed { status, stderr } => {
                 write!(f, "cargo nextest list failed ({status}):\n{stderr}")
@@ -405,6 +440,7 @@ impl std::error::Error for DiscoveryError {
         match self {
             Self::Unsupported(error) | Self::Start(error) => Some(error),
             Self::Unreadable(error) => Some(error),
+            Self::Conflict(error) => Some(error),
             Self::Failed { .. } | Self::Incomplete(_) | Self::Changed(_) => None,
         }
     }

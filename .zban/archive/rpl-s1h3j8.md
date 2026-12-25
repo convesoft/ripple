@@ -92,3 +92,14 @@ Proof: two new tests of the built binary fail with the sources of b3a89e9 and pa
 
 - `a_large_plan_runs_under_a_profile_that_looks_like_an_option` gives the profile `-ci` as an option and through `NEXTEST_PROFILE`, to `run` and `collect --full`.
 - `paths_that_look_like_options_reach_every_command` covers `--manifest-path=-ws/Cargo.toml`, `--config=-cargo.toml`, and `--target-dir=-target`. On b3a89e9 it stops at the first of them.
+
+## Merge with PR 35
+
+The merge with 0a3f3a5 keeps both changes. The checks of the store, the report destination, and regular files now use the one configuration that Ripple also copies for a large plan. The free tool name comes from the same configuration.
+
+Two new tests run `run` and `collect --full` with a large plan, since the tests of PR 35 use only small ones:
+
+- `a_large_plan_keeps_the_report_away_from_the_baseline_and_from_pipes` covers a report and a store below a side file of the baseline, and a named pipe, once behind a missing directory. Without the baseline check right before the run, it fails, because `run` executes all 64 tests and creates a directory beside the baseline.
+- `a_large_plan_keeps_a_tool_configuration_named_like_that_of_ripple` covers a tool that the caller names `ripple`.
+
+Proof: `pnpm run checks` passed on the merged tree, 283 of 283 tests.

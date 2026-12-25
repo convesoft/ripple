@@ -11,7 +11,7 @@ use crate::baseline::{Baseline, Context, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
-use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
 /// The answer, with everything that was found out before it.
@@ -112,7 +112,7 @@ pub fn decide<T>(
     };
     let mut suite = None;
     let (effects, answer) = compared.select(&baseline, Judged::Eligible, &mut suite, || {
-        list(nextest).map_err(Stop::Discovery)
+        list(nextest, &compared.fit.workspace.root, &file).map_err(Stop::Discovery)
     });
     let effects = effects.into_iter();
     let changes = effects.map(|(path, effect)| (path, (&compared.changes[path], effect)));
@@ -125,11 +125,18 @@ pub fn decide<T>(
     }))
 }
 
-/// Build the tests that `nextest` requests and list them.
-pub(crate) fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
+/// Build the tests that `nextest` requests and list them, unless that would damage `baseline`.
+pub(crate) fn list(
+    nextest: &Nextest,
+    workspace: &Path,
+    baseline: &Path,
+) -> Result<TestSuite, DiscoveryError> {
     // Unsorted, the caller's filters would count as part of the build and of each rule.
     let request = nextest.for_listing().map_err(DiscoveryError::Unsupported)?;
-    request.discover()
+    request.discover_beside(Some(Protected {
+        baseline: baseline.into(),
+        workspace: workspace.into(),
+    }))
 }
 
 /// The tests that a decision gives a verdict.

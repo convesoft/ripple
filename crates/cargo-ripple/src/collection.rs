@@ -73,7 +73,7 @@ pub fn collect(
     collect_for(config, output, root, plan, run_args, None)
 }
 
-/// The same, unless nextest would write its report over `baseline`.
+/// The same, unless the report of nextest would damage `baseline`.
 pub(crate) fn collect_for(
     config: &BuildConfig,
     output: &BuildOutput,
@@ -142,7 +142,7 @@ pub(crate) fn collect_for(
 
 /// Run the plan as the user would, without the collection runner. Returns nextest's verdict on
 /// exactly the planned tests, where `true` means passed. `workspace` is the root of the Cargo
-/// workspace. This fails if nextest would write its report over `baseline`.
+/// workspace. This fails if the report of nextest would damage `baseline`.
 ///
 /// Nextest starts even for an empty plan, and then fails.
 // @mara implements ADR-EXACT-EXECUTION
@@ -226,11 +226,17 @@ pub enum CollectError {
         reason: String,
     },
     Mismatch(Box<RunMismatch>),
-    /// The user's nextest profile writes its report over the baseline or a file that belongs to it.
+    /// For the report of the user's profile, nextest would write or create `path`, which is the
+    /// baseline or a file that belongs to it.
     ReportConflict {
         profile: String,
-        report: PathBuf,
+        path: PathBuf,
         baseline: PathBuf,
+    },
+    /// The user's profile names something that is not a regular file for its report.
+    UnusableReport {
+        profile: String,
+        path: PathBuf,
     },
     /// Nothing shows whether the report would do so.
     Store(StoreError),
@@ -275,14 +281,20 @@ impl fmt::Display for CollectError {
             Self::Mismatch(mismatch) => mismatch.fmt(f),
             Self::ReportConflict {
                 profile,
-                report,
+                path,
                 baseline,
             } => write!(
                 f,
-                "nextest would write the JUnit report of its profile `{profile}` to {}, which \
-                 belongs to the baseline at {}",
-                report.display(),
+                "for the JUnit report of its profile `{profile}`, nextest would create or replace \
+                 {}, which belongs to the baseline at {}",
+                path.display(),
                 baseline.display()
+            ),
+            Self::UnusableReport { profile, path } => write!(
+                f,
+                "nextest would write the JUnit report of its profile `{profile}` to {}, which is \
+                 not a regular file",
+                path.display()
             ),
             Self::Store(error) => error.fmt(f),
         }
