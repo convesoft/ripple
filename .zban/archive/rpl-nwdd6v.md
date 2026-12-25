@@ -95,3 +95,9 @@ Proof: `pnpm run checks` passed with 41 tests, 5 of them new. One earlier assert
 
 - Checking for pipes while keeping the `ignore` crate's walker. It also opens every `.gitignore` above the root.
 - Searching for pipes only in directories that the ignore rules keep. Any difference from Git's matching could leave a pipe unseen.
+
+## When a function becomes callable
+
+Two tests failed at `c939c89` because Ripple reported only a body or signature change. Moving a condition from a private method to its receiver can make the method callable as an associated function. The fingerprint now groups the receiver separately, so a private method’s empty visibility cannot erase that boundary. Removing `#[test]` can also expose a function in an ordinary build and shadow a glob import. The fingerprint now records the test attribute.
+
+`pnpm run test` ran 43 cases. The original code failed only those two, and both now report `Uncertainty::Resolution`. All 43 passed in the test run after the change.

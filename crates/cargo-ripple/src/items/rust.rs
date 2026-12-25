@@ -51,7 +51,7 @@ pub struct Function {
     /// definitions that share an ID, such as methods of one type under opposite `cfg`s.
     pub(super) context: ItemHash,
     /// A digest of what decides whether a call can resolve to this function: its context,
-    /// visibility, receiver, and the `cfg`s on it and on the receiver.
+    /// visibility, receiver, and the conditions that make either available.
     pub(super) resolution: ItemHash,
 }
 
@@ -307,8 +307,15 @@ fn resolution(
     visibility: &Visibility,
     signature: &Signature,
 ) -> TokenStream {
+    // A test function is absent from an ordinary build, even without an explicit cfg.
     let conditional = |attribute: &&Attribute| {
-        attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
+        let path = attribute.path();
+        path.is_ident("cfg")
+            || path.is_ident("cfg_attr")
+            || path
+                .segments
+                .last()
+                .is_some_and(|name| name.ident == "test")
     };
     let conditions = attributes.iter().filter(conditional);
     let receiver = match signature.inputs.first() {
@@ -325,7 +332,9 @@ fn resolution(
         }
         _ => TokenStream::new(),
     };
-    quote!(#(#conditions)* #visibility #receiver)
+    // A private method has no visibility tokens. Keep its attributes separate from
+    // the receiver's, since removing just the receiver leaves an associated function.
+    quote!(#(#conditions)* #visibility (#receiver))
 }
 
 fn byte_span(tokens: &TokenStream, offset: usize) -> Range<usize> {

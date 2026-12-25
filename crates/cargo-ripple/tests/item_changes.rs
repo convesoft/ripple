@@ -193,6 +193,19 @@ fn a_test_that_unchanged_code_can_newly_resolve_to_is_uncertain() {
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
 #[test]
+fn removing_the_test_attribute_can_shadow_an_import_in_an_ordinary_build() {
+    let before = "fn prepare() {}\nmod inner { use super::*; #[test] fn prepare() {} fn call() { prepare() } }";
+    let after = before.replace("#[test] ", "");
+    let expected = SourceChanges {
+        changed: ids(&["inner::prepare"]),
+        uncertain: [Uncertainty::Resolution(id("inner::prepare"))].into(),
+        ..Default::default()
+    };
+    assert_eq!(diff(before, &after), expected);
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
 fn an_edit_behind_a_shared_identity_is_ambiguous() {
     let before = "#[cfg(unix)]\nfn f() { 1 }\n#[cfg(windows)]\nfn f() { 2 }\n";
     let swapped = "#[cfg(windows)]\nfn f() { 2 }\n#[cfg(unix)]\nfn f() { 1 }\n";
@@ -293,6 +306,22 @@ fn a_function_that_unchanged_code_can_newly_resolve_to_is_uncertain() {
         ..Default::default()
     };
     assert_eq!(diff(before, after), expected);
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn disabling_a_method_differs_from_disabling_only_its_receiver() {
+    // On Linux, S::f() changes from the trait function to the inherent function.
+    let before = "struct S; trait T { fn f() -> u8 { 1 } } impl T for S {}
+        impl S { #[cfg(windows)] fn f(&self) -> u8 { 2 } }
+        fn call() -> u8 { S::f() }";
+    let after = before.replace("#[cfg(windows)] fn f(&self)", "fn f(#[cfg(windows)] &self)");
+    let expected = SourceChanges {
+        changed: ids(&["<S>::f"]),
+        uncertain: [Uncertainty::Resolution(id("<S>::f"))].into(),
+        ..Default::default()
+    };
+    assert_eq!(diff(before, &after), expected);
 }
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
