@@ -40,7 +40,7 @@ The work found two ways to take an existing test for a deleted one:
 
 Implements REQ-DIFF-COLLECTION, REQ-REFRESH-OUTCOME, and REQ-EXECUTED-SET, which stay Draft until the maintainer accepts them. Text changed in ADR-COLLECT-REPORT, ADR-REFRESH-POINT, and REQ-DIFF-COLLECTION.
 
-Proof: `cargo nextest run -p cargo-ripple --test diff_collection` passes 15 cases against the built binary, most of them with and without Git. A log that the fixture writes shows which tests ran. Each refusal compares the baseline file byte for byte. Seven deliberate faults in the new code each made at least one case fail. `pnpm run checks` passes.
+Proof: `cargo nextest run -p cargo-ripple --test diff_collection` passes 15 cases against the built binary, four of them with and without Git. A log that the fixture writes shows which tests ran. Each refusal compares the baseline file byte for byte. Seven deliberate faults in the new code each made at least one case fail. `pnpm run checks` passes.
 
 Ruled out:
 
