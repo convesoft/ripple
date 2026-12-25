@@ -54,15 +54,26 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 ## Git & hand-in
 
-- Use one local branch per issue and hand it to the maintainer. Until the repository has a remote (`rpl-wp9p2n`), follow `$increment` for review based on the diff.
+- Use one branch and worktree per zban issue. Start independent work from the latest `origin/main`.
 - Commit a verified change as one logical commit. Stage only intended files, including the zban issue and any archive move.
 - Use Conventional Commits without scopes or `Co-Authored-By` trailers. Use `<type>: <description>` or `<type>!: <description>` for a breaking change. Types are `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, and `chore`.
-- Never amend, force-push, or push to `main`. Only the maintainer publishes to crates.io or npm until a release workflow exists.
+- Never amend, force-push, push to `main`, or bypass required checks. Only the maintainer publishes to crates.io or npm.
 - Use writable, disk-backed `$TMPDIR`. Otherwise run `mkdir -p -m 700 "$HOME/.tmp"` and `export TMPDIR="$HOME/.tmp"`. Create scratch space with `mktemp -d "$TMPDIR/agent.XXXXXXXX"`. Prefer `$XDG_RUNTIME_DIR` for sockets. Remove only your own temporary files.
+
+### Pull requests
+
+For approved work, you may push the issue branch, open a PR, and enable auto-merge without another prompt. Honor requests to stop at a draft, review, or local change.
+
+1. Run `pnpm run checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
+2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive.
+3. Address findings and resolve review conversations. Once the review clears the current commit, enable auto-merge for that commit. GitHub requires [Ripple checks](.github/workflows/ci.yml) on the PR and again in the merge queue. The queue squashes each PR onto the latest `main`.
+4. Follow the PR through merge. Before changing a queued or auto-merging PR, remove it from the queue and disable auto-merge. Fix failures or conflicts on the issue branch, then repeat the checks and review for the new commit.
 
 ## Delegation
 
-Follow `$increment` defaults unless the user specifies a model or reasoning level. Worktree delegates start at the parent's committed `HEAD`. Commit shared prerequisites before dispatch.
+Follow `$increment` defaults unless the user specifies a model or reasoning level. Worktree delegates start at the parent's committed `HEAD`. Merge shared prerequisites and fast-forward the parent to `origin/main` before dispatch.
+
+Give each parallel agent a distinct issue and a dedicated worktree. Each agent opens its own PR and returns the URL, commit, and check status. The lead coordinates review and follows each PR through merge. Keep dependent work in order.
 
 ## Repo invariants & sharp edges
 

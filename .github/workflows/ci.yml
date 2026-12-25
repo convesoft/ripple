@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Ripple checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NX_DAEMON: "false"
+      NX_USE_LOCAL: "true"
+      MARA_REV: c61ad3f704fdd2763cea4a3dde0e2f4d9efc5278
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.152
+
+      # Until rpl-ak9ged, main builds the cache that PRs and merge groups can reuse.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: mara
+        with:
+          path: ${{ runner.temp }}/mara-bin
+          key: mara-ubuntu-24.04-${{ runner.arch }}-${{ env.MARA_REV }}
+      - name: Build the validator and its Soufflé executable
+        if: steps.mara.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q mara
+          cd mara
+          git fetch --depth=1 https://github.com/convesoft/mara.git "$MARA_REV"
+          git checkout --detach "$MARA_REV"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --bin mara
+          scripts/build-souffle.sh
+          install -Dt "$RUNNER_TEMP/mara-bin" target/debug/mara target/souffle-2.5/souffle
+      - name: Check Ripple
+        env:
+          MARA: ${{ runner.temp }}/mara-bin/mara
+        run: |
+          "$MARA" code add rust
+          git diff --exit-code -- .mara
+          pnpm run checks
