@@ -3,6 +3,7 @@
 pub mod baseline;
 pub mod build;
 pub mod collection;
+pub mod config;
 pub mod items;
 pub mod nextest;
 

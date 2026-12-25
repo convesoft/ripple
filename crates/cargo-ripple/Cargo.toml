@@ -13,6 +13,7 @@ name = "cargo-ripple"
 path = "src/main.rs"
 
 [dependencies]
+globset = "0.4.22"
 ignore = "0.4.34"
 object = { version = "0.41.1", default-features = false, features = ["elf", "read_core", "std"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }

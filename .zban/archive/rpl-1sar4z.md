@@ -1,0 +1,49 @@
+---
+title: Select nextest cases by changed path and filterset
+status: done
+type: feature
+parent: rpl-9ybw0t
+blocked_by:
+  - rpl-v11pe5
+  - rpl-nwdd6v
+created_at: 2026-12-24T21:48:51Z
+closed_at: 2026-12-25T10:25:35Z
+---
+
+Mara needs to select host tests for changes to browser and Node inputs. It also names tests that stop a subprocess before the child can write a profile.
+
+See [REQ-INPUT-RULES, REQ-TEST-SCOPE, RISK-INDIRECT-INPUTS](../docs/selection.mara.md), [REQ-FORMAT-VERSIONS](../docs/interface.mara.md).
+
+- [x] Match path globs against changed paths at the reported root. Verify whole binaries and named tests with a real nextest inventory.
+- [x] Combine rule matches without duplicates. Verify that a rule adds a test with no hits and cannot override the requested suite.
+- [x] Test both sides of a rename in a nested workspace. Report invalid rules with the field and the correction.
+
+## Shared contracts
+
+Read the rules from `[workspace.metadata.ripple]` as [ADR-CARGO-METADATA](../docs/interface.mara.md) describes. Own the configuration format version.
+
+## Summary of Changes
+
+Added `cargo_ripple::config`. `Configuration::read` takes the `ripple` table from `cargo metadata` and owns `CONFIGURATION_VERSION`, which is 1. `Configuration::matches` compares changed paths with the globs and returns the paths and eligible tests of each rule that applies. `TestSuite::matching` asks nextest which tests of the requested build satisfy a filterset and keeps the eligible ones.
+
+Implements REQ-INPUT-RULES, now Accepted, and ADR-CARGO-METADATA. Extends REQ-TEST-SCOPE, REQ-PATH-BASE and REQ-FORMAT-VERSIONS, which stay Draft because later issues supply the rest.
+
+Proof: `pnpm run checks` passed with 74 tests. The 6 in `tests/path_rules.rs` are new and use the installed Cargo and nextest.
+
+### Choices
+
+- `*` also matches `/`, as in cargo-affected. A narrower meaning could silently lose tests when a project moves its rules.
+- `[package.metadata.ripple]` is an error in a workspace with several crates, or next to the workspace table. Ignoring either table would drop its rules.
+- Globs that no changed path can match are errors. Examples are `web/`, `./web/**` and `!web/**`.
+- Nextest lists the tests once for each rule that applies, so a report can tie each test to its rule and paths.
+
+### Limitations
+
+- An invalid filterset goes unnoticed until a changed path matches its rule. Then selection fails with the field and nextest's message.
+- Nextest accepts a `test()` predicate that names no test. The rule then reports an empty set of tests.
+- A Git-ignored file is an input only if Git tracks it or the earlier snapshot has it. A rule cannot see other ignored files change.
+
+### Ruled out
+
+- Adding the rule's `-E` to the user's filters. Nextest runs the union, which would widen the requested suite.
+- Serde's `deny_unknown_fields`. Its type errors do not name the field.

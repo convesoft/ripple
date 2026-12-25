@@ -95,12 +95,16 @@ Build Ripple's execution filter from current eligible identities. Omit stale bas
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-INPUT-RULES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
 | Mitigates | [RISK-INDIRECT-INPUTS](#01MAN06ZD2595PAT8RAX52RD7Y) |
 
 A workspace rule pairs path globs with a nextest filterset. A matching change adds all eligible tests that satisfy the filterset, even when they have no coverage of that path. Rules can select a whole test binary or individual tests by name.
+
+Match each glob against the whole path from the reported root. `*` and `?` also match `/`, so `*.snap` covers every directory. A rename matches through its old or new path. If several rules match, combine their tests.
+
+Reject a rule that Ripple cannot apply, and name the field and the correction. Pass the filterset to nextest once a changed path matches the rule. A filterset that nextest rejects is an error, since treating it as empty would lose tests.
 
 Mara uses one rule for the host tests when a Node or browser input changes. Another selects named tests that interrupt the CLI when its Rust sources change.
 
