@@ -151,7 +151,7 @@ pub enum Cause {
 impl Cause {
     /// The stable code and the outcome that it belongs to.
     // @mara implements ADR-COLLECT-REPORT
-    fn contract(&self) -> (&'static str, FailureCode) {
+    pub(crate) fn contract(&self) -> (&'static str, FailureCode) {
         use FailureCode::{Error, Refused, TestsFailed};
         match self {
             Self::Interrupted => ("interrupted", Error),

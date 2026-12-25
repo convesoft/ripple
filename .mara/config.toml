@@ -15,6 +15,13 @@ comment_prefixes = ["//", "///"]
 grammar = { version = "0.24.2", checksum = "blake3:f03b54d5fcef88042d4645c2820c4a4bedbd4edaed2e01ad85e67b325c2d7149" }
 tests = { commit = "3238eb12e14ee90dadc5549333728cc2b1ec1558", checksum = "blake3:a46bee31d5c205104d46b25e3629d2611afa554e496b21d7f033453e049ed51e" }
 
+# The Node API with its tests. The compiled `dist` holds the same comments again.
+[code.languages.typescript]
+include = ["packages/ripple/src/**/*.ts", "packages/ripple/tests/**/*.ts"]
+comment_prefixes = ["//"]
+grammar = { version = "0.23.2", checksum = "blake3:5ca218b308ae51189c7c2fbae1282d1efb0cdaa1998fa2ca69a111e8027d0b86" }
+tests = { commit = "f5de49e19e36587bcc63ba94f00bc0a45d155f57", checksum = "blake3:e884f580e6b6f22c3e68eefd24623b347281c20679d12f8dc24b7905f6ba4aa6" }
+
 [rules]
 programs = [".mara/rules/*.dl"]
 

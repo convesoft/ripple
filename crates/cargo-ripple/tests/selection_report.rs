@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::store::DEFAULT_PATH;
 use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
 use rusqlite::Connection;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value as Json, json};
 
 mod common;
@@ -92,6 +94,18 @@ esac
 PATH="$REAL_PATH" exec cargo "$@"
 "#;
 
+/// Names its process and waits if `BLOCK` is set.
+const BUILD_SCRIPT: &str = "\
+fn main() {
+    println!(\"cargo::rerun-if-env-changed=BLOCK\");
+    if std::env::var_os(\"BLOCK\").is_none() { return; }
+    let scratch = std::path::PathBuf::from(std::env::var_os(\"SCRATCH\").unwrap());
+    std::fs::write(scratch.join(\"staged\"), std::process::id().to_string()).unwrap();
+    std::fs::rename(scratch.join(\"staged\"), scratch.join(\"blocked\")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+";
+
 /// The files of the fixture, without Git or ignore rules.
 fn workspace() -> Project {
     let project = Project::new();
@@ -164,15 +178,19 @@ impl Project {
         fs::write(path, text.replacen(before, after, 1)).unwrap();
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(RIPPLE)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(RIPPLE);
+        command
             .arg("ripple")
             .args(args)
             .current_dir(self.root())
             .env_clear()
-            .envs(&self.environment)
-            .output()
-            .unwrap()
+            .envs(&self.environment);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     /// From now on, a call that builds or lists tests fails and leaves a record.
@@ -747,4 +765,70 @@ fn a_collection_keeps_the_recorded_inputs_in_its_target_directory() {
     project.edit("data/table.csv", "1", "2");
     let (paths, _) = project.selected(&args);
     assert_eq!(paths, ["data/math.rs", "data/table.csv"]);
+}
+
+/// The parent of a process. `None` if it has ended, even if nobody has waited for it.
+fn parent(process: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    let mut fields = fields.split(' ');
+    let state = fields.next().unwrap();
+    (!matches!(state, "Z" | "X")).then(|| fields.next().unwrap().parse().unwrap())
+}
+
+/// The signal goes to Ripple alone, as `kill` sends it.
+// @mara verifies ADR-NODE-API
+// @mara verifies ADR-INTERRUPTION
+// @mara verifies REQ-READ-ONLY
+#[test]
+fn an_interrupted_selection_stops_its_build_and_reports_an_error() {
+    let project = collected(&[]);
+    write(&project.root(), "crates/store/build.rs", BUILD_SCRIPT);
+    project.commit();
+    let output = project.run(&["collect", "--full", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    project.edit(LIBRARY, "{ 1 }", "{ 9 }");
+    let store = project.root().join(DEFAULT_PATH);
+    let before = listing(store.parent().unwrap());
+
+    let blocked = project.base.join("blocked");
+    for (name, signal) in [("SIGINT", Signal::INT), ("SIGTERM", Signal::TERM)] {
+        let ripple = project
+            .command(&["select", "--json"])
+            .env("BLOCK", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while !blocked.exists() {
+            assert!(Instant::now() < end, "the build did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let script = fs::read_to_string(&blocked).unwrap().parse().unwrap();
+        fs::remove_file(&blocked).unwrap();
+        // The build script, Cargo, and nextest.
+        let tools: Vec<u32> = std::iter::successors(Some(script), |process| parent(*process))
+            .take_while(|process| *process != ripple.id())
+            .collect();
+        assert!(tools.len() >= 3, "{tools:?}");
+
+        kill_process(Pid::from_child(&ripple), signal).unwrap();
+        let output = ripple.wait_with_output().unwrap();
+        let left: Vec<_> = tools
+            .iter()
+            .filter(|tool| parent(**tool).is_some())
+            .collect();
+        assert!(left.is_empty(), "{name} left {left:?} of {tools:?}");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert_eq!(
+            report["failure"]["reason"],
+            format!("{name} stopped the selection")
+        );
+        assert_eq!(report["failure"]["previous_baseline"], "intact");
+        assert_eq!(before, listing(store.parent().unwrap()));
+    }
+    assert_eq!(names(&project.select(&[])).len(), 3);
 }

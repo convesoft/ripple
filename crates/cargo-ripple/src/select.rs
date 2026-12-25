@@ -1,6 +1,7 @@
 //! Reports which tests a change affects, or why the full suite must run. Nothing here decides that.
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use serde::Serialize;
@@ -12,6 +13,7 @@ use crate::decision::{Answer, Changes, Decision, Fallback, Stop, decide};
 use crate::items::SourcePath;
 use crate::items::workspace::InputChange;
 use crate::nextest::{DiscoveryError, Nextest};
+use crate::process::Watch;
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::selection::{Cause, Effect, PathEffect, Reason};
 use crate::status::{Program, Reasons as Incompatibility};
@@ -112,11 +114,43 @@ impl Content for Selected {
 /// Select the affected tests of the suite that `nextest` requests, with the baseline at `path` or
 /// at its usual place. This can build the tests, but it runs none.
 // @mara implements REQ-READ-ONLY
+// @mara implements ADR-NODE-API
 pub fn select(nextest: &Nextest, path: Option<&Path>) -> Report<Selected> {
+    let watch = match Watch::start() {
+        Ok(watch) => watch,
+        Err(error) => return Report::failed(unwatched("selection", &error), None),
+    };
+    let failed = |failure, content| {
+        let failure = interrupted(failure, &watch, "selection", "Select again.");
+        Report::failed(failure, content)
+    };
     match decide(nextest, path, describe) {
         Ok((content, None)) => Report::success(content),
-        Ok((content, Some(failure))) => Report::failed(failure, Some(content)),
-        Err(error) => Report::failed(undecided(&error), None),
+        Ok((content, Some(failure))) => failed(failure, Some(content)),
+        Err(error) => failed(undecided(&error), None),
+    }
+}
+
+/// The failure if nothing would stop the tools after a signal. `what` was about to start.
+pub(crate) fn unwatched(what: &str, error: &io::Error) -> Failure {
+    Failure {
+        code: FailureCode::Error,
+        reason: format!("cannot prepare the {what}: {error}"),
+        recovery: "Try again.".into(),
+        previous_baseline: PreviousBaseline::Unverified,
+    }
+}
+
+/// Name the signal that stopped `what`. It also makes the tools fail, and that is not the cause.
+// @mara implements ADR-INTERRUPTION
+pub(crate) fn interrupted(failure: Failure, watch: &Watch, what: &str, recovery: &str) -> Failure {
+    match (failure.code, watch.received()) {
+        (FailureCode::Error, Some(signal)) => Failure {
+            reason: format!("{signal} stopped the {what}"),
+            recovery: recovery.into(),
+            ..failure
+        },
+        _ => failure,
     }
 }
 
@@ -297,7 +331,7 @@ impl TestReason {
 impl Cause {
     /// The stable code in the report.
     // @mara implements ADR-SELECT-REPORT
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Unparsed => "unparsed",
             Self::OutsideFunctions => "outside-functions",
@@ -314,7 +348,9 @@ impl Cause {
 
 impl Change {
     // @mara implements ADR-SELECT-REPORT
-    fn of((path, (change, found)): (&&SourcePath, &(&InputChange, PathEffect<'_>))) -> Self {
+    pub(crate) fn of(
+        (path, (change, found)): (&&SourcePath, &(&InputChange, PathEffect<'_>)),
+    ) -> Self {
         let none = Default::default();
         let (effect, causes, packages) = match &found.effect {
             Effect::Harmless => ("harmless", None, none),

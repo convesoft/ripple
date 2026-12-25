@@ -4,6 +4,8 @@ Ripple will run only the tests a change affects in Rust workspaces that use [car
 
 The Rust library defines shared types for source items, tests, and build artifacts. `cargo ripple capabilities --json` reports the running build and what it supports. `cargo ripple collect --full` runs the suite with coverage and stores what each test ran as the baseline. `cargo ripple collect --diff` refreshes the affected tests of that baseline and keeps the coverage of the others. `cargo ripple status` inspects a baseline and explains why it does not fit the current build. `cargo ripple select --json` lists the tests that the changes since the last collection affect, or asks for the full suite. `cargo ripple run` runs those tests, or the full suite, without coverage. The `cargo-ripple` crate on crates.io is still a placeholder.
 
+[`@convesoft/ripple`](packages/ripple/README.md) gives Node programs the same reports. It is not on npm yet.
+
 - [docs/index.mara.md](docs/index.mara.md) is the entry to the documentation, kept with [Mara](https://github.com/convesoft/mara).
 - [AGENTS.md](AGENTS.md) holds the commands and the rules for contributors and coding agents.
 
