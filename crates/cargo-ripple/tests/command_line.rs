@@ -60,6 +60,7 @@ fn capabilities_are_one_versioned_result_without_a_baseline() {
             "operations": ["capabilities", "collect", "status"],
             "features": ["child-coverage"],
             "formats": {
+                "configuration": 1,
                 "database": baseline::FORMAT_VERSION,
                 "exit_status": 1,
                 "reports": { "capabilities": 1, "collect": 1, "status": 1, "usage": 1 },
