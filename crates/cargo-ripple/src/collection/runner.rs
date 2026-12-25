@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +26,8 @@ const SETTINGS_NAME: &str = "settings.json";
 const ATTEMPTS_NAME: &str = "attempts";
 /// A record lies beside its attempt directory, which can then be lost without hiding the attempt.
 const RECORD_EXTENSION: &str = "json";
+/// The runner leaves this file in the directory it creates. A profile never has this name.
+const MARK_NAME: &str = "ripple";
 /// Nextest sets this for a test and leaves it unset while it lists tests.
 pub(super) const TEST_NAME: &str = "NEXTEST_TEST_NAME";
 
@@ -40,7 +42,6 @@ struct Record {
     test_name: String,
     attempt: u32,
     test_pid: u32,
-    inode: u64,
 }
 
 /// The private files of one collection. They disappear with this value.
@@ -61,16 +62,15 @@ pub(super) struct Attempts {
 pub(super) struct Profiles {
     /// The name of the directory. Open it with [`Session::open`].
     pub directory: OsString,
-    /// The directory that the runner created. If a test moves it away, LLVM's runtime creates
-    /// another one with the same name, which lacks the earlier profiles.
-    pub inode: u64,
     pub test_pid: u32,
 }
 
 impl Session {
     pub fn create(config: &BuildConfig, platforms: &Platforms) -> io::Result<Self> {
+        // The profiles and their copies show what the tests ran. Other users have no business here.
         let directory = tempfile::Builder::new()
             .prefix("collect-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(config.scratch_parent())?;
         let path = directory.path();
         if path.as_os_str().as_encoded_bytes().contains(&b'%') {
@@ -103,6 +103,15 @@ impl Session {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let directory = openat(&self.attempts, &attempt.directory, flags, Mode::empty())?;
         Ok(directory.into())
+    }
+
+    /// Whether the runner created this directory. If a test moves or removes the original,
+    /// LLVM's runtime creates another one with the same name, which lacks the earlier profiles.
+    /// The file system can give that one the same inode number, so a mark inside tells them apart.
+    // @mara implements ADR-PROFILE-CHECKS
+    pub fn created(directory: &File) -> bool {
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        openat(directory, MARK_NAME, flags, Mode::empty()).is_ok()
     }
 
     pub fn nextest_args(&self) -> impl Iterator<Item = String> {
@@ -146,7 +155,6 @@ impl Session {
             );
             let profiles = Profiles {
                 directory: directory.to_owned(),
-                inode: record.inode,
                 test_pid: record.test_pid,
             };
             if attempts.profiles.insert(attempt, profiles).is_some() {
@@ -309,12 +317,11 @@ fn attempt_directory(session: &Path) -> io::Result<PathBuf> {
     let variable = |name: &str| {
         std::env::var(name).map_err(|error| io::Error::other(format!("{name}: {error}")))
     };
-    let mut record = Record {
+    let record = Record {
         run_id: variable("NEXTEST_RUN_ID")?,
         binary_id: variable("NEXTEST_BINARY_ID")?,
         test_name: variable(TEST_NAME)?,
         test_pid: std::process::id(),
-        inode: 0,
         attempt: variable("NEXTEST_ATTEMPT")?
             .parse()
             .map_err(io::Error::other)?,
@@ -323,7 +330,7 @@ fn attempt_directory(session: &Path) -> io::Result<PathBuf> {
         .prefix("")
         .tempdir_in(session.join(ATTEMPTS_NAME))?
         .keep();
-    record.inode = directory.metadata()?.ino();
+    File::create_new(directory.join(MARK_NAME))?;
     // This never writes through a link.
     File::create_new(directory.with_extension(RECORD_EXTENSION))?
         .write_all(&serde_json::to_vec(&record)?)?;

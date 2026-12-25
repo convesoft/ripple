@@ -422,6 +422,25 @@ fn renamed_directory() {
     std::fs::rename(directory, directory.with_file_name("renamed.json")).unwrap();
 }
 
+/// Removes the profiles of the child. This process then writes into a new directory, which the
+/// file system can give the same inode number.
+#[test]
+fn removed_directory() {
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::remove_dir_all(pattern.parent().unwrap()).unwrap();
+}
+
+/// Other users cannot reach the profiles or Ripple's copies of them.
+#[test]
+fn private_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let session = pattern.ancestors().nth(3).unwrap();
+    assert!(session.join("settings.json").exists());
+    assert_eq!(session.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+}
+
 /// Another directory takes the place of this attempt's. This process then writes into it.
 #[test]
 fn exchanged_directory() {
@@ -769,8 +788,7 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         ("mixed_children", "could not read"),
         ("failing_with_truncated_child", "could not read"),
         ("symbolic_link", "not a regular file"),
-        // Whether Ripple or LLVM rejects the file depends on the privileges of this process.
-        ("hard_link", "a profile"),
+        ("hard_link", "another name"),
     ] {
         let (attempt, stored) = outcome(name);
         let AttemptCoverage::Incomplete { known, reason } = attempt else {
@@ -839,6 +857,28 @@ fn an_entry_that_is_no_record_neither_stops_collection_nor_hides_lost_hits() {
     };
     assert!(reason.contains("replaced"), "{reason}");
     assert!(known.items.contains(&item(CALLS, "renamed_directory")));
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_new_directory_for_a_removed_one_leaves_the_attempt_incomplete() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let tests = ["removed_directory", "private_session"].map(|name| test("calls", name));
+    let collection = built.collect(&nextest, &tests, &[]).unwrap();
+    assert!(collection.tests.values().all(|result| result.passed));
+    let [removed, private] = tests
+        .each_ref()
+        .map(|test| &collection.tests[test].attempts);
+    recorded(&private[0]);
+    let [AttemptCoverage::Incomplete { known, reason }] = &removed[..] else {
+        panic!("{removed:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "removed_directory")));
+    assert!(!known.items.contains(&item(MAIN, "read")));
 }
 
 // @mara verifies REQ-PROFILE-RECOVERY

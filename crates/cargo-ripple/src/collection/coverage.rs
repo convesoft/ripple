@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io;
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -126,10 +126,13 @@ impl Snapshot {
     /// Fails only if Ripple cannot list the attempt directory or write the copy.
     // @mara implements REQ-PROFILE-RECOVERY
     // @mara implements ADR-PROFILE-CHECKS
-    fn take(session: &Session, attempt: &File, inode: u64) -> io::Result<Self> {
-        let metadata = attempt.metadata()?;
+    fn take(session: &Session, attempt: &File) -> io::Result<Self> {
         // Another directory in this place is not Ripple's to change.
-        let owner = (metadata.ino() == inode).then(|| metadata.uid());
+        let owner = if Session::created(attempt) {
+            Some(attempt.metadata()?.uid())
+        } else {
+            None
+        };
         let mut snapshot = Self {
             directory: tempfile::tempdir_in(session.directory())?,
             profiles: Vec::new(),
@@ -141,14 +144,18 @@ impl Snapshot {
             if !name.as_encoded_bytes().ends_with(b".profraw") {
                 continue;
             }
-            match read_profile(attempt, &name, owner) {
-                Ok(content) if content.is_empty() => {
-                    snapshot.lost = Some("a process left an empty profile".to_owned());
-                }
-                Ok(content) => {
-                    let copy = raw_name(snapshot.profiles.len());
-                    fs::write(snapshot.directory.path().join(copy), content)?;
-                    snapshot.profiles.push(name);
+            match open_profile(attempt, &name, owner) {
+                Ok(mut profile) => {
+                    let copy = snapshot
+                        .directory
+                        .path()
+                        .join(raw_name(snapshot.profiles.len()));
+                    // An empty copy is written again or removed with the directory.
+                    if io::copy(&mut profile, &mut File::create(copy)?)? == 0 {
+                        snapshot.lost = Some("a process left an empty profile".to_owned());
+                    } else {
+                        snapshot.profiles.push(name);
+                    }
                 }
                 Err(error) => snapshot.lost = Some(format!("a profile is unreadable: {error}")),
             }
@@ -173,29 +180,30 @@ impl Snapshot {
 /// change, and the read. `O_PATH` opens a file without read permission.
 // @mara implements REQ-PROFILE-RECOVERY
 // @mara implements ADR-PROFILE-CHECKS
-fn read_profile(directory: &File, name: &OsStr, owner: Option<u32>) -> io::Result<Vec<u8>> {
+fn open_profile(directory: &File, name: &OsStr, owner: Option<u32>) -> io::Result<File> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = File::from(openat(directory, name, flags, Mode::empty())?);
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
+    // A second name can lead to the profile of another attempt, which holds hits of another test.
+    if metadata.nlink() != 1 {
+        return Err(io::Error::other("the file has another name"));
+    }
     let path = descriptor_path(&file);
-    let mut readable = match File::open(&path) {
+    match File::open(&path) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            if owner != Some(metadata.uid()) || metadata.nlink() != 1 {
+            if owner != Some(metadata.uid()) {
                 return Err(error);
             }
             let mut permissions = metadata.permissions();
             permissions.set_mode(permissions.mode() | 0o400);
             fs::set_permissions(&path, permissions)?;
-            File::open(&path)?
+            File::open(&path)
         }
-        opened => opened?,
-    };
-    let mut content = Vec::new();
-    readable.read_to_end(&mut content)?;
-    Ok(content)
+        opened => opened,
+    }
 }
 
 impl Export {
@@ -316,7 +324,7 @@ impl Mapper {
                 return Ok(AttemptCoverage::Unusable(reason));
             }
         };
-        let mut snapshot = Snapshot::take(session, &directory, attempt.inode)?;
+        let mut snapshot = Snapshot::take(session, &directory)?;
         let mut lost = match (snapshot.lost.take(), snapshot.profiles.is_empty()) {
             (None, true) => return Ok(AttemptCoverage::Missing),
             (Some(reason), true) => return Ok(AttemptCoverage::Unusable(reason)),
@@ -602,7 +610,7 @@ mod tests {
             for _ in 0..20_000 {
                 owned.set_permissions(unreadable()).unwrap();
                 // Which of the two files it finds is up to the race.
-                let _ = read_profile(&directory, "child.profraw".as_ref(), owner);
+                let _ = open_profile(&directory, "child.profraw".as_ref(), owner);
                 if private.metadata().unwrap().permissions().mode() & 0o777 != 0 {
                     break;
                 }
