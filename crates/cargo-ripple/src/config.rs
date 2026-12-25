@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::PackageName;
 use crate::items::SourcePath;
-use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, message};
+use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, joined, message};
 use crate::process;
 
 mod packages;
@@ -187,11 +187,11 @@ impl Metadata {
         let mut command = nextest.cargo();
         command.args(["metadata", "--no-deps", "--format-version=1"]);
         if let Some(manifest) = manifest {
-            command.arg("--manifest-path").arg(manifest);
+            command.arg(joined("--manifest-path", Some(manifest)));
         }
         // A manifest can need these to load, for example to find a registry it names.
         for setting in nextest.option_values("--config") {
-            command.arg("--config").arg(setting);
+            command.arg(joined("--config", Some(setting)));
         }
         let output = process::output(&mut command).map_err(ConfigError::Start)?;
         if !output.status.success() {

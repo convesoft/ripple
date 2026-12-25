@@ -739,6 +739,53 @@ fn a_large_plan_restricts_the_profile_that_nextest_picks_under_miri() {
     assert_eq!(report["outcome"], "success", "{}", report["failure"]);
 }
 
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_runs_under_a_profile_that_looks_like_an_option() {
+    let config = "[profile.-ci]\ndefault-filter = \"binary(many)\"\n";
+    let mut project = checkout_with_many(60, config);
+    for option in [&["--", "--profile=-ci"][..], &[]] {
+        if option.is_empty() {
+            let name = "NEXTEST_PROFILE".into();
+            project.environment.insert(name, "-ci".into());
+        }
+        // Without a baseline, the plan is the full suite.
+        let report = project.run(&[&["--baseline", "none.sqlite"], option].concat());
+        assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+        assert!(project.take_ran() == many(60), "other tests ran");
+        let report = project.collect(&[&["--full", "--json"], option].concat());
+        assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+        assert!(project.take_ran() == many(60), "other tests ran");
+    }
+}
+
+/// Cargo accepts such a value only in the argument of its option.
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+#[test]
+fn paths_that_look_like_options_reach_every_command() {
+    let project = checkout();
+    let root = project.root();
+    std::os::unix::fs::symlink(".", root.join("-ws")).unwrap();
+    project.write("ws/-cargo.toml", "[env]\nFROM_CONFIG = \"1\"\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "paths"]);
+    for option in [
+        "--manifest-path=-ws/Cargo.toml",
+        "--config=-cargo.toml",
+        "--target-dir=-target",
+    ] {
+        let report = project.collect(&["--full", "--json", "--", option]);
+        assert_eq!(report["outcome"], "success", "{option}: {report}");
+        assert_eq!(project.take_ran(), ELIGIBLE, "{option}");
+        let report = project.run(&["--baseline", "none.sqlite", "--", option]);
+        assert_eq!(report["outcome"], "success", "{option}: {report}");
+        assert_eq!(project.take_ran(), ELIGIBLE, "{option}");
+    }
+}
+
 // @mara verifies ADR-TWO-INVENTORIES
 #[test]
 fn a_large_plan_keeps_the_order_of_setup_scripts() {

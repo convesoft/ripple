@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use serde::de::DeserializeOwned;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table};
 
-use super::options::{Options, Other, Parts};
+use super::options::{Options, Other, Parts, joined};
 use crate::process;
 
 /// How to call nextest for one requested suite.
@@ -147,12 +147,12 @@ impl Nextest {
         let parts = self.parts()?;
         let mut common_args = parts.global;
         if let Some(path) = self.manifest_path()? {
-            common_args.extend(["--manifest-path".into(), path]);
+            common_args.push(joined("--manifest-path", Some(path)));
         }
         common_args.extend(parts.suite);
         // Only a collection builds in a directory of its own.
         if let Some(directory) = self.option_values("--target-dir").pop() {
-            common_args.extend(["--target-dir".into(), directory]);
+            common_args.push(joined("--target-dir", Some(directory)));
         }
         Ok(Self {
             common_args,
@@ -194,7 +194,7 @@ impl Nextest {
             .args(args)
             .env("RUSTC_BOOTSTRAP", "1");
         for setting in self.option_values("--config") {
-            command.arg("--config").arg(setting);
+            command.arg(joined("--config", Some(setting)));
         }
         Ok(run("cargo config get", command)?.stdout)
     }
@@ -274,7 +274,7 @@ impl Nextest {
             !arg.starts_with(b"--config-file=") && !arg.starts_with(b"--profile=")
         });
         args.extend(["--config-file".into(), file.into()]);
-        args.extend(["--profile".into(), config.profile.clone()]);
+        args.push(joined("--profile", Some(&config.profile)));
         args.extend(self.parts()?.run);
         Ok(request)
     }

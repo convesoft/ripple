@@ -81,3 +81,14 @@ Two reviews of the first version found that a large plan could behave differentl
 
 - No test edits the configuration between the check of the JUnit destination and the start. One value now serves both. Nextest still reads the user's file itself for a small plan, and tool configurations for any plan.
 - No test shows the effect of `--profile` alone, since Ripple's own order agrees with nextest 0.9.152. It protects the plan if a later nextest picks another profile.
+
+## Follow-up: values that look like options
+
+The review of b3a89e9 found that a large run passed the profile as two arguments, `--profile` and `-ci`. Nextest read `-ci` as another option and exited with status 2, so `run` and `collect --full` ran nothing. Small plans worked.
+
+Ripple now passes the profile as `--profile=<name>`. Manifest paths, target directories, and `--config` values had the same fault for plans of any size, and now also stay in the argument of their option.
+
+Proof: two new tests of the built binary fail with the sources of b3a89e9 and pass now.
+
+- `a_large_plan_runs_under_a_profile_that_looks_like_an_option` gives the profile `-ci` as an option and through `NEXTEST_PROFILE`, to `run` and `collect --full`.
+- `paths_that_look_like_options_reach_every_command` covers `--manifest-path=-ws/Cargo.toml`, `--config=-cargo.toml`, and `--target-dir=-target`. On b3a89e9 it stops at the first of them.
