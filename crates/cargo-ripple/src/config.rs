@@ -323,6 +323,12 @@ impl Configuration {
         })
     }
 
+    /// The declared files, by name and by path.
+    pub(crate) fn runtime_paths(&self, root: &Path) -> impl Iterator<Item = (&String, PathBuf)> {
+        let names = self.runtime.iter().filter(|name| name.contains('/'));
+        names.map(move |name| (name, root.join(name)))
+    }
+
     /// The changed paths that at least one rule names. This needs no build.
     // @mara implements ADR-CHANGE-EFFECTS
     pub fn explained<'a>(
@@ -648,4 +654,13 @@ pub(crate) fn without_dots(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+/// The canonical path, also of a file or directory that does not exist.
+pub(crate) fn real(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(directory), Some(name)) => real(directory).join(name),
+            _ => path.into(),
+        })
 }

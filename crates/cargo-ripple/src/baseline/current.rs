@@ -24,7 +24,7 @@ use super::settings::{Settings, is_target_field};
 use super::{Context, InputName, Value};
 use crate::build::wrapper::INSTRUMENTATION;
 use crate::capabilities;
-use crate::config::{LocalPackage, LocalPackages, Workspace, without_dots};
+use crate::config::{LocalPackage, LocalPackages, Workspace, real, without_dots};
 use crate::items::SourcePath;
 use crate::nextest::{Nextest, open_file, read_table, run};
 
@@ -134,9 +134,8 @@ impl CurrentInputs {
         let mut files: BTreeSet<_> = files.iter().flat_map(|path| below(root, path)).collect();
         // The digest of a declared file leaves out its executable bit, so the context does not
         // explain a change to it, whatever else reads the file.
-        let declared = workspace.configuration.runtime.iter();
-        for name in declared.filter(|name| name.contains('/')) {
-            for path in below(root, &root.join(name)) {
+        for (_, path) in workspace.configuration.runtime_paths(root) {
+            for path in below(root, &path) {
                 files.remove(&path);
             }
         }
@@ -672,15 +671,6 @@ fn below(root: &Path, path: &Path) -> BTreeSet<SourcePath> {
     let names = [given, real(path)];
     let names = names.iter().filter_map(|path| path.strip_prefix(root).ok());
     names.filter_map(SourcePath::new).collect()
-}
-
-/// The canonical path, also of a file or directory that does not exist.
-fn real(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
-            (Some(directory), Some(name)) => real(directory).join(name),
-            _ => path.into(),
-        })
 }
 
 /// The settings of nextest's JUnit report that change neither which tests exist or are eligible, nor

@@ -443,6 +443,15 @@ fn replace(
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
     })
     .map_err(Stop::Setup)?;
+    if let Some(taken) = config.taken_by(file).map_err(Stop::Store)? {
+        let error = format!(
+            "the baseline {} needs the place of {}, which belongs to Ripple. Name another file \
+             with `--baseline`",
+            file.display(),
+            taken.display()
+        );
+        return Err(Stop::Setup(io::Error::other(error)));
+    }
     let capture = |known| {
         let root = &workspace.root;
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
@@ -461,9 +470,15 @@ fn replace(
             false => Ok(()),
         }
     };
-    let mut output = None;
+    let mut built = None;
     let mut list = || {
-        output = Some(config.build(&parts.build).map_err(Stop::Build)?);
+        let reserved = config.reserve().map_err(Stop::Setup)?;
+        let output = config.build(&parts.build).map_err(Stop::Build)?;
+        let declared = workspace.configuration.runtime_paths(&base.root);
+        let requested = nextest.option_values("--target-dir").pop();
+        let requested = requested.map(|path| nextest.working_directory.join(path));
+        reserved.link(declared, requested).map_err(Stop::Setup)?;
+        built = Some((output, reserved));
         let suite = config.nextest(&parts.suite, &parts.filters);
         let suite = suite.discover_beside(Some(Protected {
             baseline: file.into(),
@@ -518,7 +533,8 @@ fn replace(
         Some(suite) => suite,
         None => list()?,
     };
-    let mut output = output.expect("a listing builds the suite first");
+    // Another collection can change the build directory once `_reserved` goes out of scope.
+    let (mut output, _reserved) = built.expect("a listing builds the suite first");
     // An edit to a source that Git ignores goes unnoticed.
     // @mara implements ADR-BASELINE-VALUE
     output.traceable &= output.sources.iter().all(|source| {

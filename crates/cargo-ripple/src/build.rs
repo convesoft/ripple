@@ -2,6 +2,7 @@
 
 mod config;
 mod output;
+mod runtime;
 #[doc(hidden)]
 pub mod wrapper;
 
