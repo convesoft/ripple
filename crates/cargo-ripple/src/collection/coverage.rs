@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::Range;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -99,23 +100,44 @@ struct Region(usize, usize, usize, usize, u64, usize, IgnoredAny, u64);
 
 const CODE_REGION: u64 = 0;
 
-/// Where LLVM's tools work on one attempt.
+/// Where LLVM's tools work on one attempt. It holds only names that Ripple chose. In the attempt
+/// directory, a test could put links in their place.
 struct Workspace {
-    /// The attempt directory. Profile names are relative to it.
-    profiles: File,
-    /// Ripple's own files. In the attempt directory, a test could put links in their place.
     scratch: TempDir,
+    /// The links from [`raw_name`] lead through this descriptor.
+    _profiles: File,
+}
+
+const MERGED: &str = "merged.profdata";
+
+/// The link to a staged profile, by its position.
+///
+/// LLVM's input list has no quoting. It skips a line that starts with `#`, trims spaces, and takes
+/// the text before a comma for a weight. A test can choose any name for a profile.
+fn raw_name(index: usize) -> String {
+    format!("{index}.profraw")
 }
 
 impl Workspace {
-    fn command(&self, tool: &Path) -> Command {
-        let mut command = Command::new(tool);
-        command.current_dir(descriptor_path(&self.profiles));
-        command
+    // @mara implements ADR-PROFILE-CHECKS
+    fn create(session: &Session, directory: File, profiles: &[OsString]) -> io::Result<Self> {
+        let scratch = tempfile::tempdir_in(session.directory())?;
+        // `/proc/self` would name LLVM's process, which does not inherit the descriptor.
+        let target = format!("/proc/{}/fd/{}", std::process::id(), directory.as_raw_fd());
+        for (index, profile) in profiles.iter().enumerate() {
+            let link = scratch.path().join(raw_name(index));
+            symlink(Path::new(&target).join(profile), link)?;
+        }
+        Ok(Self {
+            scratch,
+            _profiles: directory,
+        })
     }
 
-    fn merged(&self) -> PathBuf {
-        self.scratch.path().join("merged.profdata")
+    fn command(&self, tool: &Path) -> Command {
+        let mut command = Command::new(tool);
+        command.current_dir(self.scratch.path());
+        command
     }
 }
 
@@ -237,32 +259,31 @@ impl Mapper {
                 return Ok(AttemptCoverage::Unusable(reason));
             }
         };
-        let Staged { mut profiles, lost } = Staged::read(&directory)?;
+        let Staged { profiles, mut lost } = Staged::read(&directory)?;
+        if directory.metadata()?.ino() != attempt.inode {
+            lost = Some("the directory for its profiles was replaced".to_owned());
+        }
         let mut lost = match (lost, profiles.is_empty()) {
             (None, true) => return Ok(AttemptCoverage::Missing),
             (Some(reason), true) => return Ok(AttemptCoverage::Unusable(reason)),
             (lost, false) => lost,
         };
-        let workspace = Workspace {
-            profiles: directory,
-            scratch: tempfile::tempdir_in(session.directory())?,
-        };
-        let mut merged = self.merge(&workspace, &profiles)?;
+        let workspace = Workspace::create(session, directory, &profiles)?;
+        let all: Vec<_> = (0..profiles.len()).map(raw_name).collect();
+        let mut merged = self.merge(&workspace, &all, MERGED)?;
         if !merged.status.success() {
             // One bad profile fails the merge of all of them.
-            let bad = self.drop_corrupt(&workspace, &mut profiles)?;
-            if profiles.is_empty() {
+            let (usable, reason) = self.check_each(&workspace, &profiles)?;
+            if usable.is_empty() {
                 return Ok(unusable(&merged));
             }
-            if let Some(bad) = bad {
-                lost = Some(format!("LLVM could not read a profile: {}", stderr(&bad)));
-                merged = self.merge(&workspace, &profiles)?;
-            }
+            lost = Some(reason);
+            merged = self.merge(&workspace, &usable, MERGED)?;
         }
         if !merged.status.success() {
             return Ok(unusable(&merged));
         }
-        let shown = self.binary_ids(&workspace, &workspace.merged())?;
+        let shown = self.binary_ids(&workspace, MERGED)?;
         if !shown.status.success() {
             return Ok(unusable(&shown));
         }
@@ -287,7 +308,7 @@ impl Mapper {
                 "--ignore-filename-regex=.",
                 "--instr-profile",
             ]);
-            export.arg(workspace.merged());
+            export.arg(MERGED);
             for object in &objects {
                 export.arg("--object").arg(&object.path);
             }
@@ -324,49 +345,49 @@ impl Mapper {
         })
     }
 
-    fn merge(&self, workspace: &Workspace, profiles: &[OsString]) -> io::Result<Output> {
+    fn merge(&self, workspace: &Workspace, inputs: &[String], to: &str) -> io::Result<Output> {
         // A test can start more children than one command line can name.
-        let names = workspace.scratch.path().join("profiles");
-        let mut list = File::create(&names)?;
-        for profile in profiles {
-            writeln!(list, "{}", profile.display())?;
-        }
-        let mut input = OsString::from("--input-files=");
-        input.push(names);
+        let list = "inputs";
+        fs::write(workspace.scratch.path().join(list), inputs.join("\n"))?;
         workspace
             .command(&self.profdata)
-            .args(["merge", "--sparse"])
-            .arg(input)
-            .arg("-o")
-            .arg(workspace.merged())
+            .args(["merge", "--sparse", "--input-files", list, "-o", to])
             .output()
     }
 
-    fn binary_ids(&self, workspace: &Workspace, profile: &Path) -> io::Result<Output> {
+    fn binary_ids(&self, workspace: &Workspace, profile: &str) -> io::Result<Output> {
         workspace
             .command(&self.profdata)
-            .args(["show", "--binary-ids"])
-            .arg(profile)
+            .args(["show", "--binary-ids", profile])
             .output()
     }
 
-    /// Keep the profiles that LLVM accepts on their own. Returns LLVM's first complaint.
+    /// Convert each profile alone after a failed merge. Returns the files that LLVM wrote, which
+    /// no test process can change any more, and why hits are lost.
+    ///
+    /// If every profile now passes, one changed since the merge. Some process was still running,
+    /// and nothing shows that it has finished writing. Hits may still be missing.
     // @mara implements ADR-PROFILE-CHECKS
-    fn drop_corrupt(
+    fn check_each(
         &self,
         workspace: &Workspace,
-        profiles: &mut Vec<OsString>,
-    ) -> io::Result<Option<Output>> {
+        profiles: &[OsString],
+    ) -> io::Result<(Vec<String>, String)> {
+        let mut usable = Vec::new();
         let mut bad = None;
-        for profile in std::mem::take(profiles) {
-            let checked = self.merge(workspace, std::slice::from_ref(&profile))?;
+        for (index, profile) in profiles.iter().enumerate() {
+            let converted = format!("{index}.profdata");
+            let checked = self.merge(workspace, &[raw_name(index)], &converted)?;
             if checked.status.success() {
-                profiles.push(profile);
+                usable.push(converted);
             } else {
-                bad.get_or_insert(checked);
+                bad.get_or_insert_with(|| {
+                    format!("LLVM could not read {profile:?}: {}", stderr(&checked))
+                });
             }
         }
-        Ok(bad)
+        let changed = || "a profile changed while Ripple read it".to_owned();
+        Ok((usable, bad.unwrap_or_else(changed)))
     }
 
     /// A child can run the same binary. A test can also replace itself with another
@@ -389,8 +410,12 @@ impl Mapper {
         if profiles.iter().all(from_test) {
             return Ok(true);
         }
-        for file in profiles.iter().filter(|file| from_test(file)) {
-            let shown = self.binary_ids(workspace, file.as_ref())?;
+        for (index, _) in profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| from_test(file))
+        {
+            let shown = self.binary_ids(workspace, &raw_name(index))?;
             if shown.status.success()
                 && binary_ids(&String::from_utf8_lossy(&shown.stdout)).contains(&object.build_id)
             {
@@ -453,7 +478,8 @@ impl Staged {
         };
         for entry in fs::read_dir(descriptor_path(directory))? {
             let name = entry?.file_name();
-            if Path::new(&name).extension() != Some("profraw".as_ref()) {
+            // `Path::extension` finds none in a file named `.profraw`.
+            if !name.as_encoded_bytes().ends_with(b".profraw") {
                 continue;
             }
             match make_readable(directory, &name, owner) {
@@ -563,7 +589,6 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use rustix::fs::{CWD, RenameFlags, renameat_with};

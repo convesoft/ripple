@@ -280,7 +280,11 @@ Open every staged profile before LLVM sees it. `llvm-profdata` from LLVM 23.1 cr
 
 A child that outlives its test can replace a file or directory at any time. Open the attempt directory without following a link, and reach its profiles through that descriptor. Check a profile and change its permissions through one descriptor of the profile. If something other than a directory took the place of the attempt directory, the attempt has no usable coverage. Keep the runner's record beside the directory, so the test's result still counts. Write Ripple's own files outside the attempt directory, where a test cannot have left links in their place.
 
-Merge all profiles of an attempt at once. If that fails, merge each one alone, drop those that fail, and merge the rest. An attempt without a corrupt profile therefore needs no extra process.
+Merge all profiles of an attempt at once. If that fails, convert each one alone, drop those that fail, and merge the converted files. An attempt without a corrupt profile therefore needs no extra process. No test process can change the converted files.
+
+A failed first merge always makes the attempt incomplete, even if every profile then passes alone. In that case a profile changed between the two steps, so a process was still running after the test. Nothing shows that it has finished writing.
+
+Give LLVM links with names that Ripple chose. LLVM's input list has no quoting. It skips a name that starts with `#`, trims spaces, splits at a newline, and takes the text before a comma for a weight.
 
 An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.
 

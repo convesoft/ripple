@@ -51,3 +51,14 @@ Review found two ways the permission change could reach a file outside staging. 
 - An attempt directory replaced by a link. Ripple now opens it without following links and reaches the profiles through that descriptor. Such an attempt is `Unusable`. The runner writes its record beside the directory, so the test keeps its result.
 - Files that Ripple writes for LLVM moved out of the attempt directory. A link planted there could make Ripple overwrite a file of the user.
 - The hard-link test no longer depends on the privileges of the process.
+
+## Second review follow-up
+
+Each case has a test in `tests/coverage_collection.rs` that failed on 4136525.
+
+- An attempt directory renamed to end in `.json` stopped collection, as did a file, link, or pipe with such a name. Collection now ignores entries that are not runner records. Test: `an_entry_that_is_no_record_neither_stops_collection_nor_hides_lost_hits`.
+- Ignoring the entry alone made that attempt `Recorded` without the child's hits, because LLVM's runtime creates the directory again. The record now holds the inode of the directory. A replaced directory makes the attempt `Incomplete`.
+- A profile completed between the failed merge and the individual checks lost every hit. Collection now merges the files that the checks converted, and the attempt is `Incomplete`. The process was still running after the test, and nothing shows that it had finished writing. Test: `a_profile_completed_after_the_failed_merge_keeps_every_usable_hit`.
+- A profile name that starts with `#` was skipped, and the attempt was `Recorded`. Leading spaces, a newline, a comma, or invalid UTF-8 made it `Incomplete`. LLVM now sees only links with names that Ripple chose. A file named exactly `.profraw` was also skipped without notice. Test: `the_name_of_a_profile_cannot_hide_its_hits`.
+
+Ruled out: naming profiles on the command line, which has a length limit.

@@ -200,7 +200,7 @@ fn program_workspace() -> Project {
     project.write("ws/app/src/main.rs", PROGRAM);
     project.write(
         "ws/app/tests/calls.rs",
-        r#"use std::os::unix::process::CommandExt;
+        r##"use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -413,6 +413,74 @@ fn replaced_directory() {
     std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o0)).unwrap();
 }
 
+/// Moves the profiles of the child away. This process then writes into a new directory.
+#[test]
+fn renamed_directory() {
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, directory.with_file_name("renamed.json")).unwrap();
+}
+
+#[test]
+fn stray_entries() {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let beside = |name: &str| pattern.parent().unwrap().with_file_name(name);
+    std::fs::write(beside("text.json"), "not a record").unwrap();
+    std::os::unix::fs::symlink("missing", beside("link.json")).unwrap();
+    assert!(Command::new("mkfifo").arg(beside("pipe.json")).status().unwrap().success());
+}
+
+/// The parent's profile is intact. Those of the child are cut short until the test harness
+/// puts the complete ones back.
+#[test]
+fn late_child() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_app")).arg("read").spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    let late = PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("late");
+    std::fs::create_dir(&late).unwrap();
+    for path in profiles(child.id()) {
+        std::fs::copy(&path, late.join(path.file_name().unwrap())).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+        std::fs::write(late.with_extension("directory"), path.parent().unwrap().to_str().unwrap())
+            .unwrap();
+    }
+}
+
+/// Start a child whose profiles have this text before their usual names.
+fn start_with_prefix(prefix: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let name = [prefix, b"%p-%m.profraw"].concat();
+    let pattern = pattern.with_file_name(std::ffi::OsStr::from_bytes(&name));
+    let status = Command::new(env!("CARGO_BIN_EXE_app"))
+        .arg("read")
+        .env("LLVM_PROFILE_FILE", pattern)
+        .status();
+    assert!(status.unwrap().success());
+}
+
+macro_rules! prefixes {
+    ($($name:ident: $prefix:expr;)*) => {
+        $(#[test] fn $name() { start_with_prefix($prefix); })*
+    };
+}
+prefixes! {
+    name_comment: b"#";
+    name_spaces: b" \t";
+    name_newline: b"first\n#second";
+    name_weight: b"1,";
+    name_option: b"--";
+    name_bytes: b"\xff";
+}
+
+#[test]
+fn name_extension_only() {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::write(pattern.with_file_name(".profraw"), "").unwrap();
+}
+
 #[test]
 fn outdated_program() {
     start(PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("outdated"), "read");
@@ -430,7 +498,7 @@ fn environment() {
     generated();
     assert_eq!(std::env::var_os("RUSTC_WRAPPER"), std::env::var_os("EXPECTED_WRAPPER"));
 }
-"#,
+"##,
     );
     project
 }
@@ -743,6 +811,118 @@ fn an_unusable_profile_costs_only_its_own_hits() {
     let (stopped, _) = mismatch(built.collect(&nextest, &plan, &args));
     assert_eq!(stopped.missing, set(&[skipped]));
     assert_eq!(stopped.results, BTreeMap::from([(failing, false)]));
+}
+
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies REQ-PROFILE-RECOVERY
+#[test]
+fn an_entry_that_is_no_record_neither_stops_collection_nor_hides_lost_hits() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let tests = ["renamed_directory", "stray_entries"].map(|name| test("calls", name));
+    let collection = built.collect(&nextest, &tests, &[]).unwrap();
+    assert!(collection.tests.values().all(|result| result.passed));
+    let [renamed, stray] = tests
+        .each_ref()
+        .map(|test| &collection.tests[test].attempts);
+    recorded(&stray[0]);
+    let [AttemptCoverage::Incomplete { known, reason }] = &renamed[..] else {
+        panic!("{renamed:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "renamed_directory")));
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn the_name_of_a_profile_cannot_hide_its_hits() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let names = [
+        "name_bytes",
+        "name_comment",
+        "name_newline",
+        "name_option",
+        "name_spaces",
+        "name_weight",
+    ];
+    let mut tests = names.map(|name| test("calls", name)).to_vec();
+    let bare = test("calls", "name_extension_only");
+    tests.push(bare.clone());
+    let mut collection = built.collect(&nextest, &tests, &[]).unwrap();
+    let bare = collection.tests.remove(&bare).unwrap().attempts;
+    let wrong: Vec<_> = collection
+        .tests
+        .iter()
+        .filter(|(_, result)| {
+            !matches!(&result.attempts[..], [AttemptCoverage::Recorded(coverage)]
+                if coverage.items.contains(&item(MAIN, "read")))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let [AttemptCoverage::Incomplete { reason, .. }] = &bare[..] else {
+        panic!("{bare:?}")
+    };
+    assert!(reason.contains("empty profile"), "{reason}");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_profile_completed_after_the_failed_merge_keeps_every_usable_hit() {
+    let mut project = program_workspace();
+    // Discovery names a toolchain whose `llvm-profdata` completes the profiles right after the
+    // first merge fails. All the work is still done by the real tools.
+    let cargo = project.environment[&OsString::from("CARGO")].clone();
+    let listing = project.script(
+        "cargo-list",
+        r#"#!/bin/sh
+if [ "$1 $2" = "nextest list" ]; then
+    "$REAL_CARGO" "$@" > "$SCRATCH/listing" || exit
+    tools=$(sed -n 's|.*"libdir":{[^}]*"path":"\([^"]*\)/lib"}.*|\1|p' "$SCRATCH/listing")
+    [ -n "$tools" ] || exit 1
+    ln -sfn "$tools" "$SCRATCH/real-tools"
+    exec sed "s|\"$tools/lib\"|\"$SCRATCH/tools/lib\"|g" "$SCRATCH/listing"
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    );
+    project.environment.insert("REAL_CARGO".into(), cargo);
+    project.environment.insert("CARGO".into(), listing.into());
+    let base = project.base.display();
+    project.script(
+        "tools/bin/llvm-profdata",
+        &format!(
+            "#!/bin/sh\n'{base}/real-tools/bin/llvm-profdata' \"$@\"\nstatus=$?\n\
+             if [ $status -ne 0 ] && [ -d '{base}/late' ]; then\n\
+             mv '{base}'/late/* \"$(cat '{base}/late.directory')\" && rmdir '{base}/late'\nfi\n\
+             exit $status\n"
+        ),
+    );
+    project.script(
+        "tools/bin/llvm-cov",
+        &format!("#!/bin/sh\nexec '{base}/real-tools/bin/llvm-cov' \"$@\"\n"),
+    );
+    let built = project.build(&["--test", "calls"]);
+    let late = test("calls", "late_child");
+    let collection = built
+        .collect(
+            &built.nextest(&["--test", "calls"]),
+            std::slice::from_ref(&late),
+            &[],
+        )
+        .unwrap();
+    assert!(!project.base.join("late").exists(), "no merge failed");
+    let attempts = &collection.tests[&late].attempts;
+    let [AttemptCoverage::Incomplete { known, reason }] = &attempts[..] else {
+        panic!("{attempts:?}")
+    };
+    assert!(reason.contains("changed"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "late_child")));
+    assert!(known.items.contains(&item(MAIN, "read")));
 }
 
 /// Two test binaries repeat the names `one` and `two`. Only `first` has the failing `broken`.
