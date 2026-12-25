@@ -136,7 +136,7 @@ If an item disappears or its identity is ambiguous, include all tests linked to 
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-RUN-PLAN |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 For the same inputs, `run` executes the tests that `select` names. A valid empty selection runs no tests. If the baseline is absent or incompatible, or Ripple cannot establish a safe selection, `select` reports why and `run` executes the full eligible suite. Both commands explain the reason for each selection or fallback.

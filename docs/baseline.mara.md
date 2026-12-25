@@ -100,7 +100,7 @@ Report the same baseline identity for the same published snapshot. A replacement
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-REFRESH-OUTCOME |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 | Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 
