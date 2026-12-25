@@ -3,14 +3,17 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde::Deserialize;
 
 use super::config::Package;
+use super::wrapper::{UNIT_EXTENSION, Unit, is_under};
 use super::{ArtifactId, BuildArtifact, BuildConfig};
-use crate::nextest::TestBinaryId;
+use crate::items::rust::{can_invoke_macros, can_replace_standard_macros};
+use crate::nextest::{TestBinaryId, read_table};
 use crate::process;
 
 #[derive(Clone, Debug, Default)]
@@ -23,6 +26,11 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
+    /// Whether every compiler named each local source by its own path, and an edit to any of them
+    /// selects the package that compiles it. Generated files are exempt from the second part.
+    /// `sources` can still name a file outside the item root or one that no baseline holds. Also
+    /// `false` if the build does not show it.
+    pub traceable: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +59,18 @@ struct Profile {
     test: bool,
 }
 
+/// What Cargo built from one target of a local package.
+struct LocalArtifact {
+    /// The canonical path of the crate root.
+    target: PathBuf,
+    /// The canonical directory.
+    package: PathBuf,
+    files: BTreeSet<FileId>,
+}
+
+/// The device and inode. Cargo links some outputs of rustc to a second path.
+type FileId = (u64, u64);
+
 impl BuildConfig {
     /// Build the tests and executables with `cargo test --no-run`. Pass Cargo's options for
     /// packages, features, targets and profiles. Compiler messages go to standard error.
@@ -76,7 +96,7 @@ impl BuildConfig {
     }
 
     fn output(&self, artifacts: Vec<Artifact>) -> io::Result<BuildOutput> {
-        let mut local_targets = BTreeSet::new();
+        let mut local = Vec::new();
         let mut output = BuildOutput::default();
         for artifact in artifacts {
             let package = self.packages.get(&artifact.package_id).ok_or_else(|| {
@@ -97,7 +117,11 @@ impl BuildConfig {
                 );
             }
             if package.local {
-                local_targets.insert(artifact.target.src_path.canonicalize()?);
+                local.push(LocalArtifact {
+                    target: artifact.target.src_path.canonicalize()?,
+                    package: package.dir.canonicalize()?,
+                    files: file_ids(&artifact.filenames),
+                });
             }
             if let Some(path) = &artifact.executable {
                 output.artifacts.push(BuildArtifact {
@@ -106,39 +130,126 @@ impl BuildConfig {
                 });
             }
         }
-        output.sources = self.sources(local_targets)?;
+        (output.sources, output.traceable) = self.sources(&local)?;
         Ok(output)
     }
 
-    /// Collect the inputs rustc recorded for these targets, including files from `include!`.
+    /// Collect the inputs rustc recorded for the targets of these artifacts, including files from
+    /// `include!`. Also returns [`BuildOutput::traceable`].
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
-    fn sources(&self, targets: BTreeSet<PathBuf>) -> io::Result<BTreeSet<PathBuf>> {
+    fn sources(&self, artifacts: &[LocalArtifact]) -> io::Result<(BTreeSet<PathBuf>, bool)> {
+        let targets: BTreeSet<_> = artifacts.iter().map(|artifact| &artifact.target).collect();
+        let existing = self.output_dirs.iter().filter(|dir| dir.exists());
+        let output_dirs: Vec<_> = existing
+            .map(|dir| dir.canonicalize())
+            .collect::<io::Result<_>>()?;
+        let own = self.root.canonicalize()?;
         let mut sources = BTreeSet::new();
+        let mut traceable = true;
+        // The artifacts whose own compilation the wrapper saw, by index.
+        let mut seen = BTreeSet::new();
         for file in dependency_files(&self.root)? {
             // rustc runs in the workspace root and gets absolute paths for other packages.
             // An older build in this directory can name a file that is gone.
-            let inputs: Vec<PathBuf> = parse_dependencies(&std::fs::read(&file)?)
+            let record = Dependencies::parse(&std::fs::read(&file)?);
+            let inputs: Vec<PathBuf> = record
+                .inputs
                 .iter()
                 .filter_map(|input| self.plan.workspace_root.join(input).canonicalize().ok())
                 .collect();
-            if inputs.iter().any(|input| targets.contains(input)) {
-                sources.extend(inputs);
+            if !inputs.iter().any(|input| targets.contains(input)) {
+                continue;
             }
+            // Cargo writes such files too, without a unit.
+            if let Some((package, renames_paths)) = unit(&file)? {
+                traceable &= !renames_paths;
+                let outputs = file_ids(&record.outputs);
+                for (index, artifact) in artifacts.iter().enumerate() {
+                    if artifact.package == package && !artifact.files.is_disjoint(&outputs) {
+                        seen.insert(index);
+                        // A source without a known path could be anywhere.
+                        traceable &= inputs.len() == record.inputs.len();
+                    }
+                }
+                for input in &inputs {
+                    // What a build script generated follows from its own inputs. No edit to another
+                    // file in an output directory is sure to be noticed.
+                    traceable &= input.starts_with(&own)
+                        || !is_under(input, &output_dirs) && selects(input, &package);
+                }
+            }
+            sources.extend(inputs);
         }
-        if let Some(target) = targets.difference(&sources).next() {
+        if let Some(target) = targets.iter().find(|target| !sources.contains(**target)) {
             return Err(io::Error::other(format!(
                 "the build recorded no inputs for {}",
                 target.display()
             )));
         }
-        for dir in self.output_dirs.iter().filter(|dir| dir.exists()) {
-            let dir = dir.canonicalize()?;
-            sources.retain(|source| !source.starts_with(&dir));
-        }
-        Ok(sources)
+        traceable = traceable
+            && seen.len() == artifacts.len()
+            && !sources.iter().any(|source| replaces_macros(source));
+        sources.retain(|source| !is_under(source, &output_dirs));
+        Ok((sources, traceable))
     }
+}
+
+/// The package that a dependency file belongs to, and [`Unit::renames_paths`].
+fn unit(dependencies: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    let unit = match std::fs::read(dependencies.with_extension(UNIT_EXTENSION)) {
+        Ok(unit) => serde_json::from_slice::<Unit>(&unit)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // An older build can name a package that is gone.
+    let package = unit.package.and_then(|package| package.canonicalize().ok());
+    Ok(package.map(|package| (package, unit.renames_paths)))
+}
+
+fn file_ids(files: &[PathBuf]) -> BTreeSet<FileId> {
+    let metadata = files.iter().filter_map(|file| file.metadata().ok());
+    metadata.map(|file| (file.dev(), file.ino())).collect()
+}
+
+/// Whether [`can_replace_standard_macros`] holds for a compiled file. The replacement can apply in
+/// other files of the crate.
+fn replaces_macros(source: &Path) -> bool {
+    let bytes = std::fs::read(source).ok();
+    let text = bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+    text.and_then(can_replace_standard_macros)
+        // Data from `include_bytes!` need not be Rust.
+        .unwrap_or(source.extension() == Some(OsStr::new("rs")))
+}
+
+/// Whether an edit outside every function of `source` selects `package`. It selects the package
+/// whose directory is nearest above the file, and the full suite if there is none. In a file that
+/// is no `.rs` file, Ripple sees no functions, and the edit can select only the tests with hits.
+// @mara implements ADR-BASELINE-VALUE
+fn selects(source: &Path, package: &Path) -> bool {
+    if source.extension() != Some(OsStr::new("rs")) {
+        match std::fs::read(source) {
+            // rustc accepts no other encoding.
+            Ok(bytes) if !std::str::from_utf8(&bytes).is_ok_and(can_invoke_macros) => {}
+            _ => return false,
+        }
+    }
+    for directory in source.ancestors().skip(1) {
+        if directory == package {
+            return true;
+        }
+        let manifest = directory.join("Cargo.toml");
+        let is_package = |table: toml::Table| {
+            ["package", "project"]
+                .iter()
+                .any(|key| table.contains_key(*key))
+        };
+        if manifest.exists() && read_table(&manifest).map_or(true, is_package) {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_artifacts(messages: &[u8]) -> io::Result<Vec<Artifact>> {
@@ -198,17 +309,29 @@ fn dependency_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Read the prerequisites of the first rule. A backslash escapes a space in a path.
-fn parse_dependencies(content: &[u8]) -> Vec<String> {
-    let content = String::from_utf8_lossy(content);
-    let Some((_, files)) = content.lines().find_map(|line| line.split_once(": ")) else {
-        return Vec::new();
-    };
-    files
-        .replace("\\ ", "\0")
-        .split_whitespace()
-        .map(|file| file.replace('\0', " "))
-        .collect()
+/// A dependency file. Each output of rustc has a rule with the same inputs.
+struct Dependencies {
+    outputs: Vec<PathBuf>,
+    inputs: Vec<String>,
+}
+
+impl Dependencies {
+    /// rustc separates paths with a space, writes a space in a path as `\ `, and escapes nothing
+    /// else.
+    fn parse(content: &[u8]) -> Self {
+        let content = String::from_utf8_lossy(content);
+        let rules = content.split('\n').filter(|line| !line.starts_with('#'));
+        let rules: Vec<_> = rules.filter_map(|line| line.split_once(": ")).collect();
+        let unescape = |path: &str| path.replace('\0', " ");
+        let inputs = rules.first().map_or("", |(_, inputs)| inputs);
+        let inputs = inputs.replace("\\ ", "\0");
+        let inputs = inputs.split(' ').filter(|input| !input.is_empty());
+        let outputs = rules.iter().map(|(output, _)| output.replace("\\ ", " "));
+        Self {
+            outputs: outputs.map(PathBuf::from).collect(),
+            inputs: inputs.map(unescape).collect(),
+        }
+    }
 }
 
 #[cfg(test)]

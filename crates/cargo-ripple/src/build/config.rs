@@ -101,12 +101,14 @@ impl BuildConfig {
         let metadata: Metadata = serde_json::from_slice(&run("cargo metadata", command)?.stdout)?;
 
         let external_roots = external_roots(&options)?;
+        let settings = cargo_config(&options, &["--show-origin"])?;
         let plan = Plan {
             version: PLAN_VERSION,
             instrumented_externals: instrumented_externals(&metadata, &external_roots),
             workspace_root: metadata.workspace_root,
             external_roots,
-            user_wrapper: user_wrapper(&options)?,
+            user_wrapper: user_wrapper(&options, &settings)?,
+            user_compiler: names_compiler(&options, &settings),
         };
         let content = serde_json::to_vec_pretty(&plan)?;
         let mut hasher = DefaultHasher::new();
@@ -296,8 +298,34 @@ fn external_roots(options: &BuildOptions) -> io::Result<Vec<PathBuf>> {
     Ok(vec![home.join("registry/src"), home.join("git/checkouts")])
 }
 
-/// Find the wrapper Cargo would use without Ripple.
-fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
+/// Only Cargo can apply its includes, merging and `--config` rules. `cargo config` is unstable, so
+/// enable it for this process alone. If it disappears, fail here rather than build without the
+/// user's wrapper.
+fn cargo_config(options: &BuildOptions, args: &[&str]) -> io::Result<String> {
+    let mut command = options.cargo(["-Zunstable-options", "config", "get"]);
+    command.args(args).env("RUSTC_BOOTSTRAP", "1");
+    // `cargo config` ignores this variable. It ranks just below the user's `--config`.
+    if let Some(value) = options.variable("CARGO_BUILD_RUSTC_WRAPPER") {
+        command
+            .arg("--config")
+            .arg(path_setting("build.rustc-wrapper", Path::new(value)));
+    }
+    command.args(&options.global_args);
+    String::from_utf8(run("cargo config get", command)?.stdout).map_err(io::Error::other)
+}
+
+/// Whether a variable or the configuration names the compiler, rather than Cargo finding it.
+fn names_compiler(options: &BuildOptions, settings: &str) -> bool {
+    let mut variables = ["RUSTC", "CARGO_BUILD_RUSTC"].iter();
+    variables.any(|name| options.variable(name).is_some())
+        || settings
+            .lines()
+            .any(|line| line.starts_with("build.rustc = "))
+}
+
+/// Find the wrapper Cargo would use without Ripple. `settings` lists Cargo's configuration with
+/// the origin of each value.
+fn user_wrapper(options: &BuildOptions, settings: &str) -> io::Result<Option<PathBuf>> {
     // A name without a separator is looked up on `PATH`.
     let resolve = |value: &OsStr, base: &Path| {
         let has_separator = value.as_encoded_bytes().contains(&b'/');
@@ -312,30 +340,16 @@ fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
         return Ok(resolve(value, &options.directory));
     }
 
-    // Only Cargo can apply its includes, merging and `--config` rules. `cargo config` is
-    // unstable, so enable it for this process alone. If it disappears, fail here rather than
-    // build without the user's wrapper.
-    let config = |args: &[&str]| {
-        let mut command = options.cargo(["-Zunstable-options", "config", "get"]);
-        command.args(args).env("RUSTC_BOOTSTRAP", "1");
-        // `cargo config` ignores this variable. It ranks just below the user's `--config`.
-        if let Some(value) = options.variable("CARGO_BUILD_RUSTC_WRAPPER") {
-            command
-                .arg("--config")
-                .arg(path_setting("build.rustc-wrapper", Path::new(value)));
-        }
-        command.args(&options.global_args);
-        String::from_utf8(run("cargo config get", command)?.stdout).map_err(io::Error::other)
-    };
-    let all = config(&["--show-origin"])?;
-    let Some(line) = all
+    let Some(line) = settings
         .lines()
         .find(|line| line.starts_with("build.rustc-wrapper = "))
     else {
         return Ok(None);
     };
-    let value: String =
-        serde_json::from_str(&config(&["build.rustc-wrapper", "--format=json-value"])?)?;
+    let value: String = serde_json::from_str(&cargo_config(
+        options,
+        &["build.rustc-wrapper", "--format=json-value"],
+    )?)?;
     let base = origin_base(line, &options.directory);
     let base = base.as_deref().unwrap_or(&options.directory);
     Ok(resolve(OsStr::new(&value), base))
