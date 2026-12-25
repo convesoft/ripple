@@ -42,3 +42,12 @@ Ruled out:
 - Checking every profile alone up front. It costs one process per profile in ordinary attempts.
 
 Known limit: LLVM accepts some damaged counters as valid, so not every corrupt profile is detectable.
+
+## Review follow-up
+
+Review found two ways the permission change could reach a file outside staging. Tests reproduced both on 3dc4c2b before the fix.
+
+- A profile replaced by a link between the check and the change. The check and the change now use one `O_PATH` descriptor. Test: `a_profile_replaced_during_the_check_leaves_the_new_target_alone`.
+- An attempt directory replaced by a link. Ripple now opens it without following links and reaches the profiles through that descriptor. Such an attempt is `Unusable`. The runner writes its record beside the directory, so the test keeps its result.
+- Files that Ripple writes for LLVM moved out of the attempt directory. A link planted there could make Ripple overwrite a file of the user.
+- The hard-link test no longer depends on the privileges of the process.

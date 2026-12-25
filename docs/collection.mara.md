@@ -278,6 +278,8 @@ Matching paths or file names would miss copies. Passing every built file to `llv
 
 Open every staged profile before LLVM sees it. `llvm-profdata` from LLVM 23.1 crashes on a file it cannot open, which would lose the hits of every other profile. Restore owner read access only for a regular file that has a single name and the same owner as the attempt directory. A symbolic or hard link can lead to a file of the user, so leave its permissions alone. A symbolic link always counts as a lost profile.
 
+A child that outlives its test can replace a file or directory at any time. Open the attempt directory without following a link, and reach its profiles through that descriptor. Check a profile and change its permissions through one descriptor of the profile. If something other than a directory took the place of the attempt directory, the attempt has no usable coverage. Keep the runner's record beside the directory, so the test's result still counts. Write Ripple's own files outside the attempt directory, where a test cannot have left links in their place.
+
 Merge all profiles of an attempt at once. If that fails, merge each one alone, drop those that fail, and merge the rest. An attempt without a corrupt profile therefore needs no extra process.
 
 An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.

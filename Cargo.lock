@@ -52,6 +52,7 @@ dependencies = [
  "quick-junit",
  "quote",
  "rustc-demangle",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

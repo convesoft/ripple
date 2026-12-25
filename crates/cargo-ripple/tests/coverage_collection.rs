@@ -386,6 +386,10 @@ fn symbolic_link() {
         pattern.with_file_name("link.profraw"),
     )
     .unwrap();
+    for name in ["profiles", "merged.profdata"] {
+        let link = pattern.with_file_name(name);
+        std::os::unix::fs::symlink(scratch.join("notes"), link).unwrap();
+    }
 }
 
 #[test]
@@ -393,6 +397,20 @@ fn hard_link() {
     let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
     let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
     std::fs::hard_link(scratch.join("hard"), pattern.with_file_name("link.profraw")).unwrap();
+}
+
+/// The profile of this process follows the link too.
+#[test]
+fn replaced_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let moved = PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("moved");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, directory).unwrap();
+    let private = moved.join("private.profraw");
+    std::fs::write(&private, "private").unwrap();
+    std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o0)).unwrap();
 }
 
 #[test]
@@ -625,6 +643,7 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
 #[test]
 fn an_unusable_profile_costs_only_its_own_hits() {
     let project = program_workspace();
+    project.write("notes", "the user's");
     let private = ["symbolic", "hard"].map(|name| project.base.join(name));
     for path in &private {
         fs::write(path, "private").unwrap();
@@ -639,6 +658,7 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         "only_empty",
         "only_truncated",
         "replaced",
+        "replaced_directory",
         "restrictive_umask",
         "symbolic_link",
     ];
@@ -674,7 +694,8 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         ("mixed_children", "could not read"),
         ("failing_with_truncated_child", "could not read"),
         ("symbolic_link", "not a regular file"),
-        ("hard_link", "ermission denied"),
+        // Whether Ripple or LLVM rejects the file depends on the privileges of this process.
+        ("hard_link", "a profile"),
     ] {
         let (attempt, stored) = outcome(name);
         let AttemptCoverage::Incomplete { known, reason } = attempt else {
@@ -694,14 +715,18 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         assert_eq!(gaps, [Gap::LostHits].into());
         assert!(known.items.contains_key(&item(MAIN, "rename")));
     }
-    for path in &private {
+    let moved = project.base.join("moved/private.profraw");
+    for path in private.iter().chain([&moved]) {
         let mode = path.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0, "{} changed", path.display());
     }
+    let notes = fs::read_to_string(project.base.join("notes")).unwrap();
+    assert_eq!(notes, "the user's");
 
     for (name, gap) in [
         ("only_empty", Gap::UnusableProfile),
         ("only_truncated", Gap::UnusableProfile),
+        ("replaced_directory", Gap::UnusableProfile),
         ("replaced", Gap::NoProfile),
     ] {
         let (attempt, stored) = outcome(name);
