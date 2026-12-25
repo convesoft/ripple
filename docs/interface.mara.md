@@ -248,7 +248,7 @@ List an operation or feature only when a command provides it. `child-coverage` j
 | Type | Decision |
 | --- | --- |
 | ID | ADR-DECLARED-INPUTS |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
 
@@ -278,7 +278,7 @@ This protects a declared value under its own name only. Compiler flags are store
 | Type | Decision |
 | --- | --- |
 | ID | ADR-STATUS-STATES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 | Justifies | [REQ-STATUS](#01MAN08ZA9WTAZCJ7N4VYMH8EY) |
 

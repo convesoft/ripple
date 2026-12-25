@@ -135,6 +135,24 @@ impl Request<'_> {
             versions.insert(first_line(&output));
             hosts.insert(host.to_owned());
         }
+        // A wrapper outside the checkout, such as a compiler cache, has another place on each
+        // machine, so its file name stands for it. Inside the checkout the place tells two apart.
+        for (name, value) in &mut sources {
+            let is_wrapper = matches!(
+                name.strip_prefix("CARGO_BUILD_").unwrap_or(name),
+                "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "build.rustc-wrapper"
+                    | "build.rustc-workspace-wrapper"
+            );
+            // A directory is no program, and its name would hide that.
+            let text = value.as_str().filter(|text| !text.ends_with('/'));
+            let path = text.map(Path::new).filter(|path| path.is_absolute());
+            let outside = path.filter(|path| !self.is_inside(path));
+            if let (true, Some(file)) = (is_wrapper, outside.and_then(Path::file_name)) {
+                *value = text_of(file).into();
+            }
+        }
         // These name one program. The command of a runner has arguments.
         self.hide(&mut sources, |name| {
             matches!(
@@ -424,6 +442,17 @@ impl Request<'_> {
 
     fn digest(&self, value: Json) -> Value {
         digest_of(self.portable(value))
+    }
+
+    /// Whether the path leads into the reported root, by its text or through a link to the root.
+    fn is_inside(&self, path: &Path) -> bool {
+        let root = self.root.canonicalize();
+        let leads_inside = |path: &Path| match (path.canonicalize(), &root) {
+            (Ok(path), Ok(root)) => path.starts_with(root),
+            _ => false,
+        };
+        // A program that does not exist yet still has a directory.
+        path.starts_with(self.root) || path.ancestors().any(leads_inside)
     }
 
     /// Put a digest in place of each value that is not known to be without secrets.
