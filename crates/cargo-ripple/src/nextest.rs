@@ -4,6 +4,10 @@ mod discovery;
 
 pub use discovery::{DiscoveryError, Nextest, Presence, TestBinary, TestPlan, TestSuite};
 
+pub(crate) use discovery::Platforms;
+
+use std::fmt;
+
 use crate::PackageName;
 
 // @mara enforces ADR-SHARED-IDENTITIES
@@ -21,4 +25,11 @@ pub struct TestBinaryId {
 pub struct TestId {
     pub binary: TestBinaryId,
     pub name: String,
+}
+
+/// The binary ID starts with the package name, so this names the whole identity.
+impl fmt::Display for TestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.binary.nextest_id, self.name)
+    }
 }

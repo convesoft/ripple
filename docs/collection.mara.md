@@ -99,7 +99,7 @@ Keep instrumentation for workspace members, path dependencies, vendored sources,
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-ATTRIBUTION |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
 
 Give each nextest attempt its own `LLVM_PROFILE_FILE` destination. Record the hits from the test process and its instrumented descendants under the same test. Include copies of workspace executables that inherit the variable. Map LLVM source locations to the Rust items the test exercised. A hit in a shared library alone does not establish which executable started. Keep retry attempts separate.
@@ -214,3 +214,51 @@ Rejected alternatives:
 For `collect` and `run`, compare the plan with the test results reported by nextest. Identify each test by package, nextest binary ID, and test name. Count a retried test once for this comparison and keep its attempts separate for coverage.
 
 Fail on missing or unexpected tests, even when the totals match. Name the missing and unexpected cases. A mismatch or an incomplete execution report prevents publication of a new baseline. Preserve any test failures in the result.
+
+---
+
+<a id="01MAP7GXBYSDEZX71N9D2Y1YV9"></a>
+
+## Check the collection runner against nextest's JUnit report
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-RUN-EVIDENCE |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-COLLECTION-RESULTS](#01MAN07Q6HV25N7DW6KYCTXSMC) |
+| Justifies | [REQ-EXECUTED-SET](#01MAP154GYZHCS0TBTJ73SC56G) |
+
+The collection runner records each attempt it starts. Those records alone cannot show that nextest skipped the runner or never finished a test. Read the results from nextest's [JUnit report](https://nexte.st/docs/machine-readable/junit/) and compare the plan, the report, and the runner's records.
+
+If the active nextest profile already writes a JUnit report, read that file. Otherwise add a private destination through a tool configuration file. Accept a report only if this run wrote it. Its UUID must match the run ID that the runner saw.
+
+Install the runner through Cargo's `--config` option, so tests do not inherit it. Nextest would then ignore any runner the user configured. Look for one first, and stop if it applies to a platform under test.
+
+A wrapper script can still bypass the runner. The report then names a test without a runner record. Treat that as an error, even if the test passed.
+
+Rejected alternatives:
+
+- The libtest JSON output needs an experimental variable that tests inherit. It also gives the same name to tests in a library and an executable of one package.
+- A private copy of the user's nextest configuration could move the report, but the user would lose the file they asked for.
+
+---
+
+<a id="01MAP7H0K16NWA9CTPGKAR4RP9"></a>
+
+## Identify the programs a test started by their build IDs
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-BUILD-IDS |
+| Status | Accepted |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Justifies | [REQ-ATTRIBUTION](#01MAN07Q5Q8C5GYXP0QBGJARSX) |
+
+An LLVM profile lists the build ID of each program or library that wrote it. A copied executable keeps its ID. Match these IDs with the files from the instrumented build. Export coverage only from the matching files.
+
+A shared library has its own ID. Its hits therefore never count as a start of an executable that also links it.
+
+If a profile names an unknown build ID, its hits cannot be mapped. Keep the other hits and mark the attempt incomplete. Do the same if the test process itself left no profile. Collection stops if a built file has no build ID.
+
+Matching paths or file names would miss copies. Passing every built file to `llvm-cov` for every test would cost more and could not show which program ran.

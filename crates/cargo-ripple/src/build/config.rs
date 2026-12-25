@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan, is_under};
 use crate::PackageName;
+use crate::nextest::Nextest;
 
 /// Where and how the user would run Cargo.
 #[derive(Clone, Debug)]
@@ -164,6 +165,41 @@ impl BuildConfig {
                 .arg(path_setting("env.RUSTC_WRAPPER", Path::new(wrapper)));
         }
         command
+    }
+
+    /// Discover and run tests from this build. Pass the options as for [`Nextest`].
+    // @mara implements REQ-INSTRUMENTATION
+    pub fn nextest(&self, common_args: &[OsString], filter_args: &[OsString]) -> Nextest {
+        let command = self.command::<&str>([]);
+        // `Nextest` starts from the environment of this process. Drop what the user's lacks.
+        let inherited = std::env::vars_os().map(|(name, _)| (name, None));
+        let requested = command
+            .get_envs()
+            .map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned)));
+        Nextest {
+            working_directory: self.options.directory.clone(),
+            environment: inherited.chain(requested).collect(),
+            common_args: command
+                .get_args()
+                .map(OsStr::to_owned)
+                .chain(common_args.iter().cloned())
+                .collect(),
+            filter_args: filter_args.to_vec(),
+        }
+    }
+
+    pub(crate) fn workspace_root(&self) -> &Path {
+        &self.plan.workspace_root
+    }
+
+    /// Holds private files of one collection. Ordinary builds and other plans do not read it.
+    pub(crate) fn scratch_parent(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
+    /// The `cargo-ripple` executable.
+    pub(crate) fn ripple(&self) -> &Path {
+        &self.options.ripple
     }
 
     /// The variables that [`Self::command`] changes, with the user's values. `None` means unset.
