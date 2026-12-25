@@ -494,7 +494,7 @@ fn a_write_that_runs_out_of_space_reports_it() {
     let output = publish_with_little_space(test, &file, "trap '' XFSZ;", 100);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(fs::read(&file).unwrap(), before);
-    assert_eq!(leftovers(&file), [PathBuf::new(); 0]);
+    assert_eq!(leftovers(&file), Vec::<PathBuf>::new());
     publish(&file, &baseline('b'), Some(identity)).unwrap();
 }
 
@@ -628,6 +628,30 @@ fn publishing_through_a_dangling_link_creates_its_target() {
     // Both names lead to the same lock.
     assert_eq!(
         names(file.parent().unwrap()),
+        ["baseline.sqlite", "baseline.sqlite.lock"]
+    );
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn a_link_reached_through_a_new_directory_keeps_its_target() {
+    let (directory, _) = directory();
+    let root = directory.path();
+    fs::create_dir(root.join("existing")).unwrap();
+    let inner = root.join("existing/inner");
+    symlink("../real/baseline.sqlite", &inner).unwrap();
+    // `missing` does not exist yet, so the path stops there until publication creates it.
+    let outer = root.join("outer");
+    symlink("missing/../existing/inner", &outer).unwrap();
+
+    let identity = publish(&outer, &baseline('a'), None).unwrap();
+    for link in [&outer, &inner] {
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+    let target = root.join("real/baseline.sqlite");
+    assert_eq!(load(&target).unwrap().unwrap().identity(), identity);
+    assert_eq!(
+        names(&root.join("real")),
         ["baseline.sqlite", "baseline.sqlite.lock"]
     );
 }

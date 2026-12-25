@@ -63,9 +63,10 @@ pub fn read_header(path: &Path) -> Result<Option<Header>, StoreError> {
     let Some(connection) = open(path)? else {
         return Ok(None);
     };
-    tables::header(&connection)
-        .map(Some)
-        .map_err(unreadable(path))
+    let header = tables::header(&connection).map_err(unreadable(path))?;
+    // A journal that appeared during the read means the rows can be out of date.
+    refuse_unsettled(path)?;
+    Ok(Some(header))
 }
 
 /// Load a whole baseline and check it against its identity. `None` when no file exists.
@@ -91,7 +92,9 @@ pub fn load(path: &Path) -> Result<Option<Baseline>, StoreError> {
             Ok(baseline)
         }
     };
-    checked().map(Some).map_err(unreadable(path))
+    let baseline = checked().map_err(unreadable(path))?;
+    refuse_unsettled(path)?;
+    Ok(Some(baseline))
 }
 
 /// Replace the baseline at `path` if it still has the identity that the writer started from.
@@ -103,15 +106,20 @@ pub fn publish(
     baseline: &Baseline,
     started_from: Option<Identity>,
 ) -> Result<Identity, StoreError> {
-    let path = &resolve(path)?;
+    let mut path = resolve(path)?;
+    // A new directory can complete a path that leads to another link.
+    for _ in 0..MAX_LINKS {
+        fs::create_dir_all(directory_of(&path)).map_err(io_error(&path))?;
+        let target = resolve(&path)?;
+        if target == path {
+            break;
+        }
+        path = target;
+    }
+    let (path, directory) = (&path, directory_of(&path));
     let Some(name) = path.file_name() else {
         return Err(io_error(path)(ErrorKind::IsADirectory.into()));
     };
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(directory).map_err(io_error(directory))?;
 
     // Closing the file releases the lock, so it must live until the rename.
     let _lock = lock(&path.with_file_name(joined(&[name, OsStr::new(".lock")])))?;
@@ -142,10 +150,22 @@ pub fn publish(
     })?;
     // Without this, a power loss after the rename could leave an empty file.
     partial.as_file().sync_all().map_err(io_error(path))?;
+    // Another program can have written a journal since the load. It would apply to the new file.
+    refuse_unsettled(path)?;
     partial
         .persist(path)
         .map_err(|error| io_error(path)(error.error))?;
     Ok(identity)
+}
+
+/// How many times a new directory may reveal another link before publication goes ahead.
+const MAX_LINKS: usize = 8;
+
+fn directory_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 fn write(file: &NamedTempFile, baseline: &Baseline, identity: Identity) -> Result<(), Fault> {
@@ -198,6 +218,8 @@ fn resolve(path: &Path) -> Result<PathBuf, StoreError> {
 /// Open a published file and check its format.
 // @mara implements REQ-READ-ONLY
 fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
+    // Check for journals beside the same file that SQLite opens, even if a link changes.
+    let path = &resolve(path)?;
     refuse_unsettled(path)?;
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
