@@ -32,6 +32,7 @@ fn snapshot(root: &str, source: &str) -> WorkspaceSnapshot {
         root: root.into(),
         workspace: PathBuf::new(),
         inputs: BTreeMap::from([(path("src/io.rs"), Input::Rust(rust))]),
+        baseline_files: BTreeSet::new(),
     }
 }
 

@@ -4,14 +4,14 @@ mod tables;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{self, Component, Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
-use tempfile::NamedTempFile;
+use rustix::fs::OFlags;
 
 use super::{Baseline, FORMAT_VERSION, Header, Identity};
 use tables::Fault;
@@ -23,7 +23,8 @@ pub const DEFAULT_PATH: &str = "target/ripple/baseline.sqlite";
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"rppl");
 
 /// What follows the name of a baseline in the names of the files that belong to it: the lock, the
-/// two journals of SQLite, and the shared memory of the first journal.
+/// two journals of SQLite, and the shared memory of the first journal. [`Partial::path_for`] names
+/// one more.
 const SIDE_FILES: [&str; 4] = [LOCK, JOURNALS[0], JOURNALS[1], "-shm"];
 const LOCK: &str = ".lock";
 /// Either can hold changes that the database lacks.
@@ -136,8 +137,8 @@ pub(crate) fn publish_unless(
         }
         path = target;
     }
-    let (path, directory) = (&path, directory_of(&path));
-    let Some(name) = path.file_name() else {
+    let path = &path;
+    let Some(partial) = Partial::path_for(path) else {
         return Err(io_error(path)(ErrorKind::IsADirectory.into()));
     };
 
@@ -154,29 +155,118 @@ pub(crate) fn publish_unless(
         });
     }
 
-    let prefix = joined(&[OsStr::new("."), name, OsStr::new(".partial-")]);
-    let partial = tempfile::Builder::new()
-        .prefix(&prefix)
-        // The default allows only the owner to read it. This leaves the choice to the umask.
-        .permissions(Permissions::from_mode(0o666))
-        .tempfile_in(directory)
-        .map_err(io_error(directory))?;
+    // SQLite would apply a journal of this name to the new file and delete it. A link at the
+    // name is about to be replaced, so the journals are those beside the name itself.
+    refuse_journals(&partial, &partial)?;
+    // Every writer creates this file under the lock and holds the lock until the rename, so one that
+    // exists now belongs to a writer that is gone.
+    let partial = Partial::create(partial)?;
     let identity = baseline.identity();
-    write(&partial, baseline, identity).map_err(|fault| StoreError::Write {
-        path: path.clone(),
-        reason: match fault {
-            Fault::Damage(reason) => reason,
-            Fault::Access(error) => error.to_string(),
-        },
-    })?;
+    write(&partial, baseline, identity).map_err(unwritten(path))?;
     // Without this, a power loss after the rename could leave an empty file.
-    partial.as_file().sync_all().map_err(io_error(path))?;
+    partial.file.sync_all().map_err(io_error(path))?;
     // Another program can have written a journal since the load. It would apply to the new file.
     refuse_unsettled(path)?;
-    partial
-        .persist(path)
-        .map_err(|error| io_error(path)(error.error))?;
+    partial.rename(path)?;
     Ok(identity)
+}
+
+/// The names of one baseline and of the files that belong to it. None of them needs to exist yet.
+///
+/// The baseline is the file that a publication writes, so a link at the given path is followed as
+/// the store follows it. Beyond that only the text of a path decides. A link elsewhere that leads
+/// to one of these files can be an input, and so can the link that names the baseline.
+#[derive(Clone, Debug)]
+pub struct BaselineFiles {
+    files: Vec<PathBuf>,
+}
+
+impl BaselineFiles {
+    pub fn of(path: &Path) -> Result<Self, StoreError> {
+        let path = destination(path)?;
+        let mut files = vec![path.clone()];
+        files.extend(SIDE_FILES.map(|suffix| beside(&path, suffix)));
+        files.extend(Partial::path_for(&path));
+        Ok(Self { files })
+    }
+
+    /// Whether this absolute path is that of one of the files.
+    pub(crate) fn contains(&self, file: &Path) -> bool {
+        // A baseline named `Cargo` has its lock at `Cargo.lock`, which Cargo reads.
+        let cargo = |name| CARGO_INPUTS.iter().any(|input| name == *input);
+        !file.file_name().is_some_and(cargo) && self.files.iter().any(|own| own == file)
+    }
+}
+
+/// These files are inputs of every build, whatever the name of the baseline is.
+const CARGO_INPUTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+
+/// The new baseline until the rename. Only the writer that holds the lock may have one.
+struct Partial {
+    path: PathBuf,
+    file: File,
+}
+
+impl Partial {
+    /// The one temporary name of the baseline at `path`. Like the lock, it belongs to Ripple.
+    fn path_for(path: &Path) -> Option<PathBuf> {
+        let name = joined(&[OsStr::new("."), path.file_name()?, OsStr::new(".partial")]);
+        Some(path.with_file_name(name))
+    }
+
+    /// Replace what a killed writer left. Neither step follows a link at `path`.
+    // @mara implements ADR-PUBLISH-RENAME
+    fn create(path: PathBuf) -> Result<Self, StoreError> {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(io_error(&path)(error));
+            }
+            _ => {}
+        }
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io_error(&path))?;
+        Ok(Self { path, file })
+    }
+
+    /// Whether the name still leads to the file that this writer created. A second writer can
+    /// replace it if someone deletes the lock.
+    fn is_in_place(&self) -> io::Result<bool> {
+        let created = self.file.metadata()?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(found) => Ok((found.dev(), found.ino()) == (created.dev(), created.ino())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn require_in_place(&self) -> Result<(), Fault> {
+        match self.is_in_place() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Fault::Damage(format!(
+                "something else replaced or removed {}",
+                self.path.display()
+            ))),
+            Err(error) => Err(Fault::Damage(error.to_string())),
+        }
+    }
+
+    // @mara implements ADR-PUBLISH-RENAME
+    fn rename(self, path: &Path) -> Result<(), StoreError> {
+        self.require_in_place().map_err(unwritten(path))?;
+        fs::rename(&self.path, path).map_err(io_error(path))
+    }
+}
+
+impl Drop for Partial {
+    /// Remove the file of a failed writer, but never one that took its place.
+    fn drop(&mut self) {
+        if self.is_in_place().unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Whether a file that another program writes at `other` would change the baseline at `path` or a
@@ -188,6 +278,7 @@ pub(crate) fn overwrites(other: &Path, path: &Path) -> Result<bool, StoreError> 
     for suffix in SIDE_FILES {
         own.push(destination(&beside(&path, suffix))?);
     }
+    own.extend(Partial::path_for(&path));
     for own in own {
         if own == other || is_same_file(&own, &other)? {
             return Ok(true);
@@ -238,8 +329,11 @@ fn directory_of(path: &Path) -> &Path {
     }
 }
 
-fn write(file: &NamedTempFile, baseline: &Baseline, identity: Identity) -> Result<(), Fault> {
-    let mut connection = Connection::open(file.path())?;
+fn write(partial: &Partial, baseline: &Baseline, identity: Identity) -> Result<(), Fault> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut connection = Connection::open_with_flags(&partial.path, flags)?;
+    // SQLite opened the file by its name and has written nothing yet.
+    partial.require_in_place()?;
     // A failed write discards the whole file, so nothing needs a journal.
     connection.pragma_update(None, "journal_mode", "OFF")?;
     connection.pragma_update(None, "synchronous", "OFF")?;
@@ -248,19 +342,21 @@ fn write(file: &NamedTempFile, baseline: &Baseline, identity: Identity) -> Resul
     tables::write(&mut connection, baseline, identity)?;
     connection.close().map_err(|(_, error)| error)?;
     // Never replace a good baseline with one that no reader accepts.
-    match load(file.path()) {
+    match load(&partial.path) {
         Ok(_) => Ok(()),
         Err(StoreError::Damaged { reason, .. }) => Err(Fault::Damage(reason)),
         Err(error) => Err(Fault::Damage(error.to_string())),
     }
 }
 
-/// Wait for every other writer to finish.
+/// Wait for every other writer to finish. A link could lead to a file that is not Ripple's, or to the
+/// temporary file that the next step removes.
 fn lock(path: &Path) -> Result<File, StoreError> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
         .open(path)
         .map_err(io_error(path))?;
     file.lock().map_err(io_error(path))?;
@@ -335,9 +431,13 @@ fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
 /// SQLite has to write to settle them. It would also apply them to a new baseline at this path.
 /// Ripple itself never leaves one. An empty file decides nothing.
 fn refuse_unsettled(path: &Path) -> Result<(), StoreError> {
-    let target = resolve(path)?;
+    refuse_journals(path, &resolve(path)?)
+}
+
+/// Refuse a journal with content beside `target`, the file that SQLite opens for `path`.
+fn refuse_journals(path: &Path, target: &Path) -> Result<(), StoreError> {
     for suffix in JOURNALS {
-        let beside = beside(&target, suffix);
+        let beside = beside(target, suffix);
         match fs::metadata(&beside) {
             Ok(metadata) if metadata.len() > 0 => {
                 let path = path.to_path_buf();
@@ -387,6 +487,17 @@ fn unreadable(path: &Path) -> impl FnOnce(Fault) -> StoreError {
     move |fault| match fault {
         Fault::Damage(reason) => StoreError::Damaged { path, reason },
         Fault::Access(error) => io_error(&path)(io::Error::other(error)),
+    }
+}
+
+fn unwritten(path: &Path) -> impl FnOnce(Fault) -> StoreError {
+    let path = path.to_path_buf();
+    move |fault| StoreError::Write {
+        path,
+        reason: match fault {
+            Fault::Damage(reason) => reason,
+            Fault::Access(error) => error.to_string(),
+        },
     }
 }
 
@@ -464,5 +575,28 @@ impl std::error::Error for StoreError {
             Self::Io { source, .. } | Self::Cancelled(source) => Some(source),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // @mara verifies ADR-PUBLISH-RENAME
+    #[test]
+    fn a_replaced_temporary_file_is_neither_published_nor_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("baseline.sqlite");
+        fs::write(&path, "previous").unwrap();
+        let name = Partial::path_for(&path).unwrap();
+        let partial = Partial::create(name.clone()).unwrap();
+        // What a second writer does once someone has deleted the lock.
+        fs::remove_file(&name).unwrap();
+        fs::write(&name, "of another writer").unwrap();
+
+        let error = partial.rename(&path).unwrap_err();
+        assert!(matches!(error, StoreError::Write { .. }), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read(&name).unwrap(), b"of another writer");
     }
 }
