@@ -31,16 +31,15 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub fn is_external(&self, package_dir: &Path) -> bool {
-        self.external_roots
-            .iter()
-            .any(|root| package_dir.starts_with(root))
-    }
-
     // @mara implements REQ-INSTRUMENTATION
     pub fn instruments(&self, package_dir: &Path) -> bool {
-        !self.is_external(package_dir) || self.instrumented_externals.contains(package_dir)
+        !is_under(package_dir, &self.external_roots)
+            || self.instrumented_externals.contains(package_dir)
     }
+}
+
+pub(super) fn is_under(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
 }
 
 /// Replace this process with the compiler if Cargo started it through the wrapper link.
@@ -73,8 +72,9 @@ fn compiler(build_root: &Path, args: &[OsString]) -> io::Result<Command> {
     };
     command.args(rustc_args);
 
-    // Tests inherit the wrapper. Cargo processes they start write elsewhere and must stay
-    // uninstrumented, or they would leave coverage counters in an ordinary target directory.
+    // Build scripts inherit the wrapper, and tests do if the user sets `RUSTC_WRAPPER`. Cargo
+    // processes they start write elsewhere and must stay uninstrumented, or they would leave
+    // coverage counters in an ordinary target directory.
     let package = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     if output_dir(rustc_args)?.is_some_and(|dir| dir.starts_with(build_root))
         && package.is_none_or(|package| plan.instruments(&package))

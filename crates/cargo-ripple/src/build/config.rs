@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 use serde::Deserialize;
 
-use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan};
+use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan, is_under};
 use crate::PackageName;
 
 /// Where and how the user would run Cargo.
@@ -43,6 +43,8 @@ pub struct BuildConfig {
 pub(super) struct Package {
     pub name: PackageName,
     pub dir: PathBuf,
+    /// A workspace member, path dependency or vendored package.
+    pub local: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +63,14 @@ struct MetadataPackage {
     name: String,
     source: Option<String>,
     manifest_path: PathBuf,
+}
+
+impl MetadataPackage {
+    /// A path dependency has no source and stays local even inside Cargo's cache. Cargo reports
+    /// a registry source for vendored packages. Only the path tells them apart.
+    fn is_local(&self, external_roots: &[PathBuf]) -> bool {
+        self.source.is_none() || !is_under(&self.manifest_path, external_roots)
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,46 +117,75 @@ impl BuildConfig {
         install(&root, &content, &options.ripple)?;
 
         Ok(Self {
-            options,
-            root,
-            plan,
             packages: metadata
                 .packages
                 .into_iter()
                 .map(|package| {
+                    let local = package.is_local(&plan.external_roots);
                     let dir = package_dir(&package.manifest_path).to_owned();
                     let name = PackageName(package.name);
-                    (package.id, Package { name, dir })
+                    (package.id, Package { name, dir, local })
                 })
                 .collect(),
             output_dirs: [Some(metadata.target_directory), metadata.build_directory]
                 .into_iter()
                 .flatten()
                 .collect(),
+            options,
+            root,
+            plan,
         })
     }
 
     /// Start a Cargo command, such as `["test", "--no-run"]` or `["nextest", "run"]`, that uses
     /// this build. The command already contains the project options and the target directory.
     ///
-    /// Test processes inherit `RUSTC_WRAPPER`, which only instruments this build, and an
-    /// `LLVM_PROFILE_FILE` that discards profiles. A target runner must replace the latter.
+    /// Test processes inherit the user's environment except for [`Self::replaced_variables`].
     pub fn command<S: AsRef<OsStr>>(&self, subcommand: impl IntoIterator<Item = S>) -> Command {
         let mut command = self.options.cargo(subcommand);
         self.options.add_project_args(&mut command);
-        // Pass the directories as arguments. Tests that run Cargo would inherit variables.
-        let mut build_dir = OsString::from("build.build-dir=");
-        build_dir.push(toml_string(&self.root.join("build")));
+        // Prefer arguments. Tests that run Cargo would inherit variables, and `RUSTC_WRAPPER`
+        // would override the configuration of the workspace they build.
         command
             .arg("--target-dir")
             .arg(self.root.join("target"))
             .arg("--config")
-            .arg(build_dir)
-            .env("RUSTC_WRAPPER", self.root.join(LINK_NAME))
-            // Instrumented build scripts and procedural macros run during the build. By default
-            // they would write profiles into the source tree.
-            .env("LLVM_PROFILE_FILE", "/dev/null");
+            .arg(path_setting("build.build-dir", &self.root.join("build")))
+            .arg("--config")
+            .arg(path_setting("build.rustc-wrapper", &self.wrapper()))
+            .envs(self.variables());
         command
+    }
+
+    /// The variables that [`Self::command`] changes, with the user's values. `None` means unset.
+    ///
+    /// A target runner that applies these gives the test its ordinary environment. The runner is
+    /// a separate process, so the values must be passed to it. To collect coverage, it sets its
+    /// own `LLVM_PROFILE_FILE` afterwards.
+    pub fn replaced_variables(&self) -> BTreeMap<OsString, Option<OsString>> {
+        self.variables()
+            .into_keys()
+            .map(|name| {
+                let value = self.options.variable(name).map(OsStr::to_owned);
+                (name.into(), value)
+            })
+            .collect()
+    }
+
+    fn variables(&self) -> BTreeMap<&'static str, OsString> {
+        // Instrumented build scripts and procedural macros run during the build. By default they
+        // would write profiles into the source tree.
+        let mut variables = BTreeMap::from([("LLVM_PROFILE_FILE", "/dev/null".into())]);
+        // The user's variable would override the `--config` argument. For Cargo processes that
+        // inherit the replacement, it only starts the user's wrapper.
+        if self.options.variable("RUSTC_WRAPPER").is_some() {
+            variables.insert("RUSTC_WRAPPER", self.wrapper().into());
+        }
+        variables
+    }
+
+    fn wrapper(&self) -> PathBuf {
+        self.root.join(LINK_NAME)
     }
 }
 
@@ -174,7 +213,7 @@ impl BuildOptions {
     }
 }
 
-/// Registry and Git packages under Cargo's home that depend on local code, even indirectly.
+/// Packages under Cargo's home that are local or depend on local code, even indirectly.
 fn instrumented_externals(metadata: &Metadata, external_roots: &[PathBuf]) -> BTreeSet<PathBuf> {
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
     for node in &metadata.resolve.nodes {
@@ -182,16 +221,10 @@ fn instrumented_externals(metadata: &Metadata, external_roots: &[PathBuf]) -> BT
             dependents.entry(dependency).or_default().push(&node.id);
         }
     }
-    let external = |package: &MetadataPackage| {
-        external_roots
-            .iter()
-            .any(|root| package.manifest_path.starts_with(root))
-    };
-    // Cargo reports a registry source for vendored packages. Only the path tells them apart.
     let mut pending: Vec<&str> = metadata
         .packages
         .iter()
-        .filter(|package| package.source.is_none() || !external(package))
+        .filter(|package| package.is_local(external_roots))
         .map(|package| &*package.id)
         .collect();
     let mut reached = BTreeSet::new();
@@ -203,7 +236,9 @@ fn instrumented_externals(metadata: &Metadata, external_roots: &[PathBuf]) -> BT
     metadata
         .packages
         .iter()
-        .filter(|package| external(package) && reached.contains(&*package.id))
+        .filter(|package| {
+            is_under(&package.manifest_path, external_roots) && reached.contains(&*package.id)
+        })
         .map(|package| package_dir(&package.manifest_path).to_owned())
         .collect()
 }
@@ -249,9 +284,9 @@ fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
         command.args(args).env("RUSTC_BOOTSTRAP", "1");
         // `cargo config` ignores this variable. It ranks just below the user's `--config`.
         if let Some(value) = options.variable("CARGO_BUILD_RUSTC_WRAPPER") {
-            let mut setting = OsString::from("build.rustc-wrapper=");
-            setting.push(toml_string(Path::new(value)));
-            command.arg("--config").arg(setting);
+            command
+                .arg("--config")
+                .arg(path_setting("build.rustc-wrapper", Path::new(value)));
         }
         command.args(&options.global_args);
         String::from_utf8(run("cargo config get", command)?.stdout).map_err(io::Error::other)
@@ -275,9 +310,9 @@ fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
     Ok(resolve(OsStr::new(&value), base))
 }
 
-/// JSON escapes are also valid in a TOML basic string.
-fn toml_string(path: &Path) -> String {
-    serde_json::Value::from(path.to_string_lossy()).to_string()
+/// A value for `--config`. JSON escapes are also valid in a TOML basic string.
+fn path_setting(name: &str, path: &Path) -> String {
+    format!("{name}={}", serde_json::Value::from(path.to_string_lossy()))
 }
 
 fn install(root: &Path, plan: &[u8], ripple: &Path) -> io::Result<()> {

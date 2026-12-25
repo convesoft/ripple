@@ -38,3 +38,20 @@ Limits:
 - A change to the wrapper or to the instrumented external packages starts a new build directory. Old ones stay until `cargo clean`.
 - `sources` can include inputs from an earlier build of the same target with other features.
 - Only Cargo 1.100 was tested.
+
+## Review Follow-up
+
+Two reviews of `32bb521` found four defects and one log concern. Each defect failed a test in `instrumented_build.rs` before its fix.
+
+- Tests that start Cargo now use the same wrapper as under ordinary nextest. Ripple passes its wrapper through `--config`, which tests do not inherit. It replaces `RUSTC_WRAPPER` only if the user set it, and the replacement still starts the user's wrapper.
+- `BuildConfig::replaced_variables` returns the variables Ripple changes with the user's values. An attribution runner can apply them to restore the ordinary environment.
+- An example has its own `ArtifactId::Example` key, so it no longer collides with an executable of the same name. Existing keys are unchanged.
+- JSON printed by a procedural macro no longer fails the build. An invalid `compiler-artifact` message is still an error, reported after Cargo's output ends.
+- A path dependency inside Cargo's cache stays in `BuildOutput.sources`.
+- Test failures print the program, arguments and standard error without the environment.
+
+`pnpm run checks` passed with 17 tests. The Mara revision comparison against `55ab5f4` completed without losses.
+
+Ruled out: relying on the target runner alone to restore the environment. Plain `cargo nextest run` through `BuildConfig::command` would still bypass nested configuration.
+
+Limit: Cargo exports the active wrapper to build scripts as `RUSTC_WRAPPER`. If the user has no wrapper, a build script that starts Cargo in another workspace still bypasses that workspace's configured wrapper.

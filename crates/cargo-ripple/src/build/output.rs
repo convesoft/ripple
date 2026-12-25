@@ -14,7 +14,7 @@ use crate::nextest::TestBinaryId;
 
 #[derive(Clone, Debug, Default)]
 pub struct BuildOutput {
-    /// Test binaries and workspace executables.
+    /// Test binaries, workspace executables and examples.
     pub artifacts: Vec<BuildArtifact>,
     /// Instrumented dynamic libraries and procedural macros. Each has its own coverage map.
     pub shared_libraries: Vec<PathBuf>,
@@ -25,11 +25,8 @@ pub struct BuildOutput {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "reason", rename_all = "kebab-case")]
-enum Message {
-    CompilerArtifact(Artifact),
-    #[serde(other)]
-    Other,
+struct Message {
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -99,7 +96,7 @@ impl BuildConfig {
                         .cloned(),
                 );
             }
-            if !self.plan.is_external(&package.dir) {
+            if package.local {
                 local_targets.insert(artifact.target.src_path.canonicalize()?);
             }
             if let Some(path) = &artifact.executable {
@@ -144,30 +141,38 @@ impl BuildConfig {
     }
 }
 
+/// Read to the end even after an invalid artifact. Cargo fails if the pipe closes early.
 fn read_artifacts(messages: impl BufRead) -> io::Result<Vec<Artifact>> {
-    let mut artifacts = Vec::new();
+    let mut artifacts = Ok(Vec::new());
     for line in messages.split(b'\n') {
         let line = line?;
-        // Procedural macros can print to the same stream.
-        if line.starts_with(b"{")
-            && let Message::CompilerArtifact(artifact) = serde_json::from_slice(&line)?
-        {
-            artifacts.push(artifact);
+        // Procedural macros can print anything to the same stream, including other JSON.
+        let is_artifact = line.starts_with(b"{")
+            && serde_json::from_slice::<Message>(&line)
+                .is_ok_and(|message| message.reason == "compiler-artifact");
+        if is_artifact && let Ok(found) = &mut artifacts {
+            match serde_json::from_slice(&line) {
+                Ok(artifact) => found.push(artifact),
+                Err(error) => artifacts = Err(error.into()),
+            }
         }
     }
-    Ok(artifacts)
+    artifacts
 }
 
 fn artifact_id(artifact: &Artifact, package: &Package) -> ArtifactId {
     let target = &artifact.target;
+    let kind = target.kind.first().map(String::as_str);
     if !artifact.profile.test {
-        return ArtifactId::Executable {
-            package: package.name.clone(),
-            target: target.name.clone(),
+        let (package, target) = (package.name.clone(), target.name.clone());
+        return if kind == Some("example") {
+            ArtifactId::Example { package, target }
+        } else {
+            ArtifactId::Executable { package, target }
         };
     }
     let name = &package.name.0;
-    let nextest_id = match target.kind.first().map(String::as_str) {
+    let nextest_id = match kind {
         Some("test") => format!("{name}::{}", target.name),
         Some(kind @ ("bin" | "example" | "bench")) => format!("{name}::{kind}/{}", target.name),
         _ => name.clone(),
@@ -209,4 +214,17 @@ fn parse_dependencies(content: &[u8]) -> Vec<String> {
         .split_whitespace()
         .map(|file| file.replace('\0', " "))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_artifacts;
+
+    #[test]
+    fn an_invalid_artifact_is_an_error_after_the_stream_ends() {
+        let mut messages: &[u8] =
+            b"{}\n{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\"}\n";
+        assert!(read_artifacts(&mut messages).is_err());
+        assert!(messages.is_empty());
+    }
 }

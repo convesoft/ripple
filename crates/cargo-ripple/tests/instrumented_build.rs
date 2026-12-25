@@ -112,8 +112,22 @@ exec "$@"
 fn succeed(mut command: Command) -> String {
     let output = command.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{command:?}\n{stderr}");
+    // The command's own debug output would include the developer's environment.
+    assert!(
+        output.status.success(),
+        "{:?} {:?}\n{stderr}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>()
+    );
     String::from_utf8(output.stdout).unwrap()
+}
+
+/// The complete environment of a command that started from an empty one.
+fn environment(command: &Command) -> BTreeMap<OsString, OsString> {
+    command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+        .collect()
 }
 
 fn package(name: &str, rest: &str) -> String {
@@ -283,6 +297,8 @@ pub fn total() -> u32 {
         "ws/app/src/main.rs",
         "fn main() { println!(\"{}\", app::total()); }",
     );
+    // Shares its target name with the executable.
+    project.write("ws/app/examples/app.rs", "fn main() {}");
     project.write(
         "ws/app/tests/totals.rs",
         "#[test]\nfn adds_up() { assert_eq!(app::total(), 11); }\n",
@@ -363,6 +379,7 @@ fn the_source_index_keeps_local_inputs_and_omits_generated_files() {
         "shape/src/lib.rs",
         "vendor/vend/src/lib.rs",
         "ws/app/build.rs",
+        "ws/app/examples/app.rs",
         "ws/app/src/lib.rs",
         "ws/app/src/main.rs",
         "ws/app/src/nested.rs",
@@ -402,16 +419,15 @@ fn an_instrumented_build_leaves_ordinary_builds_alone() {
     let output = config.build(["--workspace"]).unwrap();
     assert!(project.compiled().contains("config app coverage"));
     assert_ne!(executable(&output, &app_executable()), app);
+    let example = ArtifactId::Example {
+        package: PackageName("app".into()),
+        target: "app".into(),
+    };
+    assert!(executable(&output, &example).ends_with("debug/examples/app"));
     // Instrumented build scripts must not leave profiles in the source tree.
     assert_eq!(files(), checkout);
 
-    // A test that starts Cargo passes on the wrapper but not the directories.
-    let instrumented = config.command(["build"]);
-    let wrapper = instrumented
-        .get_envs()
-        .find(|(name, _)| *name == "RUSTC_WRAPPER")
-        .and_then(|(_, value)| value)
-        .unwrap();
+    // A test that starts Cargo passes on its environment.
     std::fs::write(
         project.base.join("ws/app/src/nested.rs"),
         "pub fn nested() -> u32 { 2 }",
@@ -422,8 +438,7 @@ fn an_instrumented_build_leaves_ordinary_builds_alone() {
         .args(["build", "--offline"])
         .current_dir(project.base.join("ws"))
         .env_clear()
-        .envs(&project.environment)
-        .env("RUSTC_WRAPPER", wrapper);
+        .envs(environment(&config.command(["nextest", "run"])));
     succeed(nested);
     assert_eq!(project.compiled(), lines(&["config app plain"]));
 
@@ -464,7 +479,7 @@ fn nextest_reuses_the_build_and_reports_the_same_binaries() {
             ArtifactId::Test(TestBinaryId { nextest_id, .. }) => {
                 Some((nextest_id.clone(), artifact.path.clone()))
             }
-            ArtifactId::Executable { .. } => None,
+            ArtifactId::Executable { .. } | ArtifactId::Example { .. } => None,
         })
         .collect();
     assert_eq!(built, listed);
@@ -544,6 +559,145 @@ fn each_way_to_configure_a_compiler_wrapper_still_works() {
     environment.insert("RUSTC_WRAPPER".into(), "".into());
     environment.insert("RUSTC_WORKSPACE_WRAPPER".into(), "tools/workspace".into());
     assert_eq!(build(&project, option), lines(&["workspace tiny coverage"]));
+}
+
+/// A test that starts Cargo must see the same configuration as under ordinary nextest.
+// @mara verifies REQ-INSTRUMENTATION
+#[test]
+fn cargo_started_by_a_test_uses_the_wrapper_it_would_use_without_ripple() {
+    let mut project = Project::new();
+    project.write("ws/Cargo.toml", &package("outer", ""));
+    project.write("ws/src/lib.rs", "");
+    project.write(
+        "ws/tests/nested.rs",
+        r#"#[test]
+fn builds_another_workspace() {
+    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+        .args(["build", "--offline"])
+        .current_dir("../nested")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+"#,
+    );
+    project.write("nested/Cargo.toml", &package("inner", ""));
+    project.write("nested/src/lib.rs", "");
+    project.write(
+        "nested/.cargo/config.toml",
+        "build.rustc-wrapper = \"tools/wrap\"\n",
+    );
+    project.wrapper("nested/tools/wrap", "nested");
+    project.wrapper("ws/tools/config", "config");
+    project.wrapper("ws/tools/variable", "variable");
+
+    let check = |project: &Project, expected: &str| {
+        let nested_target = project.base.join("nested/target");
+        project.cargo(&["nextest", "run", "--offline"]);
+        assert!(project.compiled().contains(expected));
+        std::fs::remove_dir_all(&nested_target).unwrap();
+
+        let config = project.prepare();
+        config.build([""; 0]).unwrap();
+        project.compiled();
+        succeed(config.command(["nextest", "run"]));
+        assert_eq!(project.compiled(), lines(&[expected]));
+
+        // A target runner can undo every change.
+        let mut restored = environment(&config.command(["nextest", "run"]));
+        assert_ne!(restored, project.environment);
+        for (name, value) in config.replaced_variables() {
+            match value {
+                Some(value) => restored.insert(name, value),
+                None => restored.remove(&name),
+            };
+        }
+        assert_eq!(restored, project.environment);
+        std::fs::remove_dir_all(&nested_target).unwrap();
+    };
+    check(&project, "nested inner plain");
+
+    project.write(
+        "ws/.cargo/config.toml",
+        "build.rustc-wrapper = \"tools/config\"\n",
+    );
+    check(&project, "nested inner plain");
+
+    // The variable takes precedence over the nested configuration.
+    let variable = project.base.join("ws/tools/variable");
+    let environment = &mut project.environment;
+    environment.insert("RUSTC_WRAPPER".into(), variable.into());
+    check(&project, "variable inner plain");
+}
+
+// @mara verifies REQ-INSTRUMENTATION
+#[test]
+fn a_path_dependency_inside_cargos_cache_is_local() {
+    let project = Project::new();
+    let shape = "cargo-home/registry/src/custom/shape";
+    project.write(&format!("{shape}/Cargo.toml"), &package("shape", ""));
+    project.write(&format!("{shape}/src/lib.rs"), "");
+    project.write(
+        "ws/Cargo.toml",
+        &package(
+            "tiny",
+            &format!(
+                "[dependencies]\nshape = \"0.1\"\n[patch.crates-io]\nshape = {{ path = \"{}\" }}\n",
+                project.base.join(shape).display()
+            ),
+        ),
+    );
+    project.write("ws/src/lib.rs", "");
+    project.wrapper("ws/tools/wrap", "config");
+    project.write(
+        "ws/.cargo/config.toml",
+        "build.rustc-wrapper = \"tools/wrap\"\n",
+    );
+    let output = project.prepare().build([""; 0]).unwrap();
+    assert_eq!(
+        project.compiled(),
+        lines(&["config shape coverage", "config tiny coverage"])
+    );
+    let expected = [format!("{shape}/src/lib.rs"), "ws/src/lib.rs".into()];
+    assert_eq!(
+        output.sources,
+        expected.map(|path| project.base.join(path)).into()
+    );
+}
+
+#[test]
+fn json_printed_by_a_procedural_macro_does_not_fail_the_build() {
+    let project = Project::new();
+    project.write(
+        "noisy/Cargo.toml",
+        &package("noisy", "[lib]\nproc-macro = true\n"),
+    );
+    project.write(
+        "noisy/src/lib.rs",
+        r##"#[proc_macro]
+pub fn noisy(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    println!("{{}}");
+    println!("{{ not json");
+    println!(r#"{{"reason":1}}"#);
+    println!(r#"{{"level":"info","message":"expanded"}}"#);
+    Default::default()
+}
+"##,
+    );
+    project.write(
+        "ws/Cargo.toml",
+        &package("tiny", "[dependencies]\nnoisy = { path = \"../noisy\" }\n"),
+    );
+    project.write("ws/src/lib.rs", "noisy::noisy!();");
+    let output = project.prepare().build([""; 0]).unwrap();
+    let ids: Vec<_> = output.artifacts.into_iter().map(|found| found.id).collect();
+    assert_eq!(
+        ids,
+        [ArtifactId::Test(TestBinaryId {
+            package: PackageName("tiny".into()),
+            nextest_id: "tiny".into(),
+        })]
+    );
 }
 
 #[test]
