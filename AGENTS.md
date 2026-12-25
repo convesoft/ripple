@@ -8,7 +8,11 @@ Use `$increment` for each issue, from grounding through merge. This file takes p
 
 ## Commands
 
-Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. Run commands from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`. In a fresh worktree, run `pnpm install --frozen-lockfile` once.
+Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. Run commands from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`.
+
+On each machine, choose **Import from t3.json** in Ripple's T3 Code project settings. Import **Install dependencies** once and again whenever the script changes. Keep the Mara MCP server override in project settings.
+
+When T3 Code creates a worktree, it runs the saved copy and waits for it to finish before starting the agent. If setup didn't run, run `pnpm install --frozen-lockfile` once in the new worktree.
 
 Build with `pnpm exec nx build cargo-ripple`. Run Rust tasks through Nx and `@convesoft/nx-rust`. Berth hooks apply the [checkout rules](.berth.toml).
 
@@ -16,6 +20,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 | Name | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
+| `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
 | `test` | `pnpm run test` | 1 s | All nextest cases and doctests | Nextest JUnit XML at `target/nx-rust/junit/<crate>.xml` |
 | `check` | `pnpm run check` runs rustfmt and Clippy | 1 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
