@@ -8,14 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
 
+use crate::baseline::fit::Place;
 use crate::baseline::history::Checkout;
-use crate::baseline::store::{DEFAULT_PATH, StoreError, read_header};
+use crate::baseline::store::{StoreError, read_header};
 use crate::baseline::{
-    Context, ContextError, FORMAT_VERSION, Header, Mismatch, Relation, Revision,
+    Differences, FORMAT_VERSION, FitError, Header, Mismatch, Relation, Revision,
 };
 use crate::build::ArtifactId;
-use crate::config::{ConfigError, Workspace};
-use crate::items::workspace::{PathBase, SnapshotError};
 use crate::nextest::Nextest;
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report};
 
@@ -50,9 +49,11 @@ pub enum State {
 pub struct Reasons(Vec<Reason>);
 
 impl Reasons {
-    /// `None` without a reason.
-    pub fn new(reasons: Vec<Reason>) -> Option<Self> {
-        (!reasons.is_empty()).then_some(Self(reasons))
+    pub(crate) fn of(differences: &Differences) -> Self {
+        let moved = differences.path_base.iter();
+        let moved = moved.map(|moved| Reason::path_base(&moved.before, &moved.after));
+        let inputs = differences.inputs.iter().map(Reason::input);
+        Self(moved.chain(inputs).collect())
     }
 
     pub fn as_slice(&self) -> &[Reason] {
@@ -162,81 +163,47 @@ pub fn status(nextest: &Nextest, path: Option<&Path>) -> Report<Status> {
             );
             Report::failed(failure, Some(content))
         }
-        Err(Stop::Workspace(error, baseline)) => Report::failed(
-            failure(
-                error.to_string(),
-                "Correct the workspace or its manifest, then try again.".into(),
-                baseline,
-            ),
-            None,
-        ),
-        Err(Stop::Checkout(error)) => Report::failed(
-            failure(
-                error.to_string(),
-                "Make the checkout readable, then try again.".into(),
-                PreviousBaseline::Intact,
-            ),
-            None,
-        ),
-        Err(Stop::Context(error)) => Report::failed(
-            failure(
-                format!("cannot find out the current inputs: {error}"),
-                "Correct the named tool or file, then try again.".into(),
-                PreviousBaseline::Intact,
-            ),
-            None,
-        ),
+        Err(Stop::Unknown(error, baseline)) => {
+            let recovery = error.recovery().into();
+            Report::failed(failure(error.to_string(), recovery, baseline), None)
+        }
     }
 }
 
 /// Why an inspection reached no answer.
 enum Stop {
-    Workspace(ConfigError, PreviousBaseline),
+    Unknown(FitError, PreviousBaseline),
     Unreadable(PathBuf, StoreError),
-    Checkout(SnapshotError),
-    Context(ContextError),
 }
 
 /// A missing baseline is an answer without the current inputs, since nothing is compared with them.
 /// The collection that follows meets any error in them itself.
 // @mara implements ADR-STATUS-STATES
 fn inspect(nextest: &Nextest, path: Option<&Path>) -> Result<Status, Stop> {
-    let read = |baseline| {
-        let workspace = Workspace::read(nextest);
-        workspace.map_err(|error| Stop::Workspace(error, baseline))
-    };
-    // Only the usual place takes a call to Cargo to find.
-    let (file, workspace) = match path {
-        Some(path) => (nextest.working_directory.join(path), None),
-        None => {
-            let workspace = read(PreviousBaseline::Unverified)?;
-            (workspace.root.join(DEFAULT_PATH), Some(workspace))
-        }
-    };
-    let baseline = file.display().to_string();
-    let header = match read_header(&file) {
+    let place = Place::find(nextest, path);
+    let place = place.map_err(|error| Stop::Unknown(error, PreviousBaseline::Unverified))?;
+    let baseline = place.file.display().to_string();
+    let header = match read_header(&place.file) {
         Ok(Some(header)) => header,
         Ok(None) => {
             let state = State::Missing;
             return Ok(Status { baseline, state });
         }
-        Err(error) => return Err(Stop::Unreadable(file, error)),
+        Err(error) => return Err(Stop::Unreadable(place.file, error)),
     };
 
-    let workspace = workspace.map_or_else(|| read(PreviousBaseline::Intact), Ok)?;
-    let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
-    let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
-    let current = Context::current(nextest, &workspace, &base.root).map_err(Stop::Context)?;
-    let moved = (header.path_base != base.workspace)
-        .then(|| Reason::path_base(&header.path_base, &base.workspace));
-    let differences = header.context.differences(&current);
-    let reasons = moved
-        .into_iter()
-        .chain(differences.iter().map(Reason::input));
+    let unknown = |error| Stop::Unknown(error, PreviousBaseline::Intact);
+    let fit = place.check(nextest, &header.path_base, &header.context);
+    let fit = fit.map_err(unknown)?;
+    let checkout = Checkout::open(&fit.base);
+    let checkout = checkout.map_err(|error| unknown(FitError::Checkout(error)))?;
     let evidence = Box::new(Evidence::of(&header, checkout.as_ref()));
-    let state = match Reasons::new(reasons.collect()) {
+    let state = match &fit.differences {
         None => State::Usable(evidence),
-        Some(reasons) => State::Incompatible { reasons, evidence },
+        Some(differences) => State::Incompatible {
+            reasons: Reasons::of(differences),
+            evidence,
+        },
     };
     Ok(Status { baseline, state })
 }
@@ -371,7 +338,7 @@ impl Serialize for Relation {
 }
 
 impl Program {
-    fn of(id: &ArtifactId) -> Self {
+    pub(crate) fn of(id: &ArtifactId) -> Self {
         let (kind, package, name) = id.parts();
         Self {
             kind,

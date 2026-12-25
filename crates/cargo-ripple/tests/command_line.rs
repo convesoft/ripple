@@ -57,13 +57,19 @@ fn capabilities_are_one_versioned_result_without_a_baseline() {
             "version": 1,
             "outcome": "success",
             "release": env!("CARGO_PKG_VERSION"),
-            "operations": ["capabilities", "collect", "status"],
+            "operations": ["capabilities", "collect", "select", "status"],
             "features": ["child-coverage"],
             "formats": {
                 "configuration": 1,
                 "database": baseline::FORMAT_VERSION,
                 "exit_status": 1,
-                "reports": { "capabilities": 1, "collect": 1, "status": 1, "usage": 1 },
+                "reports": {
+                    "capabilities": 1,
+                    "collect": 1,
+                    "select": 1,
+                    "status": 1,
+                    "usage": 1,
+                },
             },
         })
     );
@@ -145,7 +151,11 @@ fn people_get_text_and_errors_on_standard_error() {
 
 #[test]
 fn help_shows_examples_for_the_command_and_its_subcommand() {
-    for args in [&["ripple", "--help"][..], &["capabilities", "--help"]] {
+    for args in [
+        &["ripple", "--help"][..],
+        &["capabilities", "--help"],
+        &["select", "--help"],
+    ] {
         let output = run(RIPPLE, args);
         assert_eq!(output.status.code(), Some(0));
         let help = text(&output.stdout);

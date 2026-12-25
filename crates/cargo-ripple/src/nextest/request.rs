@@ -122,12 +122,33 @@ impl Nextest {
         let parts = Options::parse(&self.common_args).parts();
         let mut parts = parts.map_err(|option| {
             io::Error::other(format!(
-                "a collection does not support the option `{}`",
+                "Ripple does not support the option `{}`",
                 option.display()
             ))
         })?;
         parts.filters.extend(self.filter_args.iter().cloned());
         Ok(parts)
+    }
+
+    /// The same request with its options sorted for a listing. Only `filter_args` then decide
+    /// which of the built tests are eligible, so a rule's filterset is not joined with the
+    /// caller's.
+    pub(crate) fn for_listing(&self) -> io::Result<Self> {
+        let parts = self.parts()?;
+        let mut common_args = parts.global;
+        if let Some(path) = self.manifest_path()? {
+            common_args.extend(["--manifest-path".into(), path]);
+        }
+        common_args.extend(parts.suite);
+        // Only a collection builds in a directory of its own.
+        if let Some(directory) = self.option_values("--target-dir").pop() {
+            common_args.extend(["--target-dir".into(), directory]);
+        }
+        Ok(Self {
+            common_args,
+            filter_args: parts.filters,
+            ..self.clone()
+        })
     }
 
     /// Reject a request for tests that an earlier build made. Nothing here describes that build.

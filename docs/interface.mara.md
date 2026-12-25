@@ -371,7 +371,7 @@ Whenever a baseline was read, the report holds its `baseline` file and `identity
 
 | Field | Content |
 | --- | --- |
-| `path` | The path from the reported root. |
+| `path` | The path from the reported root. Bytes that are not UTF-8 appear as the replacement character. |
 | `change` | `added`, `removed`, or `modified`. A rename appears as one of each. |
 | `effect` | `harmless`, `tests`, `packages`, or `unbounded`. |
 | `causes` | Why the effect is wider than `tests`, as stable codes. |
