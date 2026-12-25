@@ -49,7 +49,7 @@ Embedding `nextest-runner` would tie Ripple to an [internal API](https://nexte.s
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-FULL-COLLECTION |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 On `collect --full`, Ripple instruments a separate build and runs every eligible test. It records coverage against the inputs the build used. Collection in a Git checkout requires a clean working tree. A workspace without Git needs no commit.
@@ -113,7 +113,7 @@ Give each nextest attempt its own `LLVM_PROFILE_FILE` destination. Record the hi
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-PROFILE-RECOVERY |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](#01MAN07Q6TW2RXSXNXZ7911TGZ) |
 
@@ -128,7 +128,7 @@ If a restrictive umask makes a staged profile unreadable, restore owner read acc
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-COLLECTION-RESULTS |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 Match each expected test to a completed run and a coverage outcome before publishing a baseline. A completed test can have missing coverage. A missing result from the runner cannot count as a completed test. If a runner conflict or wrapper prevents attribution, stop and identify the conflict or missing tests.
@@ -304,7 +304,7 @@ Rejected alternatives:
 | Type | Decision |
 | --- | --- |
 | ID | ADR-COLLECTION-INPUTS |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-FULL-COLLECTION](#01MAN07Q509VCBRS0M3FMN8QZW) |
@@ -332,7 +332,7 @@ Ripple marks the `target` directory as a cache if it creates it, as Cargo does. 
 | Type | Decision |
 | --- | --- |
 | ID | ADR-INTERRUPTION |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-PUBLISH-BASELINE](baseline.mara.md#01MAN0892KPWN3XDEGWBFGMW79) |
