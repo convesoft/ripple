@@ -31,7 +31,7 @@ const RIPPLE: &str = env!("CARGO_BIN_EXE_cargo-ripple");
 /// Refuses and records every call except the ones that only read.
 const CARGO: &str = r#"#!/bin/sh
 case "$*" in
-    "metadata --no-deps "* | "-Zunstable-options config get "* | "nextest --version") ;;
+    "metadata --no-deps "* | "-Zunstable-options config get "* | "nextest --version" | "-V") ;;
     *) echo "cargo $*" >> "$REFUSED"; exit 97 ;;
 esac
 PATH="$REAL_PATH" exec cargo "$@"
@@ -1334,20 +1334,22 @@ fn a_setting_counts_unless_it_is_excluded() {
             []
         }
     };
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
         ("[env]\nUNDECLARED = 'hush'\n", &["cargo-configuration"]),
         (
             "[unstable]\npanic-abort-tests = true\n",
             &["cargo-configuration"],
         ),
         ("[from-the-future]\nkey = 1\n", &["cargo-configuration"]),
+        // An alias can stand for the command of a plugin such as nextest.
+        ("[alias]\nx = 'build'\n", &["cargo-configuration"]),
         (
             "[registries.own]\nindex = 'https://example.com/index'\n",
             &["cargo-configuration"],
         ),
         (
             "[build]\njobs = 3\n[term]\nverbose = true\n[net]\nretry = 5\n\
-             [alias]\nx = 'build'\n[registries.own]\ntoken = 'hush'\n",
+             [registries.own]\ntoken = 'hush'\n",
             &[],
         ),
     ];

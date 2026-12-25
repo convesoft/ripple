@@ -138,6 +138,11 @@ impl Request<'_> {
                 *value = digest.to_string().into();
             }
         }
+        // Cargo decides how the compiler is called, and a setting can name another Cargo.
+        let mut cargo = self.nextest.cargo();
+        cargo.arg("-V");
+        let cargo = first_line(&run("cargo -V", cargo)?.stdout);
+        sources.insert("cargo".into(), json!(cargo));
         sources.insert("version".into(), json!(versions));
         sources.insert("host".into(), json!(hosts));
         Ok((self.text(sources), hosts))

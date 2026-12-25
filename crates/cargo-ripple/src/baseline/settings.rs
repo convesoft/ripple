@@ -13,9 +13,7 @@ use crate::nextest::{Nextest, origin_base};
 
 /// Settings that change neither what a test compiles nor how it runs. An entry also covers the
 /// settings below it and their variables. `*` stands for any one key.
-const WITHOUT_EFFECT: [&str; 16] = [
-    // Names for Cargo commands. They cannot replace the `test` command that nextest calls.
-    "alias",
+const WITHOUT_EFFECT: [&str; 15] = [
     // When Cargo removes old downloads.
     "cache",
     // Defaults of `cargo new`.
