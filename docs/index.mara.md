@@ -22,7 +22,7 @@ The first release replaces cargo-affected for local development and CI on Linux 
 
 These pages specify the planned release. The decisions are accepted. Requirements stay in Draft until a check proves the behavior.
 
-- Review the [goals and scope](product.mara.md) for all thirteen proposals.
+- Review the [goals and scope](product.mara.md) for all fourteen proposals.
 - See how [selection](selection.mara.md) handles changes to Rust items and gaps in coverage.
 - Read about [explicit collection](collection.mara.md) with nextest and child processes.
 - Check when you can [reuse a baseline](baseline.mara.md) across worktrees and CI.

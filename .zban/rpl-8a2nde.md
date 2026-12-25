@@ -16,20 +16,20 @@ A test that loads a workspace library through a host such as Node is selected wh
 
 Mara is the evidence. Its 10 `mara::hosts` tests, 244 to 279 s of summed test time on x64, load the `cdylib`-only crate `mara-node` in Node. A rule selects all of them for any edit to the engine or CLI sources. Mara's side is `mara-ryb5rz`, a draft that waits for a Ripple release.
 
-Proposed timing is the first follow-up. The first release is what Mara and nx-rust need to switch tools, and cargo-affected at `c21ef98` does not cover this case either. The timing, the tag, and the block on rpl-9ybw0t follow that proposal. rpl-ydm5vs asks the maintainer to confirm or change them.
+The timing is the first follow-up. The first release is what Mara and nx-rust need to switch tools, and cargo-affected at `c21ef98` does not cover this case either. The maintainer agreed on 2026-12-25 (rpl-ydm5vs), and ADR-CANDIDATES lists it as proposal 14. The tag and the block on rpl-9ybw0t follow from that.
 
 See [ADR-CANDIDATES](../docs/product.mara.md), [REQ-INSTRUMENTATION, REQ-ATTRIBUTION, ADR-BUILD-IDS, RISK-LOST-CHILD](../docs/collection.mara.md), [RISK-INDIRECT-INPUTS](../docs/selection.mara.md).
 
 ## Before the code
 
-- [ ] Apply the maintainer's answer in rpl-ydm5vs. ADR-CANDIDATES lists thirteen proposals and none is this one, so it needs a row with the agreed timing.
+- [x] Apply the maintainer's answer in rpl-ydm5vs. ADR-CANDIDATES has row 14 with timing "First follow-up".
 - [ ] Amend REQ-INSTRUMENTATION and REQ-ATTRIBUTION, or add Draft requirements beside them. Both speak of tests and executables today. Say that a library no Rust target links is built with the collection's instrumentation, and that its hits count for the test whose host loaded it.
 - [ ] Revise the tasks below from the findings in rpl-63hwft.
 
 ## Tasks
 
 - [ ] Build each instrumented workspace library with the collection's instrumentation even when no Rust target links it.
-- [ ] Report the path of each built library so the caller can put the file where its tests look. Version the format that carries it.
+- [ ] Report the path of each built library so the caller can put the file where its tests look. Version the format that carries it. The maintainer has not approved this addition to a public format. Ask once the investigation shows what the caller needs.
 - [ ] Test a `cdylib` loaded by a non-Rust process next to the `dylib` case in `crates/cargo-ripple/tests/coverage_collection.rs`. A test that loads the library is selected when a function it reached changes. A test that does not reach the function is not selected.
 - [ ] Keep an attempt incomplete when its host wrote no profile or named an unknown build ID.
 

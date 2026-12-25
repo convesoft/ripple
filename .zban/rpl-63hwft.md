@@ -39,3 +39,7 @@ Use a disposable project with a `cdylib`-only package that Node loads from a tes
 - [ ] Record the evidence here. Recommend whether the feature issue can proceed and what it must build, report, and test. Name the changes it would need in REQ-INSTRUMENTATION and REQ-ATTRIBUTION.
 
 WebAssembly loaded by a browser is out of scope. RISK-INDIRECT-INPUTS keeps it on explicit rules.
+
+## Timing
+
+The maintainer agreed on 2026-12-25 (rpl-ydm5vs) that this investigation may run before the first release if it is cheap. The feature rpl-8a2nde is proposal 14 in [ADR-CANDIDATES](../docs/product.mara.md) and waits for the first follow-up.
