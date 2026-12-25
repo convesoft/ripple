@@ -33,7 +33,7 @@ A run-only interface would make the plugin give up control of scheduling and rep
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-FORMAT-VERSIONS |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Give each format its own version, starting at 1. This includes configuration, the database, JSON reports, and the exit status contract. Report incompatible versions before using the data. A change to the executable's release number alone cannot describe format compatibility.
@@ -61,7 +61,7 @@ Report the release version, a build identifier that distinguishes different buil
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-JSON |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Every command accepts `--json`. In this mode, write one versioned result to standard output. Send progress, diagnostics for people, and test output to standard error. Identify each outcome with a stable code. For a failure or refusal, include the reason, the recovery action, and whether the previous baseline remains intact.
@@ -75,7 +75,7 @@ Every command accepts `--json`. In this mode, write one versioned result to stan
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-EXIT-STATUS |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Version 1 assigns these exit statuses.
@@ -414,7 +414,7 @@ Each reason of a test holds its `reason` code. It also holds the `path` and the 
 | Type | Decision |
 | --- | --- |
 | ID | ADR-RUN-REPORT |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Justifies | [REQ-RUN-PLAN](selection.mara.md#01MAN06ZCKEKQ5B22QH9RX7SWJ) |
 | Justifies | [REQ-EXECUTED-SET](collection.mara.md#01MAP154GYZHCS0TBTJ73SC56G) |

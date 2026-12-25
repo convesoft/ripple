@@ -63,7 +63,7 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-DIFF-COLLECTION |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
 | Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 | Mitigates | [RISK-STALE-INVENTORY](background.mara.md#01MAP1A75X95VC9BVN3ZTNFYKK) |
@@ -209,7 +209,7 @@ Rejected alternatives:
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-EXECUTED-SET |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-PROFILE-OVERRIDE](background.mara.md#01MAP10F2WXG4H8WCEKT6PSHJD) |
 
