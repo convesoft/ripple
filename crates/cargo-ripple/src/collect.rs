@@ -14,7 +14,7 @@ use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, Te
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, Workspace};
-use crate::items::workspace::{PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
+use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
 use crate::nextest::{DiscoveryError, Nextest, TestId};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
@@ -266,9 +266,16 @@ fn replace(
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
     let own = BaselineFiles::of(file).map_err(Stop::Store)?;
-    let outputs = &workspace.output_directories;
+    let mut outputs = Outputs::of(&workspace.output_directories);
+    // What the previous baseline lists there is no output. The build may not name it, for example if
+    // only a test reads it.
     // @mara implements ADR-COLLECTION-INPUTS
-    let require_clean = |except: Option<&Path>| {
+    if let Some(previous) = previous.filter(|previous| previous.path_base == base.workspace) {
+        let inputs = previous.inputs.keys();
+        outputs.keep(inputs.map(|path| base.root.join(path.as_path())));
+    }
+    // @mara implements ADR-COLLECTION-INPUTS
+    let require_clean = |outputs: &Outputs, except: Option<&Path>| {
         if checkout.is_none() {
             return Ok(());
         }
@@ -279,7 +286,7 @@ fn replace(
             false => Err(Stop::Dirty(paths)),
         }
     };
-    require_clean(None)?;
+    require_clean(&outputs, None)?;
     let revision = checkout.as_ref().and_then(|checkout| checkout.head.clone());
     // A commit leaves the checkout clean, so only the revision shows it.
     // @mara implements ADR-COLLECTION-INPUTS
@@ -307,14 +314,15 @@ fn replace(
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
     })
     .map_err(Stop::Setup)?;
-    let capture = |known| {
-        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known, Some(&own), outputs);
+    let capture = |known, outputs: &Outputs| {
+        let root = &workspace.root;
+        let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), outputs);
         snapshot.map_err(Stop::Checkout)
     };
     let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);
-    let snapshot = capture(None)?;
+    let mut snapshot = capture(None, &outputs)?;
     // An edit since the first look would otherwise count as part of the commit.
-    require_clean((!had_lockfile).then_some(&lockfile))?;
+    require_clean(&outputs, (!had_lockfile).then_some(&lockfile))?;
     if has_moved()? {
         return Err(Stop::Changed {
             paths: BTreeSet::new(),
@@ -324,6 +332,22 @@ fn replace(
     let context = current()?;
 
     let output = config.build(&parts.build).map_err(Stop::Build)?;
+    // Only the compiler knows which files of a target directory without a cache mark are sources.
+    // @mara implements ADR-COLLECTION-INPUTS
+    let compiled = output.sources.iter().chain(&output.sources_in_outputs);
+    let late = outputs.keep(compiled.cloned());
+    if !late.is_empty() {
+        let mut found = capture(None, &outputs)?.inputs;
+        found.retain(|path, _| {
+            late.contains(&base.root.join(path.as_path())) && !snapshot.inputs.contains_key(path)
+        });
+        // The first snapshot holds every tracked file, so Git does not track these.
+        if checkout.is_some() && !found.is_empty() {
+            let paths = found.keys().map(|path| path.as_path().into());
+            return Err(Stop::Dirty(paths.collect()));
+        }
+        snapshot.inputs.extend(found);
+    }
     let suite = config.nextest(&parts.suite, &parts.filters).discover();
     let suite = suite.map_err(Stop::Discovery)?;
     let plan = suite.plan(suite.eligible());
@@ -337,7 +361,7 @@ fn replace(
 
     // The hits describe the files that the build and the tests read.
     // @mara implements ADR-COLLECTION-INPUTS
-    let (after, now) = (capture(Some(&snapshot))?, current()?);
+    let (after, now) = (capture(Some(&snapshot), &outputs)?, current()?);
     let differences = context.differences(&now);
     let paths = match snapshot.changes_to(&after) {
         Ok(changes) => changes.keys().map(|path| path.as_path().into()).collect(),

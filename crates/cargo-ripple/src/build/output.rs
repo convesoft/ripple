@@ -23,6 +23,9 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
+    /// The other files compiled into local crates that lie in an ordinary output directory. Those
+    /// in the directory of this build are absent, since the build generates them.
+    pub sources_in_outputs: BTreeSet<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +109,7 @@ impl BuildConfig {
                 });
             }
         }
-        output.sources = self.sources(local_targets)?;
+        (output.sources, output.sources_in_outputs) = self.sources(local_targets)?;
         Ok(output)
     }
 
@@ -114,7 +117,12 @@ impl BuildConfig {
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
-    fn sources(&self, targets: BTreeSet<PathBuf>) -> io::Result<BTreeSet<PathBuf>> {
+    ///
+    /// The second set holds the inputs in ordinary output directories.
+    fn sources(
+        &self,
+        targets: BTreeSet<PathBuf>,
+    ) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
         let mut sources = BTreeSet::new();
         for file in dependency_files(&self.root)? {
             // rustc runs in the workspace root and gets absolute paths for other packages.
@@ -133,11 +141,13 @@ impl BuildConfig {
                 target.display()
             )));
         }
-        for dir in self.output_dirs.iter().filter(|dir| dir.exists()) {
-            let dir = dir.canonicalize()?;
-            sources.retain(|source| !source.starts_with(&dir));
-        }
-        Ok(sources)
+        let own = self.root.canonicalize()?;
+        sources.retain(|source| !source.starts_with(&own));
+        let directories = self.output_dirs.iter().filter(|dir| dir.exists());
+        let directories = directories.map(|dir| dir.canonicalize());
+        let directories = directories.collect::<io::Result<Vec<_>>>()?;
+        let in_outputs = |source: &PathBuf| directories.iter().any(|dir| source.starts_with(dir));
+        Ok(sources.into_iter().partition(|source| !in_outputs(source)))
     }
 }
 

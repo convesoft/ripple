@@ -208,13 +208,16 @@ impl Metadata {
     ///
     /// Each path starts at the canonical workspace root if it lies below the root. No other link is
     /// followed, since one could lead to sources. A directory that holds a package of the workspace
-    /// holds sources, so the result does not name it.
+    /// holds sources, so the result does not name it. The manifest can be a link, so its real path
+    /// does not tell where the package lies.
     // @mara implements REQ-WORKSPACE-CHANGES
     fn output_directories(&self, nextest: &Nextest) -> Result<Vec<PathBuf>, ConfigError> {
         let root = canonical(&self.workspace_root)?;
-        let packages = self.packages.iter();
-        let manifests = packages.map(|package| canonical(&package.manifest_path));
-        let manifests: Vec<_> = manifests.collect::<Result<_, _>>()?;
+        let mut packages = Vec::new();
+        for manifest in self.packages.iter().map(|package| &package.manifest_path) {
+            packages.push(canonical(manifest)?);
+            packages.push(canonical(manifest.parent().unwrap_or(manifest))?);
+        }
         let requested = nextest.option_values("--target-dir").pop();
         let requested = requested.map(|path| nextest.working_directory.join(path));
         let directories = [Some(self.target_directory.clone()), requested];
@@ -227,7 +230,7 @@ impl Metadata {
         });
         Ok(directories
             .filter(|directory| !root.starts_with(directory))
-            .filter(|directory| !manifests.iter().any(|path| path.starts_with(directory)))
+            .filter(|directory| !packages.iter().any(|path| path.starts_with(directory)))
             .collect())
     }
 

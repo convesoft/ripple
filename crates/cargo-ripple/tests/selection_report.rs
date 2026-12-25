@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -659,5 +659,132 @@ fn build_outputs_are_no_change_after_only_the_baseline_was_restored() {
             assert_eq!(select(&project, &[]), first, "in Git: {in_git}");
         }
         assert!(root.join("variable/debug").exists());
+    }
+}
+
+/// A workspace without Git, whose packages have one test each. `shared` includes `data/math.rs`.
+fn sources_in_other_directories() -> Project {
+    let project = Project::new();
+    let root = project.root();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"member\", \"shared\"]\nresolver = \"3\"\n",
+    );
+    write(&root, "other/manifest.toml", &package("member"));
+    write(
+        &root,
+        "member/src/lib.rs",
+        "#[test] fn reads() { assert_eq!(std::fs::read_to_string(\"value.txt\").unwrap(), \"1\"); }\n",
+    );
+    write(&root, "member/value.txt", "1");
+    symlink("../other/manifest.toml", root.join("member/Cargo.toml")).unwrap();
+    write(&root, "shared/Cargo.toml", &package("shared"));
+    write(
+        &root,
+        "shared/src/lib.rs",
+        "include!(\"../../data/math.rs\");\n\
+         #[test] fn adds() { assert_eq!(one(), 1); }\n\
+         #[test] fn names() { assert_eq!(include_str!(\"../../data/name.txt\"), \"1\"); }\n",
+    );
+    write(&root, "data/math.rs", "pub fn one() -> u8 { 1 }\n");
+    write(&root, "data/name.txt", "1");
+    project
+}
+
+impl Project {
+    fn collect(&self, args: &[&str]) -> Json {
+        let output = self.run(&[&["collect", "--full", "--json"], args].concat());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The changed paths and the selected tests, or null if everything runs.
+    fn selected(&self, args: &[&str]) -> (Vec<String>, Json) {
+        let output = self.run(&[&["select", "--json"], args].concat());
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        let changes = report["changes"].as_array();
+        let changes = changes.unwrap_or_else(|| panic!("{report}")).iter();
+        let paths = changes.map(|change| change["path"].as_str().unwrap().to_owned());
+        let tests = match report["tests"].is_null() {
+            true => Json::Null,
+            false => json!(names(&report)),
+        };
+        (paths.collect(), tests)
+    }
+}
+
+/// The manifest of the package is a link, so its real path lies outside the directory.
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_target_directory_never_hides_a_package_with_a_linked_manifest() {
+    let project = sources_in_other_directories();
+    let args = ["--", "--target-dir", "member"];
+    assert_eq!(project.collect(&args)["result"], "new-coverage");
+    // The build does not read this file, only the test does.
+    project.edit("member/value.txt", "1", "2");
+    let (paths, tests) = project.selected(&args);
+    assert_eq!(paths, ["member/value.txt"]);
+    assert_eq!(tests, json!(["member reads"]));
+}
+
+/// The second collection must keep what the first one recorded.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_collection_keeps_the_recorded_inputs_in_its_target_directory() {
+    let project = sources_in_other_directories();
+    // Neither the build nor a hit names this file.
+    write(&project.root(), "data/table.csv", "1");
+    let args = ["--", "--target-dir", "data"];
+    assert_eq!(project.collect(&[])["result"], "new-coverage");
+    assert_eq!(project.collect(&args)["result"], "unchanged-coverage");
+    project.edit("data/math.rs", "{ 1 }", "{ 2 }");
+    project.edit("data/table.csv", "1", "2");
+    let (paths, _) = project.selected(&args);
+    assert_eq!(paths, ["data/math.rs", "data/table.csv"]);
+}
+
+/// No baseline names these files yet, so only the build can tell them from its outputs.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_first_collection_records_what_the_build_reads_in_its_target_directory() {
+    for by_variable in [false, true] {
+        let mut project = sources_in_other_directories();
+        let root = project.root();
+        let args: &[&str] = if by_variable {
+            let variable = ("CARGO_TARGET_DIR".into(), "data".into());
+            project.environment.extend([variable]);
+            &[]
+        } else {
+            &["--", "--target-dir", "data"]
+        };
+        // An ordinary build leaves its outputs beside the sources.
+        write(&root, "data/debug/output", "");
+        assert_eq!(project.collect(args)["result"], "new-coverage");
+        assert_eq!(project.selected(args).0, [""; 0]);
+        project.edit("data/math.rs", "{ 1 }", "{ 2 }");
+        project.edit("data/name.txt", "1", "2");
+        let (paths, _) = project.selected(args);
+        assert_eq!(paths, ["data/math.rs", "data/name.txt"], "{by_variable}");
+        project.edit("data/math.rs", "{ 2 }", "{ 1 }");
+        project.edit("data/name.txt", "2", "1");
+
+        // In Git, an untracked input makes the checkout differ from its commit.
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", ".", ":!data", ":!target"]);
+        git(&root, &["commit", "-q", "-m", "sources"]);
+        fs::remove_file(root.join(DEFAULT_PATH)).unwrap();
+        let report = project.collect(args);
+        assert_eq!(report["cause"], "dirty-checkout", "{report}");
+        assert_eq!(report["paths"], json!(["data/math.rs", "data/name.txt"]));
+        // An ignore rule keeps its usual effect.
+        write(&root, ".gitignore", "/data\n/target\n");
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-q", "-m", "rules"]);
+        assert_eq!(project.collect(args)["result"], "new-coverage");
     }
 }

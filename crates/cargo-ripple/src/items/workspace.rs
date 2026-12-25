@@ -3,7 +3,7 @@
 //! Both listings cover the whole root, follow `.gitignore`, and leave out cache directories such
 //! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it. The
 //! files of the baseline in use never count. Neither do untracked files in the output directories of
-//! the request, whether or not those are marked as caches.
+//! the request, whether or not those are marked as caches, unless [`Outputs`] knows them as sources.
 //!
 //! Opening a pipe waits for a writer. An ignore file that is a pipe is never opened and supplies
 //! no rules, so the listing can only grow.
@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,44 @@ pub struct WorkspaceSnapshot {
     /// The listed paths that [`WorkspaceSnapshot::capture`] left out as files of the baseline. An
     /// earlier snapshot can hold one as an input.
     pub baseline_files: BTreeSet<SourcePath>,
+}
+
+/// The directories that hold the build outputs of a request, and the sources known to lie there. A
+/// target directory can be any directory, so its place alone does not make a file an output.
+#[derive(Clone, Debug)]
+pub(crate) struct Outputs {
+    directories: Vec<PathBuf>,
+    sources: BTreeSet<PathBuf>,
+}
+
+impl Outputs {
+    /// Take the directories from [`Workspace::output_directories`](crate::config::Workspace).
+    pub fn of(directories: &[PathBuf]) -> Self {
+        Self {
+            directories: directories.into(),
+            sources: BTreeSet::new(),
+        }
+    }
+
+    /// Treat these files like any other file, so that only an ignore rule or a cache mark leaves
+    /// them out. Returns those that a listing left out until now.
+    // @mara implements REQ-WORKSPACE-CHANGES
+    pub fn keep(&mut self, files: impl IntoIterator<Item = PathBuf>) -> BTreeSet<PathBuf> {
+        let files = files.into_iter().filter(|file| self.contain(file));
+        let added: BTreeSet<_> = files.collect();
+        self.sources.extend(added.iter().cloned());
+        added
+    }
+
+    /// Whether the path lies below one of the directories, and neither is a known source nor holds
+    /// one. A link in place of a directory is an input itself.
+    fn contain(&self, path: &Path) -> bool {
+        let inside = |directory: &PathBuf| path != directory && path.starts_with(directory);
+        // Paths sort by component, so what lies below a path directly follows it.
+        let bounds = (Bound::Included(path), Bound::Unbounded);
+        let next = || self.sources.range::<Path, _>(bounds).next();
+        self.directories.iter().any(inside) && !next().is_some_and(|next| next.starts_with(path))
+    }
 }
 
 /// The directory that every reported path starts from, found without reading the inputs.
@@ -97,6 +136,16 @@ impl WorkspaceSnapshot {
         known: Option<&Self>,
         baseline: Option<&BaselineFiles>,
         outputs: &[PathBuf],
+    ) -> Result<Self, SnapshotError> {
+        Self::capture_with(workspace, known, baseline, &Outputs::of(outputs))
+    }
+
+    /// As [`Self::capture`], with the sources that are known to lie in the output directories.
+    pub(crate) fn capture_with(
+        workspace: &Path,
+        known: Option<&Self>,
+        baseline: Option<&BaselineFiles>,
+        outputs: &Outputs,
     ) -> Result<Self, SnapshotError> {
         let workspace = canonical_workspace(workspace)?;
         let (root, mut files) = match git_listing(&workspace, outputs)? {
@@ -165,7 +214,7 @@ impl PathBase {
             Some(git_root(&workspace)?)
         } else {
             // No output directory holds the manifest.
-            git_listing(&workspace, &[])?.map(|(root, _)| root)
+            git_listing(&workspace, &Outputs::of(&[]))?.map(|(root, _)| root)
         };
         let git = root.is_some();
         let root = root.unwrap_or_else(|| workspace.clone());
@@ -196,7 +245,7 @@ fn in_repository(workspace: &Path) -> bool {
 /// The checkout that holds a canonical workspace, with its files. `None` without one.
 fn git_listing(
     workspace: &Path,
-    outputs: &[PathBuf],
+    outputs: &Outputs,
 ) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>, SnapshotError> {
     if !in_repository(workspace) {
         return Ok(None);
@@ -281,7 +330,7 @@ impl InputChange {
 }
 
 /// List files and links without Git, so that a copied tree yields the paths of its checkout.
-fn walk(root: &Path, outputs: &[PathBuf]) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+fn walk(root: &Path, outputs: &Outputs) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     let mut files = BTreeSet::new();
     walk_directory(root, outputs, &mut Vec::new(), &mut files)?;
     Ok(files)
@@ -290,7 +339,7 @@ fn walk(root: &Path, outputs: &[PathBuf]) -> Result<BTreeSet<PathBuf>, SnapshotE
 /// `rules` holds the ignore rules of the parent directories, outermost first.
 fn walk_directory(
     directory: &Path,
-    outputs: &[PathBuf],
+    outputs: &Outputs,
     rules: &mut Vec<Gitignore>,
     files: &mut BTreeSet<PathBuf>,
 ) -> Result<(), SnapshotError> {
@@ -313,7 +362,7 @@ fn walk_directory(
             .map(|rules| rules.matched(&path, is_directory))
             .find(|matched| !matched.is_none())
             .is_some_and(|matched| matched.is_ignore());
-        if ignored || entry.file_name() == ".git" || is_output(&path, outputs) {
+        if ignored || entry.file_name() == ".git" || outputs.contain(&path) {
             continue;
         }
         if !is_directory {
@@ -334,7 +383,7 @@ fn walk_directory(
 // @mara implements REQ-FULL-COLLECTION
 pub(crate) fn uncommitted(
     root: &Path,
-    outputs: &[PathBuf],
+    outputs: &Outputs,
 ) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     let untracked = git_files(root, outputs)?.untracked;
     let relative = untracked
@@ -368,7 +417,7 @@ struct GitFiles {
 }
 
 /// `root` must be the canonical top level of a checkout.
-fn git_files(root: &Path, outputs: &[PathBuf]) -> Result<GitFiles, SnapshotError> {
+fn git_files(root: &Path, outputs: &Outputs) -> Result<GitFiles, SnapshotError> {
     let mut files = GitFiles::default();
     let mut list = |arguments: &[&str], untracked: bool, walked: Option<&BTreeSet<PathBuf>>| {
         let output = git(root, arguments)?;
@@ -383,7 +432,7 @@ fn git_files(root: &Path, outputs: &[PathBuf]) -> Result<GitFiles, SnapshotError
                     .take_while(|directory| *directory != root)
                     .any(is_cache)
             };
-            if untracked && (is_output(&path, outputs) || cached()) {
+            if untracked && (outputs.contain(&path) || cached()) {
                 continue;
             }
             // Git lists a submodule or an embedded repository as one directory.
@@ -508,12 +557,6 @@ pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, Snaps
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
-}
-
-/// Whether the path lies below one of the directories. A link in place of one is an input itself.
-fn is_output(path: &Path, outputs: &[PathBuf]) -> bool {
-    let inside = |directory: &PathBuf| path != directory && path.starts_with(directory);
-    outputs.iter().any(inside)
 }
 
 /// Cargo marks its target directories with the [cache directory tag](https://bford.info/cachedir/).
