@@ -189,7 +189,7 @@ Check the identities that ran against the plan, even when both sets have the sam
 
 Ask nextest for two inventories. The complete one omits the user's filters and ignores the profile's default filter. The eligible one applies both. Compare them to tell an excluded test from one that is no longer built. A filtered inventory alone lists no cases for a binary it skips.
 
-Both inventories cover the packages, targets, and features the caller requests. A test outside that build is absent, even if it still exists in the workspace. Before removing stored tests as deleted, list the whole workspace with the same features.
+Both inventories cover the packages, targets, and features the caller requests. A test outside that build is absent, even if it still exists in the workspace. Remove a stored test as deleted only if the baseline is compatible and the complete inventory of the same request lacks the test.
 
 At execution, replace the user's filters with the planned identities and include ignored tests. Discovery has already applied the profile and filters, and applying a partition again would drop planned tests. Keep the profile for its other settings.
 

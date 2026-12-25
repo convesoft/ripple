@@ -83,3 +83,23 @@ Proof: `cargo nextest run -p cargo-ripple --test diff_collection` passes 20 case
 Ruled out: a wider listing of the workspace to confirm removals. Package specifications, `test = false`, and feature unification each hide a live test from it.
 
 Limit: a build script can set a `cfg` from an environment variable that the workspace does not declare. The context does not record that variable, so a test behind the `cfg` looks deleted. ADR-CONTEXT-INPUTS asks the user to declare it.
+
+## Follow-up: the current package is always an input
+
+A second check of PR 31 found one more way to delete the coverage of a live test. With resolver 1, Cargo also enables what the package of the current manifest asks of its dependencies, without any feature option. A baseline from the directory of `store` with `--package store` looked compatible with the same request from another package that enables a feature of `store`. The refresh then removed a test that the feature disables.
+
+- The input `packages` now always holds the directory of the manifest that Cargo starts from, found from the working directory or `--manifest-path`. It counts under every resolver, with or without feature options.
+- The input `features` holds only the three feature options again. This replaces what the section above says about the directory.
+- A request from another package directory now finds the baseline incompatible. `collect --diff` then collects in full, or stops with `hidden-tests` if the build lacks a stored test. `select` and `run` use the full suite.
+- A baseline written by an earlier build was incompatible already, because `collector-build` holds the digest of the executable. Its `packages` value also lacks the directory now. No format changed.
+
+The maintainer approved edits to ADR-TWO-INVENTORIES, ADR-CHANGE-EFFECTS, and RISK-STALE-INVENTORY, which now describe the removal rule. ADR-CONTEXT-INPUTS gained one sentence about the directory.
+
+Proof: these tests run the built binary. Both failed at 0839ca3, with exit status 0 and `store::data reads` removed:
+
+- `a_test_that_the_package_of_the_directory_disables_keeps_its_coverage`
+- `a_test_that_the_package_of_the_manifest_path_disables_keeps_its_coverage`
+
+`a_request_without_packages_fits_its_own_baseline` covers requests from the root and from a package. `pnpm run checks` passes.
+
+Ruled out: detecting the resolver, or recording the directory only for some requests. A wrong guess would lose tests.

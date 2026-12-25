@@ -197,10 +197,15 @@ impl Project {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_in("", args)
+    }
+
+    /// `directory` is relative to the root.
+    fn run_in(&self, directory: &str, args: &[&str]) -> Output {
         Command::new(RIPPLE)
             .arg("ripple")
             .args(args)
-            .current_dir(self.root())
+            .current_dir(self.root().join(directory))
             .env_clear()
             .envs(&self.environment)
             .output()
@@ -241,7 +246,14 @@ impl Project {
     }
 
     fn diff(&self, suite: &[&str]) -> (Json, Output) {
-        let output = self.run(&[&["collect", "--diff", "--json", "--"], suite].concat());
+        self.diff_in("", suite)
+    }
+
+    fn diff_in(&self, directory: &str, suite: &[&str]) -> (Json, Output) {
+        let output = self.run_in(
+            directory,
+            &[&["collect", "--diff", "--json", "--"], suite].concat(),
+        );
         let report: Json = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error}: {output:?}"));
         assert_eq!(report["report"], "collect");
@@ -299,8 +311,12 @@ impl Project {
 
     /// Refresh in vain. The file of the baseline keeps every byte.
     fn refused(&self, suite: &[&str], cause: &str) -> Json {
+        self.refused_in("", suite, cause)
+    }
+
+    fn refused_in(&self, directory: &str, suite: &[&str], cause: &str) -> Json {
         let bytes = fs::read(self.file()).ok();
-        let (report, output) = self.diff(suite);
+        let (report, output) = self.diff_in(directory, suite);
         assert_eq!(report["cause"], cause, "{report} {output:?}");
         assert_eq!(report["result"], "not-stored");
         let (outcome, status) = match cause {
@@ -712,11 +728,8 @@ fn a_target_that_cargo_does_not_test_by_default_keeps_its_coverage() {
     assert_eq!(names(&report["hidden"]), EVERY[5..]);
 }
 
-/// Cargo unifies the features of the packages that it builds together, so a build of more packages
-/// can lack a test.
-// @mara verifies REQ-DIFF-COLLECTION
-#[test]
-fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
+/// The package `loud` enables the feature of `store` that disables `store::data reads`.
+fn with_loud_package() -> Project {
     let project = workspace(true);
     let features = "[features]\nloud = []\n\n[dependencies]";
     project.edit("crates/store/Cargo.toml", "[dependencies]", features);
@@ -727,6 +740,15 @@ fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
     write(&root, "crates/loud/Cargo.toml", manifest);
     write(&root, "crates/loud/src/lib.rs", "#[test] fn is_loud() {}\n");
     project.commit();
+    project
+}
+
+/// Cargo unifies the features of the packages that it builds together, so a build of more packages
+/// can lack a test.
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
+    let project = with_loud_package();
     let store = ["--package", "store"];
     let full = project.run(&[&["collect", "--full", "--"][..], &store].concat());
     assert_eq!(full.status.code(), Some(0), "{full:?}");
@@ -737,6 +759,58 @@ fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
     assert_eq!(names(&report["hidden"]), ["store::data reads"]);
     let report = project.refused(&["--package", "loud"], "hidden-tests");
     assert_eq!(names(&report["hidden"]), EVERY[2..]);
+}
+
+/// The old resolver enables what the package of the current manifest asks of its dependencies, even
+/// if the request names another package and no features. Each request is a directory and options.
+fn keeps_what_another_current_package_disables(store: (&str, &[&str]), loud: (&str, &[&str])) {
+    let project = with_loud_package();
+    project.edit("Cargo.toml", "resolver = \"3\"", "resolver = \"1\"");
+    let full = [&["collect", "--full", "--"][..], store.1].concat();
+    let full = project.run_in(store.0, &full);
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    assert_eq!(project.ran(), EVERY[2..]);
+
+    let report = project.refused_in(loud.0, loud.1, "hidden-tests");
+    assert_eq!(names(&report["hidden"]), ["store::data reads"]);
+    assert_eq!(report["reasons"][0]["input"], "packages");
+
+    // The request of the baseline still fits.
+    let (report, output) = project.diff_in(store.0, store.1);
+    assert_eq!(output.status.code(), Some(0), "{report} {output:?}");
+    assert_eq!(report["reasons"], json!([]));
+    assert_eq!(
+        (&report["ran"], &report["retained"]),
+        (&json!(0), &json!(4))
+    );
+}
+
+// @mara verifies REQ-DIFF-COLLECTION
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_test_that_the_package_of_the_directory_disables_keeps_its_coverage() {
+    let options = ["--package", "store"];
+    let (store, loud) = ("crates/store", "crates/loud");
+    keeps_what_another_current_package_disables((store, &options), (loud, &options));
+}
+
+// @mara verifies REQ-DIFF-COLLECTION
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_test_that_the_package_of_the_manifest_path_disables_keeps_its_coverage() {
+    let store = [
+        "--package",
+        "store",
+        "--manifest-path",
+        "crates/store/Cargo.toml",
+    ];
+    let loud = [
+        "--package",
+        "store",
+        "--manifest-path",
+        "crates/loud/Cargo.toml",
+    ];
+    keeps_what_another_current_package_disables(("", &store), ("", &loud));
 }
 
 /// The old resolver applies `--features` to the package of the current manifest, even if the request
@@ -763,7 +837,7 @@ fn a_test_behind_a_feature_of_the_current_package_keeps_its_coverage() {
     assert_eq!(project.ran(), EVERY[2..]);
     let report = project.refused(&request("crates/app/Cargo.toml"), "hidden-tests");
     assert_eq!(names(&report["hidden"]), ["store::data reads"]);
-    assert_eq!(report["reasons"][0]["input"], "features");
+    assert_eq!(report["reasons"][0]["input"], "packages");
 }
 
 /// A refresh can leave no test to run and none to keep.

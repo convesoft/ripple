@@ -368,6 +368,10 @@ impl Request<'_> {
             let members = &self.workspace.default_members;
             sources.insert("default-members".into(), json!(members));
         }
+        // The old resolver applies the feature options to the current package and enables what that
+        // package asks of its dependencies, even if the request names only other packages.
+        let directory = self.directory();
+        sources.insert("directory".into(), text_of(directory.as_os_str()).into());
         self.text(sources)
     }
 
@@ -384,14 +388,6 @@ impl Request<'_> {
         let names: BTreeSet<_> = names.filter(|name| !name.is_empty()).collect();
         if !names.is_empty() {
             sources.insert("--features".into(), json!(names));
-        }
-        // The old resolver applies these to the package of the request's own manifest, even if the
-        // request names other packages.
-        if !sources.is_empty() {
-            sources.insert(
-                "directory".into(),
-                text_of(self.directory().as_os_str()).into(),
-            );
         }
         self.text_or(sources, "default")
     }

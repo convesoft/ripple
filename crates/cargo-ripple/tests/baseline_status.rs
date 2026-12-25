@@ -823,27 +823,46 @@ fn the_packages_built_together_are_an_input() {
     );
 }
 
-/// With the old resolver, feature options apply to the package of the current directory.
+/// With the old resolver, the package of the current manifest decides features of other packages.
 // @mara verifies REQ-CONTEXT
 // @mara verifies ADR-CONTEXT-INPUTS
 #[test]
-fn the_directory_counts_only_beside_feature_options() {
+fn the_package_of_the_current_manifest_is_an_input() {
     let project = Project::new();
     members(&project);
     let context = |directory: &str, args: &[&str]| {
         let directory = project.root().join(directory);
         project.context(&directory, &[&["--package", "shared"], args].concat())
     };
-    assert_eq!(context("a", &[]), context("shared", &[]));
-    let features = ["--features", "loud"];
-    let shared = context("shared", &features);
-    let differences = context("a", &features).differences(&shared);
-    let names = differences.iter().map(|found| &found.input);
-    assert!(names.eq([&InputName::Features]), "{differences:?}");
-    // Cargo finds the manifest above, and an option names the same one.
-    assert_eq!(context("shared/src", &features), shared);
-    let manifest = [&features[..], &["--manifest-path", "../shared/Cargo.toml"]].concat();
-    assert_eq!(context("a", &manifest), shared);
+    for features in [&[][..], &["--features", "loud"]] {
+        let shared = context("shared", features);
+        for other in ["", "a"] {
+            let differences = context(other, features).differences(&shared);
+            let names = differences.iter().map(|found| &found.input);
+            assert!(names.eq([&InputName::Packages]), "{differences:?}");
+        }
+        // Cargo finds the manifest above, and an option names the same one.
+        assert_eq!(context("shared/src", features), shared);
+        let manifest = [features, &["--manifest-path", "../shared/Cargo.toml"]].concat();
+        assert_eq!(context("a", &manifest), shared);
+    }
+}
+
+/// Without `--package`, a request fits its own baseline, at the root and in a package.
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_request_without_packages_fits_its_own_baseline() {
+    let project = Project::new();
+    members(&project);
+    let root = project.root();
+    let file = root.join(DEFAULT_PATH);
+    for directory in [root.clone(), root.join("a")] {
+        let _ = fs::remove_file(&file);
+        let baseline = baseline(&root, project.context(&directory, &[]), None);
+        publish(&file, &baseline, None).unwrap();
+        let report = project.status(&directory, &[]);
+        assert_eq!(report["state"], "usable", "{report}");
+    }
 }
 
 // @mara verifies REQ-CONTEXT
@@ -1402,14 +1421,14 @@ fn a_relative_program_starts_from_the_file_that_names_it() {
         assert_eq!(reasons, expected, "{setting}");
     }
 
-    // A path in a variable starts from the working directory.
+    // A path in a variable starts from the working directory, which also names the current package.
     members(&project);
     project.set("RUSTC_WRAPPER", Some("tools/wrap"));
     let context = |member: &str| project.context(&root.join(member), &["--workspace"]);
     let (a, b) = (context("a"), context("b"));
     let differences = a.differences(&b);
     let names: Vec<_> = differences.iter().map(|found| &found.input).collect();
-    assert_eq!(names, [&InputName::Toolchain]);
+    assert_eq!(names, [&InputName::Toolchain, &InputName::Packages]);
     let wrapper = a.0[&InputName::Toolchain].to_string();
     assert!(wrapper.contains("<root>/a/tools/wrap"), "{wrapper}");
 }
@@ -1522,7 +1541,7 @@ fn a_package_named_by_its_address_agrees_in_a_copied_checkout() {
     let packages = one.0[&InputName::Packages].to_string();
     assert_eq!(
         packages,
-        r#"{"--package":["path+file://<root>#app@0.1.0"]}"#
+        r#"{"--package":["path+file://<root>#app@0.1.0"],"directory":""}"#
     );
 }
 
