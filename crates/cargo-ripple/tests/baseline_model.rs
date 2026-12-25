@@ -255,6 +255,8 @@ fn every_input_name_survives_its_text_form() {
         (InputName::CompilerFlags, "compiler-flags"),
         (InputName::CargoProfile, "cargo-profile"),
         (InputName::NextestProfile, "nextest-profile"),
+        (InputName::Options, "options"),
+        (InputName::CargoConfiguration, "cargo-configuration"),
         (InputName::Environment("TMPDIR".into()), "env:TMPDIR"),
         (InputName::Runtime("souffle".into()), "runtime:souffle"),
     ];

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
 
 use serde::Deserialize;
@@ -31,8 +31,8 @@ pub struct Workspace {
     /// The packages, as `name@version`, that Cargo builds in the requested directory if no option
     /// names any.
     pub default_members: BTreeSet<String>,
-    /// The canonical manifest of each member, with the directories of its path dependencies.
-    pub(crate) members: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// The manifest of each member, with the directories of its path dependencies.
+    members: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     pub configuration: Configuration,
 }
 
@@ -83,7 +83,7 @@ impl Workspace {
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
             configuration: Configuration::find(&metadata)?,
-            members: metadata.path_dependencies()?,
+            members: metadata.path_dependencies(),
             root: metadata.workspace_root,
         })
     }
@@ -91,34 +91,41 @@ impl Workspace {
     /// The canonical path of every manifest that defines local code: the workspace, its members,
     /// and the path dependencies outside it with the workspaces they inherit from. `extra` names
     /// directories of more path dependencies.
+    ///
+    /// Cargo removes `..` from a path without looking at symbolic links. So keep the paths as Cargo
+    /// writes them until the search is complete.
     pub(crate) fn manifests(
         &self,
         nextest: &Nextest,
         extra: impl IntoIterator<Item = PathBuf>,
     ) -> Result<BTreeSet<PathBuf>, ConfigError> {
-        let mut manifests = BTreeSet::from([canonical(&self.root.join("Cargo.toml"))?]);
+        let mut manifests = BTreeSet::from([self.root.join("Cargo.toml")]);
         let mut known = self.members.clone();
         let mut pending: Vec<_> = extra
             .into_iter()
-            .map(|path| path.join("Cargo.toml"))
+            .map(|path| without_dots(&path).join("Cargo.toml"))
             .collect();
         pending.extend(self.members.keys().cloned());
         let mut visited = BTreeSet::new();
         while let Some(manifest) = pending.pop() {
-            let manifest = canonical(&manifest)?;
             if !visited.insert(manifest.clone()) {
                 continue;
             }
             if !known.contains_key(&manifest) {
                 let metadata = Metadata::read(nextest, Some(manifest.as_os_str()))?;
-                manifests.insert(canonical(&metadata.workspace_root.join("Cargo.toml"))?);
-                known.extend(metadata.path_dependencies()?);
+                manifests.insert(metadata.workspace_root.join("Cargo.toml"));
+                known.extend(metadata.path_dependencies());
             }
-            let dependencies = known.get(&manifest).into_iter().flatten();
-            pending.extend(dependencies.map(|path| path.join("Cargo.toml")));
+            let Some(dependencies) = known.get(&manifest) else {
+                return Err(ConfigError::Path {
+                    path: manifest,
+                    source: io::Error::other("Cargo reports no package there"),
+                });
+            };
+            pending.extend(dependencies.iter().map(|path| path.join("Cargo.toml")));
         }
         manifests.append(&mut visited);
-        Ok(manifests)
+        manifests.iter().map(|path| canonical(path)).collect()
     }
 }
 
@@ -143,14 +150,12 @@ impl Metadata {
         serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)
     }
 
-    /// The canonical manifest of each package, with the directories of its path dependencies.
-    fn path_dependencies(&self) -> Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>, ConfigError> {
+    /// The manifest of each package, with the directories of its path dependencies.
+    fn path_dependencies(&self) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
         let packages = self.packages.iter().map(|package| {
-            let paths = package
-                .dependencies
-                .iter()
-                .filter_map(|found| found.path.clone());
-            Ok((canonical(&package.manifest_path)?, paths.collect()))
+            let dependencies = package.dependencies.iter();
+            let paths = dependencies.filter_map(|found| found.path.clone());
+            (package.manifest_path.clone(), paths.collect())
         });
         packages.collect()
     }
@@ -483,4 +488,19 @@ fn canonical(path: &Path) -> Result<PathBuf, ConfigError> {
         path: path.into(),
         source,
     })
+}
+
+/// Resolve `.` and `..` as Cargo does, without looking at symbolic links.
+pub(crate) fn without_dots(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other),
+        }
+    }
+    result
 }

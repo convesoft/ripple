@@ -57,6 +57,8 @@ impl Nextest {
     // @mara implements REQ-TEST-SCOPE
     // @mara implements ADR-TWO-INVENTORIES
     pub fn discover(&self) -> Result<TestSuite, DiscoveryError> {
+        self.require_own_build()
+            .map_err(DiscoveryError::Unsupported)?;
         let (complete, platforms) =
             self.list(&["--ignore-default-filter", "--run-ignored", "all"], &[])?;
         let mut binaries = BTreeMap::new();
@@ -322,6 +324,8 @@ fn escape(name: &str) -> String {
 /// Discovery found no trustworthy suite. It never stands for an empty one.
 #[derive(Debug)]
 pub enum DiscoveryError {
+    /// Ripple cannot work with this request.
+    Unsupported(io::Error),
     Start(io::Error),
     /// A build, configuration, filter, or test binary failed.
     Failed {
@@ -338,6 +342,7 @@ pub enum DiscoveryError {
 impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unsupported(error) => error.fmt(f),
             Self::Start(error) => write!(f, "could not start cargo nextest: {error}"),
             Self::Failed { status, stderr } => {
                 write!(f, "cargo nextest list failed ({status}):\n{stderr}")
@@ -365,7 +370,7 @@ impl fmt::Display for DiscoveryError {
 impl std::error::Error for DiscoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start(error) => Some(error),
+            Self::Unsupported(error) | Self::Start(error) => Some(error),
             Self::Unreadable(error) => Some(error),
             Self::Failed { .. } | Self::Incomplete(_) | Self::Changed(_) => None,
         }

@@ -29,6 +29,10 @@ pub enum InputName {
     CompilerFlags,
     CargoProfile,
     NextestProfile,
+    /// Every option of the request that Ripple does not know.
+    Options,
+    /// Every setting of Cargo that no input above holds.
+    CargoConfiguration,
     /// A declared environment variable, shown as `env:<name>`.
     Environment(String),
     /// A declared file or program that tests read, shown as `runtime:<name>`.
@@ -123,7 +127,7 @@ impl fmt::Display for Mismatch {
     }
 }
 
-const FIXED: [(&str, InputName); 12] = [
+const FIXED: [(&str, InputName); 14] = [
     ("collector-build", InputName::CollectorBuild),
     ("instrumentation", InputName::Instrumentation),
     ("toolchain", InputName::Toolchain),
@@ -136,6 +140,8 @@ const FIXED: [(&str, InputName); 12] = [
     ("compiler-flags", InputName::CompilerFlags),
     ("cargo-profile", InputName::CargoProfile),
     ("nextest-profile", InputName::NextestProfile),
+    ("options", InputName::Options),
+    ("cargo-configuration", InputName::CargoConfiguration),
 ];
 
 impl fmt::Display for InputName {

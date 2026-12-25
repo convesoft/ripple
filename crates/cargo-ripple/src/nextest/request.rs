@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde::de::DeserializeOwned;
+
+use super::options::Options;
 
 /// How to call nextest for one requested suite.
 #[derive(Clone, Debug)]
@@ -24,20 +25,6 @@ pub struct Nextest {
     /// and the test binary arguments starting with `--`.
     pub filter_args: Vec<OsString>,
 }
-
-/// The short options of `cargo nextest list` and `run`, and whether a value follows.
-const SHORT_OPTIONS: [(u8, &str, bool); 10] = [
-    (b'E', "--filterset", true),
-    (b'F', "--features", true),
-    (b'P', "--profile", true),
-    (b'R', "--rerun", true),
-    (b'T', "--message-format", true),
-    (b'h', "--help", false),
-    (b'j', "--test-threads", true),
-    (b'p', "--package", true),
-    (b'r', "--release", false),
-    (b'v', "--verbose", false),
-];
 
 /// The nextest profile of a request and the files that can define it.
 #[derive(Debug)]
@@ -94,62 +81,30 @@ impl Nextest {
         variables
     }
 
-    /// Whether `common_args` holds an option that takes no value. Give the long name.
+    /// Whether `common_args` holds an option. Give the long name.
     pub(crate) fn has_flag(&self, name: &str) -> bool {
-        self.options().iter().any(|(option, _)| option == name)
+        Options::parse(&self.common_args).has(name)
     }
 
     /// The values of an option in `common_args`, in order. Give the long name.
     pub(crate) fn option_values(&self, name: &str) -> Vec<OsString> {
-        let options = self.options().into_iter();
-        options
-            .filter(|(option, _)| option == name)
-            .filter_map(|(_, value)| value)
-            .collect()
+        Options::parse(&self.common_args).values(name)
     }
 
-    /// Each option in `common_args` under its long name, with its value in the same argument or
-    /// the next one. The value of an option that takes none is meaningless.
-    fn options(&self) -> Vec<(OsString, Option<OsString>)> {
-        let mut options = Vec::new();
-        let mut args = self.common_args.iter().peekable();
-        while let Some(arg) = args.next() {
-            let bytes = arg.as_bytes();
-            // As in nextest, a separate value cannot look like an option.
-            let mut next = || {
-                args.next_if(|next| !next.as_bytes().starts_with(b"-"))
-                    .cloned()
-            };
-            if bytes.starts_with(b"--") {
-                let (name, value) = match bytes.iter().position(|byte| *byte == b'=') {
-                    Some(end) => (&bytes[..end], Some(os_string(&bytes[end + 1..]))),
-                    None => (bytes, next()),
-                };
-                options.push((os_string(name), value));
-                continue;
-            }
-            // Options without a value can share one argument with a last one that takes a value.
-            let mut cluster = bytes.strip_prefix(b"-").unwrap_or_default();
-            while let Some((letter, rest)) = cluster.split_first() {
-                let known = SHORT_OPTIONS.iter().find(|(short, ..)| short == letter);
-                let Some((_, name, takes_value)) = known else {
-                    // Nextest rejects the whole argument.
-                    break;
-                };
-                if !takes_value {
-                    options.push((name.into(), None));
-                    cluster = rest;
-                    continue;
-                }
-                let value = match rest {
-                    [] => next(),
-                    _ => Some(os_string(rest.strip_prefix(b"=").unwrap_or(rest))),
-                };
-                options.push((name.into(), value));
-                break;
-            }
+    /// Every option in `common_args` that Ripple does not know, in order and as given.
+    pub(crate) fn other_options(&self) -> Vec<OsString> {
+        Options::parse(&self.common_args).other
+    }
+
+    /// Reject a request for tests that an earlier build made. Nothing here describes that build.
+    pub(crate) fn require_own_build(&self) -> io::Result<()> {
+        match Options::parse(&self.common_args).reused_build() {
+            None => Ok(()),
+            Some(option) => Err(io::Error::other(format!(
+                "`{option}` runs tests from an earlier build, which Ripple does not support. \
+                 Remove it to build the tests here"
+            ))),
         }
-        options
     }
 
     /// Cargo's own merged configuration, without the environment. An unreadable one is an error.
@@ -159,28 +114,10 @@ impl Nextest {
             .map_err(|error| io::Error::other(format!("cannot read cargo config get: {error}")))
     }
 
-    /// The directory that a relative path in this Cargo setting starts from.
-    pub(crate) fn config_base(&self, setting: &str) -> io::Result<PathBuf> {
-        // Asking for one setting would mix in the environment, which `cargo_config` leaves out.
+    /// The same configuration as lines that also name the file of each value.
+    pub(crate) fn cargo_origins(&self) -> io::Result<String> {
         let output = self.config_get(&["--show-origin"])?;
-        let output = String::from_utf8_lossy(&output);
-        let start = format!("{setting} = ");
-        let mut lines = output.lines().skip_while(|line| !line.starts_with(&start));
-        // Each part of an array has a line of its own, and can come from another file.
-        let first = lines.next().into_iter();
-        let lines = first.chain(lines.take_while(|line| line.starts_with(' ')));
-        let mut bases: Vec<_> = lines
-            .filter(|line| !line.ends_with(" = ["))
-            .map(|line| origin_base(line, &self.working_directory))
-            .collect();
-        bases.dedup();
-        match bases.as_slice() {
-            [Some(base)] => Ok(base.clone()),
-            _ => Err(io::Error::other(format!(
-                "cannot tell which directory the relative path in Cargo's `{setting}` starts \
-                 from. Write an absolute path"
-            ))),
-        }
+        Ok(String::from_utf8_lossy(&output).into_owned())
     }
 
     /// Only Cargo can apply its includes and merging. `cargo config` is unstable, so enable it for
@@ -223,7 +160,7 @@ impl Nextest {
             })?;
             layers.push(ConfigLayer {
                 tool: Some(tool.into()),
-                table: read_table(&self.working_directory.join(path))?,
+                table: read_table(path.as_ref())?,
             });
         }
         Ok(NextestConfig { profile, layers })
@@ -269,8 +206,4 @@ pub(crate) fn read_table(path: &Path) -> io::Result<toml::Table> {
     })?;
     toml::from_str(&text)
         .map_err(|error| io::Error::other(format!("cannot parse {}: {error}", path.display())))
-}
-
-fn os_string(bytes: &[u8]) -> OsString {
-    OsStr::from_bytes(bytes).to_owned()
 }

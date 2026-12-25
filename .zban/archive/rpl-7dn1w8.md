@@ -51,3 +51,18 @@ Ruled out:
 
 - Fixing each wrong precedence rule on its own. The next one would again report `usable` for other code.
 - Asking `cargo config get` for a single setting. That answer mixes in environment variables, which the full listing leaves out.
+
+## Review round 2
+
+- The context includes by default and excludes by name. `nextest/options.rs` lists the options and `baseline/settings.rs` the Cargo settings without effect. Everything else goes into the new inputs `options` and `cargo-configuration`.
+- ADR-CONTEXT-INPUTS states what the context covers. The content of wrappers, linkers, runners and scripts is outside it.
+- `Nextest::require_own_build` rejects tests from an earlier build, for `status` and for discovery.
+- `missing` is reported before the current inputs are found out.
+- The dev profile optimizes `sha2`, since each test hashes the executable. `tests/baseline_status.rs` takes 5 s instead of 41 s.
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks`. The regression cases in `tests/baseline_status.rs` fail on 753e772.
+
+Ruled out:
+
+- Reporting a missing baseline at its usual place without any tool. Only Cargo can name the workspace.
+- Recording the file of every setting. A baseline copied to a machine with another home directory would never fit.

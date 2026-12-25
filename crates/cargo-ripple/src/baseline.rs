@@ -5,6 +5,7 @@ mod context;
 mod current;
 pub(crate) mod history;
 mod identity;
+mod settings;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};

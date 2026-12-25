@@ -2,7 +2,8 @@
 //!
 //! Cargo and nextest decide which of several settings wins. Nothing here repeats those rules, since
 //! a wrong guess would report a baseline as usable for a build that runs other code. Each value
-//! lists every source that can decide it, as given. An edit to a setting that has no effect can
+//! lists every source that can decide it, as given. What no other input holds goes into
+//! [`InputName::Options`] or [`InputName::CargoConfiguration`]. A setting that has no effect can
 //! then make a baseline incompatible without need, which only costs time.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde_json::{Map, Value as Json, json};
 
+use super::settings::Settings;
 use super::{Context, InputName, Value};
 use crate::build::wrapper::INSTRUMENTATION;
 use crate::capabilities;
@@ -33,8 +35,8 @@ struct Request<'a> {
     workspace: &'a Workspace,
     /// The reported root.
     root: &'a Path,
-    /// Cargo's merged files and `--config` options. The environment is not part of it.
-    config: Json,
+    /// Every Cargo setting that no input holds yet.
+    settings: Settings,
 }
 
 impl Context {
@@ -49,13 +51,14 @@ impl Context {
         workspace: &Workspace,
         root: &Path,
     ) -> Result<Self, ContextError> {
-        let request = Request {
+        nextest.require_own_build()?;
+        let mut request = Request {
             nextest,
             workspace,
             root,
-            config: Json::Object(nextest.cargo_config()?),
+            settings: Settings::read(nextest)?,
         };
-        let (versions, hosts) = request.compilers()?;
+        let (toolchain, hosts) = request.toolchain()?;
         let mut version = nextest.cargo();
         version.args(["nextest", "--version"]);
         let version = first_line(&run("cargo nextest --version", version)?.stdout);
@@ -68,59 +71,59 @@ impl Context {
                 InputName::Instrumentation,
                 Value::Text(INSTRUMENTATION.into()),
             ),
-            (InputName::Toolchain, request.toolchain(versions, &hosts)),
+            (InputName::Toolchain, toolchain),
             (InputName::Nextest, Value::Text(version)),
             (InputName::Target, request.target(&hosts)?),
             (InputName::Manifests, request.manifests()?),
             (InputName::Lockfile, request.lockfile()?),
             (InputName::Packages, request.packages()),
-            (InputName::Features, Value::Text(features(nextest))),
+            (InputName::Features, request.features()),
             (InputName::CompilerFlags, request.compiler_flags()),
             (InputName::CargoProfile, request.cargo_profile()),
             (InputName::NextestProfile, request.nextest_profile()?),
         ]);
         for name in &workspace.configuration.environment {
-            let value = request.environment(name)?;
+            let value = request.environment(name);
             inputs.insert(InputName::Environment(name.clone()), value);
         }
         for name in &workspace.configuration.runtime {
             let value = request.runtime(name)?;
             inputs.insert(InputName::Runtime(name.clone()), value);
         }
+        inputs.insert(InputName::Options, request.options());
+        // Whatever is left. It can hold secrets, such as the values of `[env]`.
+        let rest = request.settings.take(|_| true);
+        let rest = digest_of(request.portable(Json::Object(rest)));
+        inputs.insert(InputName::CargoConfiguration, rest);
         Ok(Self(inputs))
     }
 }
 
 impl Request<'_> {
-    /// The version and host of every compiler that a setting names, or of the default one.
-    fn compilers(&self) -> Result<(BTreeSet<String>, BTreeSet<String>), ContextError> {
-        let directory = &self.nextest.working_directory;
-        let mut programs = Vec::new();
-        for name in ["RUSTC", "CARGO_BUILD_RUSTC"] {
-            programs.extend(
-                self.nextest
-                    .variable(name)
-                    .map(|path| (path, directory.clone())),
-            );
-        }
-        if let Some(path) = self.config["build"]["rustc"].as_str() {
-            let base = self.base_of(path, "build.rustc", path.contains('/'))?;
-            programs.push((path.into(), base));
-        }
+    /// Every setting that names a tool, with the version and host of each compiler. Also returns
+    /// the hosts.
+    fn toolchain(&mut self) -> Result<(Value, BTreeSet<String>), ContextError> {
+        let mut sources = self.settings.take(|name| {
+            let ends = |ends: &[&str]| ends.iter().any(|end| name.ends_with(end));
+            name.starts_with("RUSTC")
+                || name.starts_with("CARGO_BUILD_RUSTC")
+                || name.starts_with("build.rustc")
+                || name.starts_with("CARGO_TARGET_") && ends(&["_LINKER", "_RUNNER"])
+                || name.starts_with("target.") && ends(&[".linker", ".runner"])
+        });
+        let named = ["RUSTC", "CARGO_BUILD_RUSTC", "build.rustc"];
+        let mut programs: Vec<_> = named
+            .iter()
+            .filter_map(|name| sources.get(*name)?.as_str())
+            .collect();
         if programs.is_empty() {
-            programs.push(("rustc".into(), directory.clone()));
+            programs.push("rustc");
         }
         let (mut versions, mut hosts) = (BTreeSet::new(), BTreeSet::new());
-        for (program, base) in programs {
-            // A name without a slash is a program on `PATH`.
-            let program = if program.as_encoded_bytes().contains(&b'/') {
-                base.join(program).into()
-            } else {
-                program
-            };
-            let mut command = self.nextest.program(&program);
+        for program in programs {
+            let mut command = self.nextest.program(program.as_ref());
             command.arg("-vV");
-            let name = format!("{} -vV", program.display());
+            let name = format!("{program} -vV");
             let output = run(&name, command)?.stdout;
             let text = String::from_utf8_lossy(&output);
             let host = text.lines().find_map(|line| line.strip_prefix("host: "));
@@ -128,77 +131,49 @@ impl Request<'_> {
             versions.insert(first_line(&output));
             hosts.insert(host.to_owned());
         }
-        Ok((versions, hosts))
-    }
-
-    fn toolchain(&self, versions: BTreeSet<String>, hosts: &BTreeSet<String>) -> Value {
-        let mut sources = self.variables(|name| {
-            matches!(
-                name,
-                "RUSTC"
-                    | "RUSTC_WRAPPER"
-                    | "RUSTC_WORKSPACE_WRAPPER"
-                    | "RUSTC_BOOTSTRAP"
-                    | "CARGO_BUILD_RUSTC"
-                    | "CARGO_BUILD_RUSTC_WRAPPER"
-                    | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
-            ) || target_variable(name, &["_LINKER", "_RUNNER"])
-        });
-        sources.extend(self.settings("build", |name| {
-            matches!(name, "rustc" | "rustc-wrapper" | "rustc-workspace-wrapper")
-        }));
-        sources.extend(self.target_settings(|name| matches!(name, "linker" | "runner")));
         for (name, value) in &mut sources {
             // The command of a runner can hold credentials.
             if name.ends_with("_RUNNER") || name.ends_with(".runner") {
-                let digest = Value::digest_of(self.portable(value.take()).to_string());
+                let digest = digest_of(self.portable(value.take()));
                 *value = digest.to_string().into();
             }
         }
         sources.insert("version".into(), json!(versions));
         sources.insert("host".into(), json!(hosts));
-        self.text(sources)
+        Ok((self.text(sources), hosts))
     }
 
     /// Naming the host as the target changes a build, because Cargo then stops passing the
     /// compiler flags to build scripts.
-    fn target(&self, hosts: &BTreeSet<String>) -> Result<Value, ContextError> {
-        let directory = &self.nextest.working_directory;
-        let mut sources = Sources::new();
-        let given = [
-            ("--target", self.nextest.option_values("--target")),
-            (
-                "CARGO_BUILD_TARGET",
-                Vec::from_iter(self.nextest.variable("CARGO_BUILD_TARGET")),
-            ),
-        ];
-        for (name, targets) in given {
-            let targets = targets.iter().map(|target| target_name(target, directory));
-            let targets = targets.collect::<Result<Vec<_>, _>>()?;
-            if !targets.is_empty() {
-                sources.insert(name.into(), json!(targets));
+    fn target(&mut self, hosts: &BTreeSet<String>) -> Result<Value, ContextError> {
+        let mut sources = self
+            .settings
+            .take(|name| matches!(name, "CARGO_BUILD_TARGET" | "build.target"));
+        let given = self.nextest.option_values("--target");
+        if !given.is_empty() {
+            let given = given.iter().map(|target| text_of(target));
+            sources.insert("--target".into(), given.collect());
+        }
+        for value in sources.values_mut() {
+            let targets = match value {
+                Json::Array(targets) => targets.as_mut_slice(),
+                target => std::slice::from_mut(target),
+            };
+            for target in targets {
+                let name = target.as_str().unwrap_or_default();
+                // The content of a specification of the user's own counts too.
+                if name.ends_with(".json") {
+                    let path = self.nextest.working_directory.join(name);
+                    *target = format!("{name} {}", file(&path)?).into();
+                }
             }
-        }
-        let setting = &self.config["build"]["target"];
-        let configured = match setting {
-            Json::Array(targets) => targets.iter().collect(),
-            Json::Null => vec![],
-            target => vec![target],
-        };
-        let mut targets = Vec::new();
-        for target in configured.into_iter().filter_map(Json::as_str) {
-            let base = self.base_of(target, "build.target", target.ends_with(".json"))?;
-            targets.push(target_name(OsStr::new(target), &base)?);
-        }
-        if !targets.is_empty() {
-            sources.insert("build.target".into(), json!(targets));
         }
         sources.insert("host".into(), json!(hosts));
         Ok(self.text(sources))
     }
 
     /// One digest over the parsed manifests of all local packages, inside the workspace or not.
-    fn manifests(&self) -> Result<Value, ContextError> {
+    fn manifests(&mut self) -> Result<Value, ContextError> {
         // A patch adds a path dependency that no package lists.
         let workspace = read_table(&self.workspace.root.join("Cargo.toml"))?;
         let mut tables: Vec<_> = workspace.get("replace").into_iter().collect();
@@ -210,9 +185,20 @@ impl Request<'_> {
             .flat_map(toml::Table::values)
             .filter_map(|dependency| dependency.get("path")?.as_str())
             .map(|path| self.workspace.root.join(path));
+        // So does Cargo's configuration.
+        let settings = self
+            .settings
+            .take(|name| name == "paths" || name.starts_with("patch."));
+        let overrides = settings.get("paths").and_then(Json::as_array);
+        let overrides = overrides.into_iter().flatten().filter_map(Json::as_str);
+        let mut replaced = packages_below(overrides.map(PathBuf::from).collect());
+        let patches = settings
+            .iter()
+            .filter(|(name, _)| name.starts_with("patch.") && name.ends_with(".path"));
+        replaced.extend(patches.filter_map(|(_, path)| path.as_str().map(PathBuf::from)));
         let paths = self
             .workspace
-            .manifests(self.nextest, patched)
+            .manifests(self.nextest, patched.chain(replaced))
             .map_err(io::Error::other)?;
 
         let mut manifests = Sources::new();
@@ -227,12 +213,8 @@ impl Request<'_> {
             let name = relative(self.root, &path);
             manifests.insert(text_of(name.as_os_str()), json!(manifest));
         }
-        // Cargo's configuration can replace dependencies too.
-        for name in ["patch", "paths"] {
-            if let Some(setting) = self.config.get(name) {
-                manifests.insert(format!("config {name}"), self.portable(setting.clone()));
-            }
-        }
+        let settings = self.portable(Json::Object(settings));
+        manifests.insert("configuration".into(), settings);
         Ok(digest_of(manifests))
     }
 
@@ -264,22 +246,36 @@ impl Request<'_> {
         self.text(sources)
     }
 
-    /// Which `target` tables apply takes a compiler call to decide, so name them all. They can
-    /// also hold what a build script would print.
-    fn compiler_flags(&self) -> Value {
-        let mut sources = self.variables(|name| {
-            matches!(name, "RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS")
-                || target_variable(name, &["_RUSTFLAGS"])
-        });
-        if let Some(flags) = self.nextest.variable("CARGO_ENCODED_RUSTFLAGS") {
-            let flags = text_of(&flags);
-            let flags: Vec<_> = flags.split('\x1f').collect();
-            sources.insert("CARGO_ENCODED_RUSTFLAGS".into(), json!(flags));
+    fn features(&self) -> Value {
+        let mut sources = Sources::new();
+        for name in ["--all-features", "--no-default-features"] {
+            if self.nextest.has_flag(name) {
+                sources.insert(name.into(), true.into());
+            }
         }
-        sources.extend(self.settings("build", |name| name == "rustflags"));
-        sources.extend(self.target_settings(|name| !matches!(name, "linker" | "runner")));
-        if let Some(features) = self.config.get("unstable") {
-            sources.insert("unstable".into(), features.clone());
+        let lists = self.nextest.option_values("--features");
+        let lists: Vec<_> = lists.iter().map(|list| text_of(list)).collect();
+        let names = lists.iter().flat_map(|list| list.split([',', ' ']));
+        let names: BTreeSet<_> = names.filter(|name| !name.is_empty()).collect();
+        if !names.is_empty() {
+            sources.insert("--features".into(), json!(names));
+        }
+        if sources.is_empty() {
+            return Value::Text("default".into());
+        }
+        self.text(sources)
+    }
+
+    /// Which `target` tables apply takes a compiler call to decide, so name them all.
+    fn compiler_flags(&mut self) -> Value {
+        let mut sources = self.settings.take(|name| {
+            name == "RUSTFLAGS"
+                || name.starts_with("CARGO_") && name.ends_with("_RUSTFLAGS")
+                || name.ends_with(".rustflags") && !name.starts_with("env.")
+        });
+        if let Some(Json::String(flags)) = sources.get_mut("CARGO_ENCODED_RUSTFLAGS") {
+            let flags: Vec<_> = flags.split('\x1f').map(str::to_owned).collect();
+            sources.insert("CARGO_ENCODED_RUSTFLAGS".into(), json!(flags));
         }
         if sources.is_empty() {
             return Value::Text("none".into());
@@ -287,9 +283,21 @@ impl Request<'_> {
         self.text(sources)
     }
 
+    /// Every option that Ripple does not know, such as `-Z`.
+    fn options(&self) -> Value {
+        let options = self.nextest.other_options();
+        if options.is_empty() {
+            return Value::Text("none".into());
+        }
+        let options = options.iter().map(|option| text_of(option)).collect();
+        Value::Text(self.portable(options).to_string())
+    }
+
     /// The manifests hold the settings of the profile. This adds what overrides them.
-    fn cargo_profile(&self) -> Value {
-        let mut sources = self.variables(|name| name.starts_with("CARGO_PROFILE_"));
+    fn cargo_profile(&mut self) -> Value {
+        let mut sources = self
+            .settings
+            .take(|name| name.starts_with("CARGO_PROFILE_") || name.starts_with("profile."));
         let mut names = self.nextest.option_values("--cargo-profile");
         if self.nextest.has_flag("--release") {
             names.push("release".into());
@@ -299,9 +307,6 @@ impl Request<'_> {
         }
         let names: Vec<_> = names.iter().map(|name| text_of(name)).collect();
         sources.insert("name".into(), json!(names));
-        if let Some(profiles) = self.config.get("profile") {
-            sources.insert("profile".into(), profiles.clone());
-        }
         self.text(sources)
     }
 
@@ -325,28 +330,14 @@ impl Request<'_> {
 
     /// A test sees the variable of the process or the one in Cargo's `[env]` table.
     // @mara implements ADR-DECLARED-INPUTS
-    fn environment(&self, name: &str) -> Result<Value, ContextError> {
+    fn environment(&self, name: &str) -> Value {
         let given = self.nextest.variable(name);
         let given = given.map(|value| Value::digest_of(value.as_encoded_bytes()));
-        let Some((value, entry)) = self.configured_variable(name)? else {
-            return Ok(given.unwrap_or_else(|| Value::Text("unset".into())));
+        let Some((_, entry)) = self.settings.variable(name) else {
+            return given.unwrap_or_else(|| Value::Text("unset".into()));
         };
         let given = given.map(|digest| digest.to_string());
-        Ok(digest_of(self.portable(json!([given, value, entry]))))
-    }
-
-    /// The value that Cargo's `[env]` table gives a variable, and the whole entry.
-    fn configured_variable(&self, name: &str) -> Result<Option<(String, &Json)>, ContextError> {
-        let Some(entry) = self.config["env"].get(name) else {
-            return Ok(None);
-        };
-        let value = entry.get("value").unwrap_or(entry);
-        let mut value = value.as_str().unwrap_or_default().to_owned();
-        if entry["relative"] == true {
-            let base = self.nextest.config_base(&format!("env.{name}.value"))?;
-            value = text_of(base.join(value).as_os_str());
-        }
-        Ok(Some((value, entry)))
+        digest_of(self.portable(json!([given, entry])))
     }
 
     /// The content of a declared program or file.
@@ -356,61 +347,34 @@ impl Request<'_> {
             return file(&self.root.join(name));
         }
         let given = self.program_on(&self.nextest.variable("PATH").unwrap_or_default(), name)?;
-        let Some((path, entry)) = self.configured_variable("PATH")? else {
+        let Some((path, entry)) = self.settings.variable("PATH") else {
             return Ok(given);
         };
         // Cargo decides which of the two paths a test sees.
-        let other = self.program_on(OsStr::new(&path), name)?;
+        let other = self.program_on(path.as_ref(), name)?;
         let values = [given, other].map(|value| value.to_string());
-        Ok(digest_of(json!([values, entry["force"]])))
+        Ok(digest_of(json!([values, entry.get(1)])))
     }
 
-    /// The content of the program that the system would start from this search path.
+    /// The content of the program that the system would start from this search path. A test runs in
+    /// the directory of its package, so a relative entry names another file for each package.
     fn program_on(&self, path: &OsStr, name: &str) -> Result<Value, ContextError> {
-        let program = std::env::split_paths(path)
-            .map(|directory| self.nextest.working_directory.join(directory).join(name))
-            .find(|candidate| is_program(candidate));
-        program.map_or_else(|| Ok(missing()), |program| file(&program))
-    }
-
-    fn variables(&self, wanted: impl Fn(&str) -> bool) -> Sources {
-        let variables = self.nextest.variables().into_iter();
-        variables
-            .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
-            .filter(|(name, _)| wanted(name))
-            .map(|(name, value)| (name, text_of(&value).into()))
-            .collect()
-    }
-
-    /// The settings of one table in Cargo's configuration.
-    fn settings(&self, table: &str, wanted: impl Fn(&str) -> bool) -> Sources {
-        let settings = self.config.get(table).and_then(Json::as_object);
-        let settings = settings.into_iter().flatten();
-        settings
-            .filter(|(name, _)| wanted(name))
-            .map(|(name, value)| (format!("{table}.{name}"), value.clone()))
-            .collect()
-    }
-
-    /// The settings of every `target` table, whether or not it applies.
-    fn target_settings(&self, wanted: impl Fn(&str) -> bool) -> Sources {
-        let mut sources = Sources::new();
-        for (target, table) in self.config["target"].as_object().into_iter().flatten() {
-            for (name, value) in table.as_object().into_iter().flatten() {
-                if wanted(name) {
-                    sources.insert(format!("target.{target}.{name}"), value.clone());
-                }
+        for directory in std::env::split_paths(path) {
+            if directory.is_relative() {
+                let error = format!(
+                    "`PATH` has the relative entry `{}`, so the program `{name}` depends on the \
+                     directory of each test. Declare the program by its path in `runtime`, such \
+                     as `tools/{name}`",
+                    directory.display()
+                );
+                return Err(io::Error::other(error).into());
+            }
+            let candidate = directory.join(name);
+            if is_program(&candidate) {
+                return file(&candidate);
             }
         }
-        sources
-    }
-
-    /// Where a path in Cargo's configuration starts from. A name has no such place.
-    fn base_of(&self, value: &str, setting: &str, is_path: bool) -> Result<PathBuf, ContextError> {
-        if is_path && !Path::new(value).is_absolute() {
-            return Ok(self.nextest.config_base(setting)?);
-        }
-        Ok(self.nextest.working_directory.clone())
+        Ok(missing())
     }
 
     fn text(&self, sources: Sources) -> Value {
@@ -446,10 +410,11 @@ fn replace_root(text: &str, root: &str) -> String {
         let (before, found) = rest.split_at(start);
         let after = &found[root.len()..];
         result.push_str(before);
-        // `/mnt/home/ws` and `/home/ws-2` do not hold `/home/ws`. `-L/home/ws/lib` does.
-        let is_delimiter = |c: char| c.is_whitespace() || "=:,;\"'".contains(c);
+        // `/mnt/home/ws` and `/home/ws-2` do not hold `/home/ws`. `-L/home/ws/lib` and
+        // `file:///home/ws` do.
+        let is_delimiter = |c: char| c.is_whitespace() || "=:,;#\"'".contains(c);
         let word = result.rsplit(is_delimiter).next().unwrap_or_default();
-        let whole = !word.contains('/')
+        let whole = (!word.contains('/') || result.ends_with("://"))
             && after
                 .chars()
                 .next()
@@ -466,38 +431,6 @@ fn relative(root: &Path, path: &Path) -> PathBuf {
     let shared = shared.take_while(|(one, other)| one == other).count();
     let up = root.components().skip(shared).map(|_| Component::ParentDir);
     up.chain(path.components().skip(shared)).collect()
-}
-
-/// `CARGO_TARGET_<triple>_<setting>`
-fn target_variable(name: &str, settings: &[&str]) -> bool {
-    name.starts_with("CARGO_TARGET_") && settings.iter().any(|setting| name.ends_with(setting))
-}
-
-/// A target as given, with the content of a specification of the user's own.
-fn target_name(target: &OsStr, base: &Path) -> Result<String, ContextError> {
-    let name = text_of(target);
-    if Path::new(target).extension() != Some(OsStr::new("json")) {
-        return Ok(name);
-    }
-    Ok(format!("{name} {}", file(&base.join(target))?))
-}
-
-fn features(nextest: &Nextest) -> String {
-    let mut features = BTreeSet::new();
-    for list in nextest.option_values("--features") {
-        let list = list.to_string_lossy();
-        let names = list.split([',', ' ']).filter(|name| !name.is_empty());
-        features.extend(names.map(str::to_owned));
-    }
-    let base = if nextest.has_flag("--all-features") {
-        return "all".into();
-    } else if nextest.has_flag("--no-default-features") {
-        "none"
-    } else {
-        "default"
-    };
-    let names = std::iter::once(base.to_owned()).chain(features);
-    names.collect::<Vec<_>>().join(", ")
 }
 
 /// Drop what only decides when and how often a test runs, and every table that this leaves empty.
@@ -542,6 +475,31 @@ fn drop_retries_and_threads(table: &mut toml::Table) {
     }
 }
 
+/// The packages that Cargo takes from the directories of a `paths` setting. It searches them, and
+/// skips hidden ones, build output, and manifests that it cannot read.
+fn packages_below(mut pending: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (mut packages, mut visited) = (Vec::new(), BTreeSet::new());
+    while let Some(directory) = pending.pop() {
+        // A symbolic link can lead back here.
+        if !fs::canonicalize(&directory).is_ok_and(|real| visited.insert(real)) {
+            continue;
+        }
+        let manifest = directory.join("Cargo.toml");
+        let is_package = read_table(&manifest).is_ok_and(|table| table.contains_key("package"));
+        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let hidden = name.as_encoded_bytes().starts_with(b".");
+            if !hidden && !(name == "target" && manifest.exists()) && entry.path().is_dir() {
+                pending.push(entry.path());
+            }
+        }
+        if is_package {
+            packages.push(directory);
+        }
+    }
+    packages
+}
+
 /// Whether the system would let this user start the file.
 fn is_program(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
@@ -575,7 +533,7 @@ fn digest_of(value: impl serde::Serialize) -> Value {
 }
 
 /// Text that differs for any two values, even if they are not UTF-8.
-fn text_of(value: &OsStr) -> String {
+pub(super) fn text_of(value: &OsStr) -> String {
     value
         .to_str()
         .map_or_else(|| format!("{value:?}"), Into::into)
@@ -621,6 +579,7 @@ mod tests {
             ("/home/ws", "<root>"),
             ("-L/home/ws/lib --cfg a", "-L<root>/lib --cfg a"),
             ("native=/home/ws:/home/ws/b", "native=<root>:<root>/b"),
+            ("path+file:///home/ws#a@1", "path+file://<root>#a@1"),
             ("/home/ws-2 /mnt/home/ws", "/home/ws-2 /mnt/home/ws"),
         ];
         for (text, expected) in cases {

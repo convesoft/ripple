@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -167,21 +167,8 @@ impl Project {
         self.reasons(&[&["--"], &args[..]].concat())
     }
 
-    /// Inspect the workspace around `directory` and return the report. The directory of the
-    /// baseline must stay as it was.
-    fn status(&self, directory: &Path, args: &[&str]) -> Json {
-        let workspace = directory
-            .ancestors()
-            .find(|path| path.join("Cargo.lock").exists());
-        let named = args.iter().position(|arg| *arg == "--baseline");
-        let file = match named {
-            Some(option) => directory.join(args[option + 1]),
-            None => workspace.unwrap().join(DEFAULT_PATH),
-        };
-        let store = file.parent().unwrap();
-        let before = listing(store);
-        let mut command = Command::new(RIPPLE);
-        command.args(["ripple", "status", "--json"]).args(args);
+    fn command(&self, program: &str, directory: &Path) -> Command {
+        let mut command = Command::new(program);
         command.current_dir(directory);
         for (name, value) in &self.variables {
             match value {
@@ -189,6 +176,42 @@ impl Project {
                 None => command.env_remove(name),
             };
         }
+        command
+    }
+
+    /// The file that `status` must inspect. The real Cargo finds the workspace.
+    fn inspected(&self, directory: &Path, args: &[&str]) -> PathBuf {
+        let value = |name: &str| {
+            let at = args.iter().position(|arg| arg.starts_with(name))?;
+            let joined = args[at].strip_prefix(name)?.strip_prefix('=');
+            Some(joined.unwrap_or_else(|| args[at + 1]))
+        };
+        if let Some(file) = value("--baseline") {
+            return directory.join(file);
+        }
+        let mut command = self.command("cargo", directory);
+        command.env(
+            "PATH",
+            self.variables[OsStr::new("REAL_PATH")].as_ref().unwrap(),
+        );
+        command.args(["locate-project", "--workspace", "--message-format=plain"]);
+        if let Some(manifest) = value("--manifest-path") {
+            command.args(["--manifest-path", manifest]);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let manifest = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+        manifest.parent().unwrap().join(DEFAULT_PATH)
+    }
+
+    /// Inspect the workspace around `directory` and return the report. The directory of the
+    /// baseline must stay as it was.
+    fn status(&self, directory: &Path, args: &[&str]) -> Json {
+        let file = self.inspected(directory, args);
+        let store = file.parent().unwrap();
+        let before = listing(store);
+        let mut command = self.command(RIPPLE, directory);
+        command.args(["ripple", "status", "--json"]).args(args);
         let output = command.output().unwrap();
         assert_eq!(before, listing(store));
         let refused = fs::read_to_string(self.dir.path().join("refused"));
@@ -377,6 +400,8 @@ fn a_missing_and_a_usable_baseline_are_successful_answers() {
         "compiler-flags",
         "cargo-profile",
         "nextest-profile",
+        "options",
+        "cargo-configuration",
         "env:DECLARED",
         "runtime:data/table.bin",
         "runtime:solver",
@@ -839,12 +864,12 @@ fn cargo_can_set_a_declared_variable() {
     let forced = "{ value = 'blue', force = true }";
     assert_eq!(
         project.reasons_after(&[], configure(forced)),
-        ["env:DECLARED"]
+        ["cargo-configuration", "env:DECLARED"]
     );
     let relative = "{ value = 'blue', force = true, relative = true }";
     assert_eq!(
         project.reasons_after(&[], configure(relative)),
-        ["env:DECLARED"]
+        ["cargo-configuration", "env:DECLARED"]
     );
     let report = project.status(&project.root(), &[]);
     assert!(!report.to_string().contains("blue"), "{report}");
@@ -856,7 +881,10 @@ fn cargo_can_set_a_declared_variable() {
         []
     };
     fs::remove_file(project.root().join(".cargo/config.toml")).unwrap();
-    assert_eq!(project.reasons_after(&[], path), ["runtime:solver"]);
+    assert_eq!(
+        project.reasons_after(&[], path),
+        ["cargo-configuration", "runtime:solver"]
+    );
 }
 
 // @mara verifies REQ-CONTEXT
@@ -1001,20 +1029,22 @@ fn a_file_that_only_schedules_tests_equals_none() {
 
 // @mara verifies REQ-CONTEXT
 #[test]
-fn a_relative_tool_configuration_starts_from_the_working_directory() {
-    let mut project = Project::new();
-    let tool = "[profile.default]\nslow-timeout = '1s'\n";
-    write(&project.root(), "tool.toml", tool);
-    let args = ["--tool-config-file", "own:tool.toml"];
-    let reasons = project.reasons_after(&args, |project| {
-        write(
-            &project.root(),
-            "tool.toml",
-            "[profile.default]\nslow-timeout = '2s'\n",
-        );
-        args
-    });
-    assert_eq!(reasons, ["nextest-profile"]);
+fn a_tool_configuration_counts() {
+    let project = Project::new();
+    let file = project.root().join("tool.toml");
+    let option = format!("own:{}", file.display());
+    let args = ["--tool-config-file", &option];
+    let configure = |timeout: &str| {
+        let text = format!("[profile.default]\nslow-timeout = '{timeout}'\n");
+        fs::write(&file, text).unwrap();
+    };
+    configure("1s");
+    let context = project.context(&project.root(), &args);
+    configure("2s");
+    let changed = project.context(&project.root(), &args);
+    let differences = changed.differences(&context);
+    let names: Vec<_> = differences.iter().map(|found| &found.input).collect();
+    assert_eq!(names, [&InputName::NextestProfile]);
 }
 
 // @mara verifies REQ-CONTEXT
@@ -1077,4 +1107,391 @@ fn a_cargo_that_cannot_show_its_configuration_is_an_error() {
         let reason = text(&report["failure"]["reason"]);
         assert!(reason.contains("cargo config get"), "{reason}");
     }
+}
+
+impl Project {
+    /// Write a package without dependencies of its own beside the workspace.
+    fn package(&self, path: &str, rest: &str) {
+        let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+        let text = format!("[package]\nname = '{name}'\nversion = '0.1.0'\n{rest}");
+        write(self.dir.path(), format!("{path}/Cargo.toml"), &text);
+        write(self.dir.path(), format!("{path}/src/lib.rs"), "");
+    }
+
+    /// The reason for a report without a state.
+    fn error(&self, args: &[&str]) -> String {
+        let report = self.status(&self.root(), args);
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert_eq!(report["state"], Json::Null);
+        assert_eq!(report["failure"]["previous_baseline"], "intact");
+        text(&report["failure"]["reason"])
+    }
+}
+
+const LOUD: &str = "[features]\ndefault = ['loud']\nloud = []\n";
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_named_feature_counts_beside_all_features() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&["--all-features"], |_| ["--all-features", "-Fdep/loud"]);
+    assert_eq!(reasons, ["features"]);
+    let reasons = project.reasons_after(&["--all-features"], |_| {
+        ["--all-features", "--no-default-features"]
+    });
+    assert_eq!(reasons, ["features"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn an_option_that_ripple_does_not_know_counts() {
+    let mut project = Project::new();
+    let requests: [&[&str]; 5] = [
+        &["-Zpanic-abort-tests"],
+        &["-Z", "panic-abort-tests"],
+        &["--from-the-future", "value"],
+        &["--from-the-future=value"],
+        &["--lib"],
+    ];
+    for args in requests {
+        project.reasons_after(&[], |_| []);
+        let report = project.status(&project.root(), &[&["--"], args].concat());
+        assert_eq!(named(&report), ["options"], "{args:?}");
+        assert_eq!(report["reasons"][0]["current"], json!(args).to_string());
+    }
+    // The value counts, and an option in the same argument keeps its meaning.
+    let reasons = project.reasons_after(&["-Z", "one"], |_| ["-Z", "two"]);
+    assert_eq!(reasons, ["options"]);
+    let reasons = project.reasons_after(&["-rZone"], |_| ["-Zone"]);
+    assert_eq!(reasons, ["cargo-profile"]);
+    // A test name and how nextest reports are no inputs.
+    let reasons = project.reasons_after(&[], |_| {
+        [
+            "a_test",
+            "--no-fail-fast",
+            "a_test",
+            "-j",
+            "2",
+            "--color=never",
+        ]
+    });
+    assert_eq!(reasons, [""; 0]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn tests_from_an_earlier_build_are_an_error() {
+    let project = Project::new();
+    let root = project.root();
+    project.publish(&root, None);
+    let options = [
+        "--archive-file",
+        "--binaries-metadata",
+        "--cargo-metadata",
+        "--workspace-remap",
+        "--target-dir-remap",
+        "--build-dir-remap",
+        "--extract-to",
+    ];
+    for option in options {
+        let reason = project.error(&["--", option, "earlier"]);
+        assert!(reason.contains(option), "{reason}");
+    }
+
+    // Discovery, and so collection, stops before it calls nextest.
+    let nextest = Nextest {
+        working_directory: root,
+        environment: project.variables.clone(),
+        common_args: vec!["--archive-file=earlier".into()],
+        filter_args: vec![],
+    };
+    let error = nextest.discover().unwrap_err().to_string();
+    assert!(error.contains("`--archive-file`"), "{error}");
+    assert!(!project.dir.path().join("refused").exists());
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn manifests_that_cargos_configuration_names_count() {
+    let mut project = Project::new();
+    let configurations = [
+        (
+            "patched",
+            "[patch.crates-io]\npatched = { path = '../patched' }\n",
+        ),
+        (
+            "leaf",
+            "[patch.crates-io]\npatched = { path = '../patched' }\n",
+        ),
+        // Cargo searches this directory for packages.
+        ("nested", "paths = ['../overrides']\n"),
+    ];
+    for (changed, configuration) in configurations {
+        project.package("patched", "[dependencies]\nleaf = { path = '../leaf' }\n");
+        for name in ["leaf", "overrides/group/nested"] {
+            project.package(name, "[features]\nloud = []\n");
+        }
+        write(&project.root(), ".cargo/config.toml", configuration);
+        let reasons = project.reasons_after(&[], |project| {
+            match changed {
+                "patched" => project.package(
+                    changed,
+                    &format!("{LOUD}[dependencies]\nleaf = {{ path = '../leaf' }}\n"),
+                ),
+                "nested" => project.package("overrides/group/nested", LOUD),
+                _ => project.package(changed, LOUD),
+            }
+            []
+        });
+        assert_eq!(reasons, ["manifests"], "{changed}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CARGO-METADATA
+#[test]
+fn a_path_dependency_behind_a_link_starts_where_cargo_starts_it() {
+    let mut project = Project::new();
+    project.package(
+        "outside/near",
+        "[dependencies]\nleaf = { path = '../leaf' }\n",
+    );
+    // The first is what Cargo builds. The second is beside the target of the link.
+    for name in ["leaf", "outside/leaf"] {
+        project.package(name, "[features]\nloud = []\n");
+    }
+    symlink("outside/near", project.dir.path().join("near")).unwrap();
+    let uses = "[dependencies]\nnear = { path = '../near' }\n";
+    write(&project.root(), "Cargo.toml", &format!("{MANIFEST}{uses}"));
+    for (name, expected) in [("leaf", &["manifests"][..]), ("outside/leaf", &[])] {
+        let reasons = project.reasons_after(&[], |project| {
+            project.package(name, LOUD);
+            []
+        });
+        assert_eq!(reasons, expected, "{name}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_relative_program_starts_from_the_file_that_names_it() {
+    let mut project = Project::new();
+    let root = project.root();
+    let settings = [
+        ("build.rustc-wrapper = 'tools/wrap'", "toolchain"),
+        (
+            "target.'cfg(target_os = \"linux\")'.linker = 'tools/wrap'",
+            "toolchain",
+        ),
+        (
+            "target.x86_64-unknown-linux-gnu.runner = 'tools/wrap --all'",
+            "toolchain",
+        ),
+        (
+            "target.x86_64-unknown-linux-gnu.runner = ['tools/wrap', 'b/c']",
+            "toolchain",
+        ),
+        (
+            "env.TOOL = { value = 'tools/wrap', relative = true }",
+            "cargo-configuration",
+        ),
+    ];
+    for (setting, input) in settings {
+        for directory in ["one", "two"] {
+            write(&root, format!("{directory}/.cargo/own.toml"), setting);
+        }
+        let reasons = project.reasons_after(&["--config", "one/.cargo/own.toml"], |_| {
+            ["--config", "two/.cargo/own.toml"]
+        });
+        assert_eq!(reasons, [input], "{setting}");
+    }
+
+    // A path in a variable starts from the working directory.
+    members(&project);
+    project.set("RUSTC_WRAPPER", Some("tools/wrap"));
+    let context = |member: &str| project.context(&root.join(member), &["--workspace"]);
+    let (a, b) = (context("a"), context("b"));
+    let differences = a.differences(&b);
+    let names: Vec<_> = differences.iter().map(|found| &found.input).collect();
+    assert_eq!(names, [&InputName::Toolchain]);
+    let wrapper = a.0[&InputName::Toolchain].to_string();
+    assert!(wrapper.contains("<root>/a/tools/wrap"), "{wrapper}");
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_setting_counts_unless_it_is_excluded() {
+    let mut project = Project::new();
+    let configure = |text: &'static str| {
+        move |project: &mut Project| {
+            write(&project.root(), ".cargo/config.toml", text);
+            []
+        }
+    };
+    let cases: [(&str, &[&str]); 5] = [
+        ("[env]\nUNDECLARED = 'hush'\n", &["cargo-configuration"]),
+        (
+            "[unstable]\npanic-abort-tests = true\n",
+            &["cargo-configuration"],
+        ),
+        ("[from-the-future]\nkey = 1\n", &["cargo-configuration"]),
+        (
+            "[registries.own]\nindex = 'https://example.com/index'\n",
+            &["cargo-configuration"],
+        ),
+        (
+            "[build]\njobs = 3\n[term]\nverbose = true\n[net]\nretry = 5\n\
+             [alias]\nx = 'build'\n[registries.own]\ntoken = 'hush'\n",
+            &[],
+        ),
+    ];
+    for (text, expected) in cases {
+        write(&project.root(), ".cargo/config.toml", "");
+        assert_eq!(project.reasons_after(&[], configure(text)), expected);
+        let report = project.status(&project.root(), &[]);
+        assert!(!report.to_string().contains("hush"), "{report}");
+    }
+
+    write(&project.root(), ".cargo/config.toml", "");
+    for (name, value, expected) in [
+        (
+            "CARGO_UNSTABLE_PANIC_ABORT_TESTS",
+            "true",
+            &["cargo-configuration"][..],
+        ),
+        ("CARGO_BUILD_JOBS", "3", &[]),
+        ("CARGO_TERM_COLOR", "never", &[]),
+        ("CARGO_REGISTRIES_OWN_TOKEN", "hush", &[]),
+        ("CARGO_PKG_NAME", "other", &[]),
+    ] {
+        let reasons = project.reasons_after(&[], |project| {
+            project.set(name, Some(value));
+            []
+        });
+        assert_eq!(reasons, expected, "{name}");
+        project.set(name, None);
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-DECLARED-INPUTS
+#[test]
+fn a_relative_search_path_of_a_declared_program_is_an_error() {
+    let mut project = Project::new();
+    let path = project.variables[OsStr::new("PATH")].clone().unwrap();
+    let path = path.into_string().unwrap();
+    project.publish(&project.root(), None);
+    // An entry after the program has no effect.
+    project.set("PATH", Some(&format!("{path}:tools")));
+    assert_eq!(project.reasons(&[]), [""; 0]);
+    project.set("PATH", Some(&format!("tools:{path}")));
+    let reason = project.error(&[]);
+    for part in ["`tools`", "`solver`", "`runtime`"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies REQ-PATH-BASE
+#[test]
+fn a_package_named_by_its_address_agrees_in_a_copied_checkout() {
+    let context = || {
+        let project = Project::new();
+        let root = project.root();
+        let package = format!("path+file://{}#app@0.1.0", root.display());
+        project.context(
+            &root,
+            &["-p", &package, "--unknown", root.to_str().unwrap()],
+        )
+    };
+    let (one, other) = (context(), context());
+    assert_eq!(one.differences(&other), []);
+    let packages = one.0[&InputName::Packages].to_string();
+    assert_eq!(
+        packages,
+        r#"{"--package":["path+file://<root>#app@0.1.0"]}"#
+    );
+}
+
+// @mara verifies ADR-STATUS-STATES
+// @mara verifies REQ-READ-ONLY
+#[test]
+fn a_missing_baseline_needs_no_current_inputs() {
+    let mut project = Project::new();
+    let root = project.root();
+    // Not even a workspace that Cargo can read.
+    write(&root, "Cargo.toml", "[package");
+    let called = project.dir.path().join("called");
+    let tool = project.dir.path().join("tool");
+    program(
+        tool.clone(),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 97\n",
+            called.display()
+        ),
+    );
+    for name in ["CARGO", "RUSTC"] {
+        project.set(name, tool.to_str());
+    }
+    for args in [
+        &["--baseline", "none"][..],
+        &["--baseline=none", "--", "--archive-file=a"],
+    ] {
+        assert_eq!(project.status(&root, args)["state"], "missing");
+        assert!(!called.exists());
+    }
+
+    // Cargo names the workspace that holds the usual place, and nothing else runs.
+    write(&root, "Cargo.toml", MANIFEST);
+    let script = "#!/bin/sh\necho \"$1\" >> \"$CALLED\"\nPATH=\"$REAL_PATH\" exec cargo \"$@\"\n";
+    program(tool.clone(), script);
+    project.set("CALLED", called.to_str());
+    project.set("RUSTC", Some("/nonexistent/rustc"));
+    assert_eq!(project.status(&root, &[])["state"], "missing");
+    assert_eq!(fs::read_to_string(&called).unwrap(), "metadata\n");
+}
+
+// @mara verifies REQ-STATUS
+#[test]
+fn a_baseline_is_found_beside_another_manifest() {
+    let project = Project::new();
+    let root = project.root();
+    project.publish(&root, None);
+    let elsewhere = project.dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let report = project.status(&elsewhere, &["--", "--manifest-path", "../ws/Cargo.toml"]);
+    assert_eq!(report["state"], "usable", "{report}");
+    let file = format!("--baseline={}", root.join(DEFAULT_PATH).display());
+    assert_eq!(project.reasons(&[&file]), [""; 0]);
+    fs::remove_file(root.join("Cargo.lock")).unwrap();
+    let report = project.status(&root, &[]);
+    assert_eq!(named(&report), ["lockfile"]);
+    assert_eq!(report["reasons"][0]["current"], "missing");
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_configuration_of_a_setup_script_counts() {
+    let project = Project::new();
+    let configure = |command: &str| {
+        let text = format!(
+            "experimental = ['setup-scripts']\n[scripts.setup.seed]\ncommand = '{command}'\n\
+             [[profile.default.scripts]]\nfilter = 'all()'\nsetup = 'seed'\n"
+        );
+        write(&project.root(), ".config/nextest.toml", &text);
+    };
+    configure("tools/seed");
+    let before = project.context(&project.root(), &[]);
+    configure("tools/seed --more");
+    let after = project.context(&project.root(), &[]);
+    let differences = before.differences(&after);
+    let names: Vec<_> = differences.iter().map(|found| &found.input).collect();
+    assert_eq!(names, [&InputName::NextestProfile]);
 }

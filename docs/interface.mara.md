@@ -263,6 +263,8 @@ runtime = ["souffle", "tools/schema.bin"]
 
 `environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
 
+A test runs in the directory of its package, so a relative entry in `PATH` names another directory for each package. If the search for a declared program reaches such an entry, the inputs are unknown, and the error asks for the path of the program. A relative entry after the program has no effect.
+
 An unset variable has the text value `unset`, and an absent file has `missing`. A variable that is set always has a digest, so an empty one or one that holds the word `unset` stays distinct. If Cargo's `[env]` table names the variable, the digest covers that entry too. The same holds for `PATH` and a declared program.
 
 This protects a declared value under its own name only. Compiler flags are stored as readable text, so a declared `RUSTFLAGS` is digested as `env:RUSTFLAGS` and still readable as `compiler-flags`.
@@ -289,6 +291,8 @@ The field `state` of the `status` report holds one of these codes. An inspection
 | `incompatible` | At least one differs. `reasons` names each. | `success` |
 | `unreadable` | Ripple cannot trust or open the file. `problem` holds a code. | `error` |
 
-If Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The caller names the suite after `--`, with the options that it would give to nextest. `status` reads the ones that belong to the context and ignores the rest.
+`missing` is reported without finding out the current inputs, because there is nothing to compare them with, and the collection that follows meets any error in them itself. With `--baseline`, this runs no tool. Without it, Ripple asks Cargo for the workspace, since the usual place is inside it.
+
+If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
 
 - A failing exit status for a missing or incompatible baseline would look the same as a broken tool.

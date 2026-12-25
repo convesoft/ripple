@@ -19,8 +19,11 @@ use crate::items::workspace::{PathBase, SnapshotError};
 use crate::nextest::Nextest;
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report};
 
+/// Only [`status`] makes one and puts it into a report, so the outcome always fits the state. It
+/// cannot be cloned, since a copy could go into a report with another outcome.
 // @mara implements REQ-STATUS
-#[derive(Clone, Debug, Serialize)]
+#[derive(Debug, Serialize)]
+#[non_exhaustive]
 pub struct Status {
     /// The file that was inspected.
     pub baseline: String,
@@ -159,11 +162,11 @@ pub fn status(nextest: &Nextest, path: Option<&Path>) -> Report<Status> {
             );
             Report::failed(failure, Some(content))
         }
-        Err(Stop::Workspace(error)) => Report::failed(
+        Err(Stop::Workspace(error, baseline)) => Report::failed(
             failure(
                 error.to_string(),
                 "Correct the workspace or its manifest, then try again.".into(),
-                PreviousBaseline::Unverified,
+                baseline,
             ),
             None,
         ),
@@ -188,17 +191,27 @@ pub fn status(nextest: &Nextest, path: Option<&Path>) -> Report<Status> {
 
 /// Why an inspection reached no answer.
 enum Stop {
-    Workspace(ConfigError),
+    Workspace(ConfigError, PreviousBaseline),
     Unreadable(PathBuf, StoreError),
     Checkout(SnapshotError),
     Context(ContextError),
 }
 
+/// A missing baseline is an answer without the current inputs, since nothing is compared with them.
+/// The collection that follows meets any error in them itself.
+// @mara implements ADR-STATUS-STATES
 fn inspect(nextest: &Nextest, path: Option<&Path>) -> Result<Status, Stop> {
-    let workspace = Workspace::read(nextest).map_err(Stop::Workspace)?;
-    let file = match path {
-        Some(path) => nextest.working_directory.join(path),
-        None => workspace.root.join(DEFAULT_PATH),
+    let read = |baseline| {
+        let workspace = Workspace::read(nextest);
+        workspace.map_err(|error| Stop::Workspace(error, baseline))
+    };
+    // Only the usual place takes a call to Cargo to find.
+    let (file, workspace) = match path {
+        Some(path) => (nextest.working_directory.join(path), None),
+        None => {
+            let workspace = read(PreviousBaseline::Unverified)?;
+            (workspace.root.join(DEFAULT_PATH), Some(workspace))
+        }
     };
     let baseline = file.display().to_string();
     let header = match read_header(&file) {
@@ -210,6 +223,7 @@ fn inspect(nextest: &Nextest, path: Option<&Path>) -> Result<Status, Stop> {
         Err(error) => return Err(Stop::Unreadable(file, error)),
     };
 
+    let workspace = workspace.map_or_else(|| read(PreviousBaseline::Intact), Ok)?;
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
     let current = Context::current(nextest, &workspace, &base.root).map_err(Stop::Context)?;

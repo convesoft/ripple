@@ -1,6 +1,7 @@
 //! Test identities shared by discovery and execution.
 
 mod discovery;
+mod options;
 mod request;
 
 pub use discovery::{DiscoveryError, Presence, TestBinary, TestPlan, TestSuite};
