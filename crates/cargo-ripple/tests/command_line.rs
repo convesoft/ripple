@@ -160,6 +160,10 @@ fn an_unreadable_executable_is_an_error_with_a_fitting_recovery() {
     let program = directory.path().join("cargo-ripple");
     std::fs::copy(RIPPLE, &program).unwrap();
     std::fs::set_permissions(&program, Permissions::from_mode(0o111)).unwrap();
+    if std::fs::File::open(&program).is_ok() {
+        // A privileged user reads the file anyway, so there is no failure to report.
+        return;
+    }
     let output = run(&program, &["capabilities", "--json"]);
     assert_eq!(output.status.code(), Some(1));
     let result = result(&output);

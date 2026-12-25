@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use serde::ser::Error as _;
+use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 
 /// The version of the exit status contract, which [`Outcome::exit_status`] implements.
@@ -100,31 +100,45 @@ pub enum PreviousBaseline {
 }
 
 /// One versioned result. The outcome always agrees with the presence of a failure.
-#[derive(Clone, Debug, Serialize)]
-#[serde(bound = "C: Serialize")]
+#[derive(Clone, Debug)]
 pub struct Report<C> {
     report: &'static str,
     version: u32,
     outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
-    #[serde(flatten, serialize_with = "own_fields")]
     content: Option<C>,
 }
 
-/// `flatten` would write a repeated name twice, and a parser could take the wrong value.
+/// The shared fields come first, then the report's own. The own fields are read once and the
+/// same values are checked and written, so a repeated name cannot reach the output and let a
+/// parser take the wrong value.
 // @mara implements ADR-RESULT-OUTCOME
-fn own_fields<C: Serialize, S: Serializer>(
-    content: &Option<C>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let fields = serde_json::to_value(content).map_err(S::Error::custom)?;
-    if let Some(name) = SHARED_FIELDS.iter().find(|name| fields.get(name).is_some()) {
-        return Err(S::Error::custom(format!(
-            "the report's own fields repeat the shared field `{name}`"
-        )));
+impl<C: Serialize> Serialize for Report<C> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let own = match &self.content {
+            None => serde_json::Map::new(),
+            Some(content) => match serde_json::to_value(content).map_err(S::Error::custom)? {
+                serde_json::Value::Object(fields) => fields,
+                _ => return Err(S::Error::custom("the report's own fields are no object")),
+            },
+        };
+        if let Some(name) = SHARED_FIELDS.iter().find(|name| own.contains_key(**name)) {
+            return Err(S::Error::custom(format!(
+                "the report's own fields repeat the shared field `{name}`"
+            )));
+        }
+        let mut object = serializer.serialize_map(None)?;
+        object.serialize_entry("report", self.report)?;
+        object.serialize_entry("version", &self.version)?;
+        object.serialize_entry("outcome", &self.outcome)?;
+        if let Some(failure) = &self.failure {
+            object.serialize_entry("failure", failure)?;
+        }
+        for (name, value) in &own {
+            object.serialize_entry(name, value)?;
+        }
+        object.end()
     }
-    content.serialize(serializer)
 }
 
 // @mara implements REQ-JSON
@@ -190,10 +204,11 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::fmt;
 
-    use serde::Serialize;
+    use serde::{Serialize, Serializer};
     use serde_json::Value;
 
     use super::{Content, FailureCode, Outcome, Report, SHARED_FIELDS, Usage};
@@ -233,6 +248,52 @@ mod tests {
         let mut shared = SHARED_FIELDS;
         shared.sort_unstable();
         assert!(fields.keys().eq(shared), "{fields:?}");
+    }
+
+    /// Its fields differ each time they are read.
+    struct Changing(Cell<u32>);
+
+    impl Serialize for Changing {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let read = self.0.replace(self.0.get() + 1);
+            let name = if read == 0 { "own" } else { "outcome" };
+            BTreeMap::from([(name, "error")]).serialize(serializer)
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Bare {
+        Outcome,
+    }
+
+    macro_rules! content {
+        ($($name:ident),*) => {$(
+            impl Content for $name {
+                const NAME: &'static str = "probe";
+                const VERSION: u32 = 1;
+            }
+
+            impl fmt::Display for $name {
+                fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    Ok(())
+                }
+            }
+        )*};
+    }
+    content!(Changing, Bare);
+
+    // @mara verifies ADR-RESULT-OUTCOME
+    #[test]
+    fn the_fields_that_were_checked_are_the_fields_that_are_written() {
+        let text = serde_json::to_string(&Report::success(Changing(Cell::new(0)))).unwrap();
+        assert_eq!(text.matches("\"outcome\"").count(), 1, "{text}");
+        assert!(text.contains(r#""outcome":"success""#), "{text}");
+        assert!(text.contains(r#""own":"error""#), "{text}");
+
+        // A value that is no object has no fields to add.
+        let error = serde_json::to_string(&Report::success(Bare::Outcome)).unwrap_err();
+        assert!(error.to_string().contains("no object"), "{error}");
     }
 
     // @mara verifies ADR-RESULT-OUTCOME
