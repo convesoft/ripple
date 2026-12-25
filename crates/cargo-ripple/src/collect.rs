@@ -461,9 +461,15 @@ fn replace(
             false => Ok(()),
         }
     };
-    let mut output = None;
+    let mut built = None;
     let mut list = || {
-        output = Some(config.build(&parts.build).map_err(Stop::Build)?);
+        let reserved = config.reserve().map_err(Stop::Setup)?;
+        let output = config.build(&parts.build).map_err(Stop::Build)?;
+        let declared = workspace.configuration.runtime_paths(&base.root);
+        let requested = nextest.option_values("--target-dir").pop();
+        let requested = requested.map(|path| nextest.working_directory.join(path));
+        reserved.link(declared, requested).map_err(Stop::Setup)?;
+        built = Some((output, reserved));
         let suite = config.nextest(&parts.suite, &parts.filters);
         let suite = suite.discover_beside(Some(Protected {
             baseline: file.into(),
@@ -518,7 +524,8 @@ fn replace(
         Some(suite) => suite,
         None => list()?,
     };
-    let output = output.expect("a listing builds the suite first");
+    // Another collection can change the build directory once `_reserved` goes out of scope.
+    let (output, _reserved) = built.expect("a listing builds the suite first");
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);

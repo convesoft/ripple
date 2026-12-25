@@ -261,7 +261,9 @@ environment = ["TMPDIR"]
 runtime = ["souffle", "tools/schema.bin"]
 ```
 
-`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. Ripple opens a relative path as given and does not remove `..`, because the directory before it can be a symbolic link. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
+`environment` names variables. `runtime` names programs, files, and directories. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. Ripple opens a relative path as given and does not remove `..`, because the directory before it can be a symbolic link. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
+
+The value of a directory is a digest of the names, the content, and the executable bits of everything below it. It follows symbolic links. A link that leads back to a directory above it is an error, and so is a directory that holds the private files of Ripple, such as the target directory itself. A collection shows its tests each declared path below the target directory at the same place, as [REQ-RUNTIME-FILES](collection.mara.md#01MAQGACHAKG02PEWA1GJQWJBB) describes.
 
 A test runs in the directory of its package, so a relative entry in `PATH` names another directory for each package. If the search for a declared program reaches such an entry, the inputs are unknown, and the error asks for the path of the program. A relative entry after the program has no effect.
 
