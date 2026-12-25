@@ -446,7 +446,7 @@ fn large(digit: char) -> Baseline {
 fn leftovers(file: &Path) -> Vec<PathBuf> {
     let directory = file.parent().unwrap();
     let names = names(directory);
-    let partial = names.iter().filter(|name| name.contains(".partial-"));
+    let partial = names.iter().filter(|name| name.contains(".partial"));
     partial.map(|name| directory.join(name)).collect()
 }
 
@@ -468,7 +468,7 @@ fn an_interrupted_write_keeps_the_previous_baseline() {
         assert!(output.status.signal().is_some(), "{output:?}");
         assert_eq!(fs::read(&file).unwrap(), before);
         assert!(load(&file).unwrap().is_some());
-        // Each child removes what the one before it left.
+        // Each child replaces what the one before it left.
         assert_eq!(leftovers(&file).len(), 1);
     }
     // The dead writers hold no lock.
@@ -477,21 +477,18 @@ fn an_interrupted_write_keeps_the_previous_baseline() {
     assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
 }
 
-/// The name of a temporary file for the baseline `name`.
-fn partial(name: &str) -> String {
-    format!(".{name}.partial-aB3dE6gH9jK2mN5p")
-}
+const PARTIAL: &str = ".baseline.sqlite.partial";
 
 // @mara verifies REQ-PUBLISH-BASELINE
 // @mara verifies REQ-READ-ONLY
 // @mara verifies ADR-PUBLISH-RENAME
 #[test]
-fn only_a_publication_removes_what_a_killed_writer_left() {
+fn only_a_publication_replaces_what_a_killed_writer_left() {
     let (_directory, file) = directory();
     let identity = publish(&file, &baseline('a'), None).unwrap();
     let store = file.parent().unwrap();
     let whole = fs::read(&file).unwrap();
-    let abandoned = store.join(partial("baseline.sqlite"));
+    let abandoned = store.join(PARTIAL);
 
     // A writer can stop before its first write, during a later one, or before the rename.
     for content in [&whole[..0], &whole[..whole.len() / 2], &whole[..]] {
@@ -507,53 +504,72 @@ fn only_a_publication_removes_what_a_killed_writer_left() {
         assert_eq!(names(store), ["baseline.sqlite", "baseline.sqlite.lock"]);
         assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
     }
-
-    // Each of these differs from a temporary file of this baseline in one way.
-    let kept = [
-        ".baseline.sqlite.partial-backup".to_owned(),
-        partial("other.sqlite"),
-        partial("baseline.sqlite.partial-other"),
-    ];
-    for name in &kept {
-        fs::write(store.join(name), &whole).unwrap();
-    }
-    symlink(&kept[0], &abandoned).unwrap();
-    let foreign = abandoned.with_file_name(".baseline.sqlite.partial-0123456789abcdef");
-    fs::write(&foreign, "from another program").unwrap();
-    let before = names(store);
-    publish(&file, &baseline('b'), Some(identity)).unwrap();
-    assert_eq!(names(store), before);
-    for name in &kept {
-        assert_eq!(fs::read(store.join(name)).unwrap(), whole);
-    }
-    assert_eq!(fs::read(&foreign).unwrap(), b"from another program");
 }
 
+// @mara verifies REQ-PUBLISH-BASELINE
 // @mara verifies ADR-PUBLISH-RENAME
 #[test]
-fn an_abandoned_file_that_stays_does_not_fail_the_publication() {
-    if let Some(file) = env::var_os(CHILD) {
-        publish(file.as_ref(), &baseline('a'), None).unwrap();
-        return;
-    }
+fn publishing_follows_no_link_at_the_names_of_its_own_files() {
+    let (directory, file) = directory();
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    let target = directory.path().join("target.txt");
+    fs::write(&target, "").unwrap();
+
+    let abandoned = file.with_file_name(PARTIAL);
+    symlink(&target, &abandoned).unwrap();
+    let replaced = publish(&file, &baseline('b'), Some(identity)).unwrap();
+    assert!(fs::symlink_metadata(&abandoned).is_err());
+    assert!(fs::symlink_metadata(&file).unwrap().is_file());
+    assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
+
+    let lock = file.with_file_name("baseline.sqlite.lock");
+    fs::remove_file(&lock).unwrap();
+    symlink(&target, &lock).unwrap();
+    let error = publish(&file, &baseline('a'), Some(replaced)).unwrap_err();
+    assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+    assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
+    assert_eq!(fs::read(&target).unwrap(), b"");
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn a_directory_at_the_temporary_name_fails_the_publication() {
     let (_directory, file) = directory();
-    let abandoned = file.with_file_name(partial("baseline.sqlite"));
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&abandoned, "").unwrap();
-    // Ripple cannot check the content of this file.
-    fs::set_permissions(&abandoned, fs::Permissions::from_mode(0o000)).unwrap();
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["an_abandoned_file_that_stays_does_not_fail_the_publication"])
-        .args(["--exact", "--nocapture"])
-        .env(CHILD, &file)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let warning = String::from_utf8(output.stderr).unwrap();
-    assert!(warning.contains(abandoned.to_str().unwrap()), "{warning}");
-    assert!(abandoned.exists());
-    let stored = load(&file).unwrap().unwrap();
-    assert_eq!(stored.identity(), baseline('a').identity());
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    let occupied = file.with_file_name(PARTIAL);
+    fs::create_dir(&occupied).unwrap();
+    let error = publish(&file, &baseline('b'), Some(identity)).unwrap_err();
+    assert!(error.to_string().contains(PARTIAL), "{error}");
+    assert!(occupied.is_dir());
+    assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn a_journal_beside_the_temporary_name_is_kept_and_refused() {
+    let (_directory, file) = directory();
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    for suffix in ["-wal", "-journal"] {
+        let journal = file.with_file_name(format!("{PARTIAL}{suffix}"));
+        fs::write(&journal, "from another program").unwrap();
+        let error = publish(&file, &baseline('b'), Some(identity)).unwrap_err();
+        assert!(matches!(error, StoreError::Unsettled { .. }), "{error:?}");
+        assert_eq!(fs::read(&journal).unwrap(), b"from another program");
+        assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+        fs::remove_file(&journal).unwrap();
+    }
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn a_baseline_with_a_long_name_can_be_published() {
+    let (directory, _) = directory();
+    // File systems commonly allow 255 bytes.
+    let file = directory.path().join("b".repeat(230));
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE
@@ -567,12 +583,12 @@ fn a_writer_leaves_the_file_of_a_running_writer_alone() {
     let identity = first.identity();
     let replaced = thread::scope(|scope| {
         let running = scope.spawn(|| publish(&file, &first, Some(start)));
-        // SQLite would create an empty file again, which would hide that it was removed.
+        // From then on, the first writer is between the creation and the rename.
         let has_content = |path: &PathBuf| fs::metadata(path).is_ok_and(|found| found.len() > 0);
         while !leftovers(&file).iter().any(has_content) && !running.is_finished() {
             thread::yield_now();
         }
-        // This one succeeds only after the first has published, so it also reaches the cleanup.
+        // This one succeeds only after the first has published, so it also replaces leftovers.
         let replaced = publish(&file, &second, Some(identity)).unwrap();
         assert_eq!(running.join().unwrap().unwrap(), identity);
         replaced
@@ -702,14 +718,26 @@ fn publishing_through_a_link_replaces_its_target() {
 fn publishing_leaves_every_other_file_alone() {
     let (_directory, file) = directory();
     let identity = publish(&file, &baseline('a'), None).unwrap();
-    let backup = file.with_file_name(".baseline.sqlite.partial-backup");
-    fs::write(&backup, "kept by hand").unwrap();
+    let beside = |name: &str| file.with_file_name(name);
+    // Each of these resembles the temporary name.
+    let other = beside(".baseline.sqlite.partial-0123456789abcdef");
+    publish(&other, &baseline('c'), None).unwrap();
+    fs::write(beside(".baseline.sqlite.partial-20261225T140000Z"), "").unwrap();
+    fs::write(beside(".baseline.sqlite.partial-backup"), "kept by hand").unwrap();
+    fs::write(beside(".other.sqlite.partial"), "of another baseline").unwrap();
+    let others = || {
+        let mut names = names(file.parent().unwrap());
+        names.retain(|name| name != "baseline.sqlite");
+        let content = |name: String| (fs::read(beside(&name)).unwrap(), name);
+        names.into_iter().map(content).collect::<Vec<_>>()
+    };
+    let before = others();
     let mut unwritable = baseline('b');
     unwritable.refresh.at = u64::MAX;
     publish(&file, &unwritable, Some(identity)).unwrap_err();
-    assert_eq!(fs::read(&backup).unwrap(), b"kept by hand");
+    assert_eq!(others(), before);
     publish(&file, &baseline('b'), Some(identity)).unwrap();
-    assert_eq!(fs::read(&backup).unwrap(), b"kept by hand");
+    assert_eq!(others(), before);
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE

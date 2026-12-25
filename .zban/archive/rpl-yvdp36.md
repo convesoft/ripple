@@ -7,7 +7,7 @@ created_at: 2026-12-25T11:02:42Z
 closed_at: 2026-12-25T13:30:11Z
 ---
 
-Publishing writes the baseline to a `.partial-*` file beside the target and renames it ([ADR-PUBLISH-RENAME](../docs/baseline.mara.md)). A writer that is killed leaves that file behind, and nothing removes it. The maintainer suggested on 2026-12-25 that the next run clean it up.
+Publishing wrote the baseline to a `.partial-*` file beside the target and renamed it ([ADR-PUBLISH-RENAME](../docs/baseline.mara.md)). A writer that was killed left that file behind, and nothing removed it. The maintainer suggested on 2026-12-25 that the next run clean it up.
 
 A partial file can also belong to a writer that is still running, so the cleanup must tell the two apart before deleting anything.
 
@@ -17,19 +17,22 @@ A partial file can also belong to a writer that is still running, so the cleanup
 
 ## Summary of Changes
 
-`publish` in `crates/cargo-ripple/src/baseline/store.rs` removes the temporary files of killed writers. It does so under the existing lock, after the comparison and before it creates its own file. Every writer takes the lock before it creates its file and holds it until the rename, so no file found there belongs to a running writer.
+`publish` in `crates/cargo-ripple/src/baseline/store.rs` writes to one fixed name, `.<baseline>.partial`. The writer that holds the lock and passed the comparison removes what is at that name without following a link, then creates its own file exclusively. It lists no directory and removes no other name.
 
-A file must also have the name of this baseline's temporary files and be empty or carry Ripple's application ID. The random part of the name grew from 6 to 16 characters, so a name such as `.partial-backup` never matches. A failed removal prints a warning to standard error and the publication goes on.
+- Before it writes and again before the rename, the writer checks by device and inode that the name still leads to its file. If not, it fails and leaves the baseline and the other file alone.
+- A lock file that is a symbolic link is refused.
+- A `-wal` or `-journal` file with content beside the temporary name is refused. SQLite would delete it.
+- `conflicting-report` also covers the temporary name.
 
-Files that an earlier build left have the short name. They stay until someone deletes them.
+Files that earlier builds left under random names stay until someone deletes them.
 
-Proof: `pnpm run checks`. The store tests kill a writer at three sizes and publish afterwards, leave files as a dead writer would, and start a second writer while the first one writes. Cleaning up before taking the lock, skipping the content check, and accepting any random part each failed a store test.
+Proof: `pnpm run checks` passed. Undoing each of these protections in turn failed a test, except the check before writing, which no test covers.
 
 Ruled out:
 
+- A search for random names, with or without a content check. An independent review showed that it deleted a separate baseline and an empty user file with matching names, and that a file could change between the check and the removal.
 - Age. A slow writer's file can be old.
 - A lock on each temporary file. The lock on the baseline already proves the same.
-- The name alone. A user's file can match it.
 - Recording the name in the lock file. That adds a persisted format and loses the name after a power failure.
 
-Mara IDs: ADR-PUBLISH-RENAME, REQ-PUBLISH-BASELINE, REQ-READ-ONLY.
+Mara IDs: ADR-PUBLISH-RENAME, ADR-COLLECT-REPORT, REQ-PUBLISH-BASELINE, REQ-READ-ONLY.
