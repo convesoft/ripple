@@ -61,10 +61,36 @@ impl Project {
 
     /// Collect in a new commit. Returns each test with a gap.
     fn collect(&self) -> BTreeMap<String, Json> {
+        self.collect_with(&[])
+    }
+
+    /// The same, with options for nextest.
+    fn collect_with(&self, options: &[&str]) -> BTreeMap<String, Json> {
         self.commit();
-        let report = self.ripple(&["collect", "--full", "--json"]);
+        let report = self.ripple(&[&["collect", "--full", "--json"], options].concat());
         let gaps = report["gaps"].as_array().unwrap().iter();
         gaps.map(|gap| (name(gap), gap["gaps"].clone())).collect()
+    }
+
+    fn script(&self, path: &str, text: &str) -> PathBuf {
+        self.write(path, &format!("#!/bin/sh\n{text}\n"));
+        let file = self.base.join(path);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    /// Write `<directory>/bin/rustc`, which runs the real compiler with the sysroot at `sysroot`.
+    /// Both directories look like a toolchain.
+    fn sysroot(&self, directory: &str) -> PathBuf {
+        let (host, real) = (field("host"), rustc("--print=sysroot"));
+        let sysroot = self.base.join("sysroot");
+        let libraries = self.base.join(directory).join("lib/rustlib");
+        fs::create_dir_all(&libraries).unwrap();
+        let real = PathBuf::from(real.trim());
+        symlink(real.join("lib/rustlib").join(&host), libraries.join(&host)).unwrap();
+        let (real, sysroot) = (real.display(), sysroot.display());
+        let text = format!("exec '{real}/bin/rustc' --sysroot '{sysroot}' \"$@\"");
+        self.script(&format!("{directory}/bin/rustc"), &text)
     }
 
     fn selected(&self) -> BTreeSet<String> {
@@ -85,6 +111,13 @@ impl Project {
         fs::write(&file, original).unwrap();
         selected
     }
+}
+
+fn field(name: &str) -> String {
+    let version = rustc("-vV");
+    let mut lines = version.lines();
+    let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+    value.unwrap().to_owned()
 }
 
 fn name(test: &Json) -> String {
@@ -128,27 +161,9 @@ fn thread_local_variables_leave_no_gap() {
 #[test]
 fn thread_local_variables_leave_no_gap_with_installed_sources() {
     let mut project = package();
-    let version = rustc("-vV");
-    let host = version
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .unwrap();
-    let real = PathBuf::from(rustc("--print=sysroot").trim());
     let sysroot = project.base.join("sysroot");
     project.write("sysroot/lib/rustlib/src/rust/library/std/src/lib.rs", "");
-    symlink(
-        real.join("lib/rustlib").join(host),
-        sysroot.join("lib/rustlib").join(host),
-    )
-    .unwrap();
-    let script = format!(
-        "#!/bin/sh\nexec '{}/bin/rustc' --sysroot '{}' \"$@\"\n",
-        real.display(),
-        sysroot.display()
-    );
-    project.write("sysroot/bin/rustc", &script);
-    let compiler = sysroot.join("bin/rustc");
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let compiler = project.sysroot("sysroot");
     project.set("RUSTC", compiler);
 
     assert_eq!(project.collect(), BTreeMap::new());
@@ -230,11 +245,7 @@ fn an_edited_thread_local_variable_selects_the_tests_that_use_it() {
 // @mara verifies REQ-PROFILE-RECOVERY
 #[test]
 fn a_path_that_resembles_the_standard_library_keeps_its_gap() {
-    let version = rustc("-vV");
-    let commit = version
-        .lines()
-        .find_map(|line| line.strip_prefix("commit-hash: "))
-        .unwrap();
+    let commit = field("commit-hash");
     let other = "0".repeat(40);
     let mut project = package();
     let source = project.base.join("ws");
@@ -289,4 +300,250 @@ fn generated_code_and_code_outside_the_root_keep_their_gaps() {
     );
     let expected = BTreeMap::from([("reads".to_owned(), unresolved)]);
     assert_eq!(project.collect(), expected);
+}
+
+/// An initializer can call a function that reports its caller.
+// @mara verifies REQ-UNCERTAIN-CHANGES
+// @mara verifies ADR-ITEM-HASHES
+#[test]
+fn a_moved_thread_local_variable_selects_the_tests_that_use_it() {
+    let project = Project::new();
+    project.write("ws/Cargo.toml", &manifest("app", ""));
+    project.write(
+        "ws/src/lib.rs",
+        "#[track_caller] const fn here() -> u32 { std::panic::Location::caller().line() }\n\n\
+         thread_local! { static X: u32 = const { here() }; }\n\
+         #[test] fn outer() { X.with(|v| assert_eq!(*v, 3)); }\n\
+         #[test] fn inner() {\n\
+             thread_local! { static Y: u32 = const { here() }; }\n\
+             Y.with(|v| assert_eq!(*v, 6));\n\
+         }\n",
+    );
+    assert_eq!(project.collect(), BTreeMap::new());
+    assert_eq!(project.selected(), set(&[]));
+    let selected = project.selected_after(
+        "ws/src/lib.rs",
+        "thread_local! { static X",
+        "\nthread_local! { static X",
+    );
+    assert_eq!(selected, set(&["inner", "outer"]));
+    let selected = project.selected_after(
+        "ws/src/lib.rs",
+        "thread_local! { static Y",
+        "\nthread_local! { static Y",
+    );
+    assert!(selected.contains("inner"), "{selected:?}");
+}
+
+/// A failed attempt can leave the output of a program for the next one.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_program_of_another_package_in_one_attempt_keeps_the_gap_of_the_test() {
+    let project = Project::new();
+    project.write(
+        "ws/Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"checks\", \"tool\"]\n",
+    );
+    project.write("ws/tool/Cargo.toml", &manifest("tool", ""));
+    project.write(
+        "ws/tool/src/main.rs",
+        "const VALUE: u8 = 1;\nfn main() { print!(\"{VALUE}\"); }\n",
+    );
+    project.write("ws/tool/tests/none.rs", "");
+    project.write("ws/checks/Cargo.toml", &manifest("checks", ""));
+    project.write(
+        "ws/checks/src/lib.rs",
+        "thread_local! { static EXPECTED: u8 = const { b'1' }; }\n\
+         #[test] fn retried() {\n\
+             let saved = std::path::PathBuf::from(std::env::var(\"SCRATCH\").unwrap()).join(\"saved\");\n\
+             if let Ok(output) = std::fs::read(&saved) {\n\
+                 return EXPECTED.with(|expected| assert_eq!(output, [*expected]));\n\
+             }\n\
+             let test = std::env::current_exe().unwrap();\n\
+             let mut programs = test.ancestors().map(|dir| dir.join(\"target/debug/tool\"));\n\
+             let program = programs.find(|program| program.is_file()).unwrap();\n\
+             let output = std::process::Command::new(program).output().unwrap().stdout;\n\
+             std::fs::write(saved, output).unwrap();\n\
+             panic!(\"retry\");\n\
+         }\n",
+    );
+    let unresolved = json!(["unresolved-source"]);
+    let expected = BTreeMap::from([("retried".to_owned(), unresolved)]);
+    assert_eq!(project.collect_with(&["--", "--retries", "1"]), expected);
+    let selected = project.selected_after("ws/tool/src/main.rs", "u8 = 1", "u8 = 2");
+    assert_eq!(selected, set(&["retried"]));
+}
+
+/// The compiler can then name any file of the user as one of the standard library.
+// @mara verifies ADR-BASELINE-VALUE
+// @mara verifies REQ-PROFILE-RECOVERY
+#[test]
+fn code_renamed_to_the_standard_library_keeps_its_gap() {
+    let project = || {
+        let project = Project::new();
+        project.write(
+            "ws/Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"one\"]\n",
+        );
+        project.write("ws/one/Cargo.toml", &manifest("one", ""));
+        project.write("ws/one/src/lib.rs", "pub fn value() -> u8 { 1 }\n");
+        let dependency = "[dependencies]\none = { path = \"../one\" }\n";
+        project.write("ws/app/Cargo.toml", &manifest("app", dependency));
+        project.write(
+            "ws/app/src/lib.rs",
+            "#[test] fn reads() { assert_eq!(one::value(), 1); }\n",
+        );
+        project
+    };
+    let library = format!("/rustc/{}/library/std", field("commit-hash"));
+    let flag = |project: &Project| {
+        let one = project.base.join("ws/one");
+        format!("--remap-path-prefix={}={library}", one.display())
+    };
+    let check = |project: &Project| {
+        let gaps = project.collect();
+        assert_eq!(gaps.get("reads"), Some(&json!(["unresolved-source"])));
+        let selected = project.selected_after("ws/one/src/lib.rs", "{ 1 }", "{ 2 }");
+        assert_eq!(selected, set(&["reads"]));
+    };
+
+    let mut by_variable = project();
+    by_variable.set("CARGO_ENCODED_RUSTFLAGS", flag(&by_variable));
+    check(&by_variable);
+    // Cargo reuses the build, so no compiler runs.
+    check(&by_variable);
+
+    let by_configuration = project();
+    let settings = format!(
+        "[target.'cfg(all())']\nrustflags = [{:?}]\n",
+        flag(&by_configuration)
+    );
+    by_configuration.write("ws/.cargo/config.toml", &settings);
+    check(&by_configuration);
+
+    // Nothing shows what a wrapper adds.
+    let mut by_wrapper = project();
+    let text = format!("exec \"$@\" '{}'", flag(&by_wrapper));
+    let wrapper = by_wrapper.script("wrapper", &text);
+    by_wrapper.set("RUSTC_WORKSPACE_WRAPPER", wrapper);
+    check(&by_wrapper);
+}
+
+/// An edit selects the package whose directory holds the file, which can be another one than the
+/// package that compiles it.
+// @mara verifies ADR-BASELINE-VALUE
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_file_compiled_by_the_package_around_its_own_keeps_the_gap() {
+    let project = Project::new();
+    let members = "[workspace]\nmembers = [\"src/keys\"]\n";
+    project.write("ws/Cargo.toml", &manifest("app", members));
+    project.write(
+        "ws/src/lib.rs",
+        "mod keys;\n#[test] fn reads() { keys::KEY.with(|key| assert_eq!(*key, 1)); }\n",
+    );
+    project.write(
+        "ws/src/keys/Cargo.toml",
+        &manifest("keys", "[lib]\npath = \"mod.rs\"\n"),
+    );
+    project.write(
+        "ws/src/keys/mod.rs",
+        "thread_local! { pub static KEY: u8 = const { 1 }; }\n",
+    );
+    let unresolved = json!(["unresolved-source"]);
+    let expected = BTreeMap::from([("reads".to_owned(), unresolved)]);
+    assert_eq!(project.collect(), expected);
+    let selected = project.selected_after("ws/src/keys/mod.rs", "{ 1 }", "{ 2 }");
+    assert_eq!(selected, set(&["reads"]));
+}
+
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_dependency_in_the_output_directory_keeps_the_gap() {
+    let project = Project::new();
+    let dependency = "[dependencies]\ndep = { path = \"../out/dep\" }\n";
+    project.write("ws/Cargo.toml", &manifest("app", dependency));
+    project.write(
+        "ws/src/lib.rs",
+        "#[test] fn reads() { assert_eq!(dep::CONSTANT.get(), 1); }\n",
+    );
+    let settings = "[build]\ntarget-dir = \"../out\"\n";
+    project.write("ws/.cargo/config.toml", settings);
+    project.write("out/dep/Cargo.toml", &manifest("dep", ""));
+    project.write("out/dep/src/lib.rs", SLOTS);
+    let unresolved = json!(["unresolved-source"]);
+    let expected = BTreeMap::from([("reads".to_owned(), unresolved)]);
+    assert_eq!(project.collect(), expected);
+    let slot = "out/dep/src/lib.rs";
+    let selected = project.selected_after(slot, "Cell::new(1)", "Cell::new(3)");
+    assert_eq!(selected, set(&["reads"]));
+}
+
+/// Git ignores the file, so no baseline knows its content.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_source_that_is_no_input_keeps_the_gap() {
+    let project = Project::new();
+    project.write("ws/Cargo.toml", &manifest("app", ""));
+    project.write("ws/src/.gitignore", "slot.rs\n");
+    project.write("ws/src/slot.rs", SLOTS);
+    project.write(
+        "ws/src/lib.rs",
+        "mod slot;\n#[test] fn reads() { assert_eq!(slot::CONSTANT.get(), 1); }\n",
+    );
+    let unresolved = json!(["unresolved-source"]);
+    let expected = BTreeMap::from([("reads".to_owned(), unresolved)]);
+    assert_eq!(project.collect(), expected);
+}
+
+/// An edit to such a file selects only the tests with hits there, if there are any.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn code_in_a_file_with_another_extension_keeps_the_gap() {
+    let project = package();
+    project.write("ws/src/note.txt", "No code, only a note!\n");
+    project.write(
+        "ws/src/lib.rs",
+        &format!("pub const NOTE: &str = include_str!(\"note.txt\");\n{TESTS}"),
+    );
+    assert_eq!(project.collect(), BTreeMap::new());
+
+    project.write(
+        "ws/src/slot.in",
+        &format!("pub fn one() -> u8 {{ 1 }}\n{SLOTS}"),
+    );
+    project.write(
+        "ws/src/lib.rs",
+        "include!(\"slot.in\");\n\
+         #[test] fn calls() { assert_eq!(one(), 1); }\n\
+         #[test] fn reads() { assert_eq!(CONSTANT.get(), 1); }\n",
+    );
+    let unresolved = json!(["unresolved-source"]);
+    let expected = BTreeMap::from([("reads".to_owned(), unresolved)]);
+    assert_eq!(project.collect(), expected);
+    let selected = project.selected_after("ws/src/slot.in", "Cell::new(1)", "Cell::new(3)");
+    assert_eq!(selected, set(&["calls", "reads"]));
+}
+
+/// A sysroot need not hold the compiler that the build uses.
+// @mara verifies ADR-BASELINE-VALUE
+// @mara verifies REQ-PROFILE-RECOVERY
+#[test]
+fn an_unusable_compiler_in_the_sysroot_keeps_the_gap() {
+    let mut project = package();
+    let compiler = project.sysroot("compiler");
+    let inner = project.sysroot("sysroot");
+    project.set("RUSTC", compiler);
+    // The other two cases differ from this one only in the program that Ripple asks.
+    assert_eq!(project.collect(), BTreeMap::new());
+
+    let failing = format!("echo 'commit-hash: {}'\nexit 1", field("commit-hash"));
+    project.script("sysroot/bin/rustc", &failing);
+    let expected = set(&["tests::constant", "tests::lazy"]);
+    let gaps = project.collect();
+    assert_eq!(gaps.into_keys().collect::<BTreeSet<_>>(), expected);
+
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o644)).unwrap();
+    let gaps = project.collect();
+    assert_eq!(gaps.into_keys().collect::<BTreeSet<_>>(), expected);
 }

@@ -518,7 +518,14 @@ fn replace(
         Some(suite) => suite,
         None => list()?,
     };
-    let output = output.expect("a listing builds the suite first");
+    let mut output = output.expect("a listing builds the suite first");
+    // An edit to a source that Git ignores goes unnoticed.
+    // @mara implements ADR-BASELINE-VALUE
+    output.traceable &= output.sources.iter().all(|source| {
+        let path = source.strip_prefix(&snapshot.root).ok();
+        path.and_then(SourcePath::new)
+            .is_some_and(|path| snapshot.inputs.contains_key(&path))
+    });
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);

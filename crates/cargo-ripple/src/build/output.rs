@@ -1,6 +1,6 @@
 //! What one instrumented build produced and which local files it read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,10 @@ use std::process::Stdio;
 use serde::Deserialize;
 
 use super::config::Package;
+use super::wrapper::{UNIT_EXTENSION, Unit, is_under};
 use super::{ArtifactId, BuildArtifact, BuildConfig};
-use crate::nextest::TestBinaryId;
+use crate::items::rust::can_invoke_macros;
+use crate::nextest::{TestBinaryId, read_table};
 use crate::process;
 
 #[derive(Clone, Debug, Default)]
@@ -23,6 +25,11 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
+    /// Whether every compiler named each local source by its own path, and an edit to any of them
+    /// selects the package that compiles it. This looks at each file alone. `sources` can still
+    /// name one outside the item root or one that no baseline holds. Also `false` if the build does
+    /// not show it.
+    pub traceable: bool,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +83,7 @@ impl BuildConfig {
     }
 
     fn output(&self, artifacts: Vec<Artifact>) -> io::Result<BuildOutput> {
-        let mut local_targets = BTreeSet::new();
+        let mut local_targets = BTreeMap::<_, BTreeSet<_>>::new();
         let mut output = BuildOutput::default();
         for artifact in artifacts {
             let package = self.packages.get(&artifact.package_id).ok_or_else(|| {
@@ -97,7 +104,9 @@ impl BuildConfig {
                 );
             }
             if package.local {
-                local_targets.insert(artifact.target.src_path.canonicalize()?);
+                let target = artifact.target.src_path.canonicalize()?;
+                let packages = local_targets.entry(target).or_default();
+                packages.insert(package.dir.canonicalize()?);
             }
             if let Some(path) = &artifact.executable {
                 output.artifacts.push(BuildArtifact {
@@ -106,16 +115,28 @@ impl BuildConfig {
                 });
             }
         }
-        output.sources = self.sources(local_targets)?;
+        (output.sources, output.traceable) = self.sources(&local_targets)?;
         Ok(output)
     }
 
-    /// Collect the inputs rustc recorded for these targets, including files from `include!`.
+    /// Collect the inputs rustc recorded for these targets, including files from `include!`. Each
+    /// target comes with the directories of its packages. Also returns [`BuildOutput::traceable`].
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
-    fn sources(&self, targets: BTreeSet<PathBuf>) -> io::Result<BTreeSet<PathBuf>> {
+    fn sources(
+        &self,
+        targets: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    ) -> io::Result<(BTreeSet<PathBuf>, bool)> {
+        let existing = self.output_dirs.iter().filter(|dir| dir.exists());
+        let output_dirs: Vec<_> = existing
+            .map(|dir| dir.canonicalize())
+            .collect::<io::Result<_>>()?;
+        let own = self.root.canonicalize()?;
         let mut sources = BTreeSet::new();
+        let mut traceable = true;
+        // The targets whose compilation the wrapper saw.
+        let mut seen = BTreeSet::new();
         for file in dependency_files(&self.root)? {
             // rustc runs in the workspace root and gets absolute paths for other packages.
             // An older build in this directory can name a file that is gone.
@@ -123,22 +144,78 @@ impl BuildConfig {
                 .iter()
                 .filter_map(|input| self.plan.workspace_root.join(input).canonicalize().ok())
                 .collect();
-            if inputs.iter().any(|input| targets.contains(input)) {
-                sources.extend(inputs);
+            if !inputs.iter().any(|input| targets.contains_key(input)) {
+                continue;
             }
+            // Cargo writes such files too, without a unit.
+            if let Some((package, renames_paths)) = unit(&file)? {
+                traceable &= !renames_paths;
+                for input in &inputs {
+                    if targets
+                        .get(input)
+                        .is_some_and(|packages| packages.contains(&package))
+                    {
+                        seen.insert((input.clone(), package.clone()));
+                    }
+                    // What a build script generated follows from its own inputs. No edit to another
+                    // file in an output directory is sure to be noticed.
+                    traceable &= input.starts_with(&own)
+                        || !is_under(input, &output_dirs) && selects(input, &package);
+                }
+            }
+            sources.extend(inputs);
         }
-        if let Some(target) = targets.difference(&sources).next() {
+        if let Some(target) = targets.keys().find(|target| !sources.contains(*target)) {
             return Err(io::Error::other(format!(
                 "the build recorded no inputs for {}",
                 target.display()
             )));
         }
-        for dir in self.output_dirs.iter().filter(|dir| dir.exists()) {
-            let dir = dir.canonicalize()?;
-            sources.retain(|source| !source.starts_with(&dir));
-        }
-        Ok(sources)
+        traceable &= seen.len() == targets.values().map(BTreeSet::len).sum::<usize>();
+        sources.retain(|source| !is_under(source, &output_dirs));
+        Ok((sources, traceable))
     }
+}
+
+/// The package that a dependency file belongs to, and [`Unit::renames_paths`].
+fn unit(dependencies: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    let unit = match std::fs::read(dependencies.with_extension(UNIT_EXTENSION)) {
+        Ok(unit) => serde_json::from_slice::<Unit>(&unit)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // An older build can name a package that is gone.
+    let package = unit.package.and_then(|package| package.canonicalize().ok());
+    Ok(package.map(|package| (package, unit.renames_paths)))
+}
+
+/// Whether an edit outside every function of `source` selects `package`. It selects the package
+/// whose directory is nearest above the file, and the full suite if there is none. In a file that
+/// is no `.rs` file, Ripple sees no functions, and the edit can select only the tests with hits.
+// @mara implements ADR-BASELINE-VALUE
+fn selects(source: &Path, package: &Path) -> bool {
+    if source.extension() != Some(OsStr::new("rs")) {
+        match std::fs::read(source) {
+            // rustc accepts no other encoding.
+            Ok(bytes) if !std::str::from_utf8(&bytes).is_ok_and(can_invoke_macros) => {}
+            _ => return false,
+        }
+    }
+    for directory in source.ancestors().skip(1) {
+        if directory == package {
+            return true;
+        }
+        let manifest = directory.join("Cargo.toml");
+        let is_package = |table: toml::Table| {
+            ["package", "project"]
+                .iter()
+                .any(|key| table.contains_key(*key))
+        };
+        if manifest.exists() && read_table(&manifest).map_or(true, is_package) {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_artifacts(messages: &[u8]) -> io::Result<Vec<Artifact>> {

@@ -54,6 +54,27 @@ pub enum AttemptCoverage {
     Unusable(String),
 }
 
+/// What one attempt left, before the other attempts of its test are known.
+struct Mapping {
+    coverage: AttemptCoverage,
+    /// Paths with hits in the standard library, which `coverage` lacks.
+    standard_library: BTreeSet<PathBuf>,
+    /// Whether every instrumented file that ran is a program of the test's own package. `false` if
+    /// nothing shows what ran.
+    own_programs: bool,
+}
+
+impl From<AttemptCoverage> for Mapping {
+    /// For an attempt without usable profiles.
+    fn from(coverage: AttemptCoverage) -> Self {
+        Self {
+            coverage,
+            standard_library: BTreeSet::new(),
+            own_programs: false,
+        }
+    }
+}
+
 /// A built file with its own coverage map.
 struct Object {
     build_id: String,
@@ -288,9 +309,10 @@ impl Mapper {
             })
             .collect::<io::Result<_>>()?;
         let root = root.canonicalize()?;
-        // Such a hit does not name the file that uses the macro. An edit outside the root goes
-        // unnoticed, so the hit is safe to drop only if no local crate has code there.
-        let standard_library = if output.sources.iter().all(|path| path.starts_with(&root)) {
+        // Such a hit does not name the file that uses the macro. It is safe to drop only if an edit
+        // to any local source selects the tests that can use it. Edits outside the root do not.
+        let inside = output.sources.iter().all(|path| path.starts_with(&root));
+        let standard_library = if output.traceable && inside {
             standard_library(host, &root)?
         } else {
             Vec::new()
@@ -328,8 +350,8 @@ impl Mapper {
                 let test = &attempt.test;
                 let target = &suite.binaries()[&test.binary].name;
                 let function = format!("{}::{}", target.replace('-', "_"), test.name);
-                let coverage = self.attempt(session, &test.binary, &function, profiles)?;
-                mapped.push((attempt.clone(), coverage));
+                let mapping = self.attempt(session, &test.binary, &function, profiles)?;
+                mapped.push((attempt.clone(), mapping));
             }
         };
         let workers = std::thread::available_parallelism()?.get();
@@ -337,12 +359,12 @@ impl Mapper {
             let workers: Vec<_> = (0..workers.min(attempts.len()))
                 .map(|_| scope.spawn(work))
                 .collect();
-            let mut mapped = BTreeMap::new();
+            let mut mapped = Vec::new();
             for worker in workers {
                 let result: io::Result<Vec<_>> = worker.join().expect("a worker panicked");
                 mapped.extend(result?);
             }
-            Ok(mapped)
+            Ok(settle(mapped))
         })
     }
 
@@ -354,18 +376,18 @@ impl Mapper {
         binary: &TestBinaryId,
         function: &str,
         attempt: &Profiles,
-    ) -> io::Result<AttemptCoverage> {
+    ) -> io::Result<Mapping> {
         let directory = match session.open(attempt) {
             Ok(directory) => directory,
             Err(error) => {
                 let reason = format!("the directory for its profiles is unusable: {error}");
-                return Ok(AttemptCoverage::Unusable(reason));
+                return Ok(AttemptCoverage::Unusable(reason).into());
             }
         };
         let mut snapshot = Snapshot::take(session, &directory)?;
         let mut lost = match (snapshot.lost.take(), snapshot.profiles.is_empty()) {
-            (None, true) => return Ok(AttemptCoverage::Missing),
-            (Some(reason), true) => return Ok(AttemptCoverage::Unusable(reason)),
+            (None, true) => return Ok(AttemptCoverage::Missing.into()),
+            (Some(reason), true) => return Ok(AttemptCoverage::Unusable(reason).into()),
             (lost, false) => lost,
         };
         let all: Vec<_> = (0..snapshot.profiles.len()).map(raw_name).collect();
@@ -374,18 +396,18 @@ impl Mapper {
             // One bad profile fails the merge of all of them.
             let (usable, reason) = self.convert_each(&snapshot)?;
             if usable.is_empty() {
-                return Ok(unusable(&merged));
+                return Ok(unusable(&merged).into());
             }
             // LLVM can also reject the combination of profiles that it accepts alone.
             lost = Some(reason.unwrap_or_else(|| stderr(&merged)));
             merged = self.merge(&snapshot, &usable, MERGED)?;
         }
         if !merged.status.success() {
-            return Ok(unusable(&merged));
+            return Ok(unusable(&merged).into());
         }
         let shown = self.binary_ids(&snapshot, MERGED)?;
         if !shown.status.success() {
-            return Ok(unusable(&shown));
+            return Ok(unusable(&shown).into());
         }
         let ids = binary_ids(&String::from_utf8_lossy(&shown.stdout));
         let objects: Vec<_> = self
@@ -398,6 +420,14 @@ impl Mapper {
             programs: objects.iter().filter_map(|o| o.program.clone()).collect(),
             ..Coverage::default()
         };
+        // An edit to a declaration outside every function selects the tests of its package and of the
+        // packages that depend on it. That covers all code in the programs of the test's own
+        // package, but not a program of another one. A shared library names no package.
+        let own_programs = objects.iter().all(|object| {
+            let program = object.program.as_ref();
+            program.is_some_and(|program| *program.parts().1 == binary.package)
+        });
+        let mut standard_library = BTreeSet::new();
         let mut missed_test = false;
         if !objects.is_empty() {
             let mut export = snapshot.command(&self.cov);
@@ -414,36 +444,37 @@ impl Mapper {
             }
             let exported = process::output(&mut export)?;
             if !exported.status.success() {
-                return Ok(unusable(&exported));
+                return Ok(unusable(&exported).into());
             }
             let export: Export = serde_json::from_slice(&exported.stdout)?;
             missed_test = export.missed_test(function);
-            // An edit to a declaration outside every function selects the tests of its package and
-            // of the packages that depend on it. That covers all code in the programs of the test's
-            // own package, but not a program of another one. A shared library names no package.
-            let own = objects.iter().all(|object| {
-                let program = object.program.as_ref();
-                program.is_some_and(|program| *program.parts().1 == binary.package)
-            });
-            let standard_library = if own { &self.standard_library[..] } else { &[] };
-            self.add_hits(&mut coverage, &export, standard_library);
+            standard_library = self.add_hits(&mut coverage, &export);
         }
 
         let known: BTreeSet<_> = self.objects.iter().map(|object| &object.build_id).collect();
         let reason = if let Some(lost) = lost {
-            lost
+            Some(lost)
         } else if ids.iter().any(|id| !known.contains(id)) {
-            "a program outside the instrumented build also wrote a profile".to_owned()
+            Some("a program outside the instrumented build also wrote a profile".to_owned())
         } else if !self.has_test_profile(&snapshot, binary, attempt.test_pid, &objects)? {
-            "the test process left no profile".to_owned()
+            Some("the test process left no profile".to_owned())
         } else if missed_test {
-            format!("the profile contains a zero count for test function {function}")
+            Some(format!(
+                "the profile contains a zero count for test function {function}"
+            ))
         } else {
-            return Ok(AttemptCoverage::Recorded(coverage));
+            None
         };
-        Ok(AttemptCoverage::Incomplete {
-            known: coverage,
-            reason,
+        Ok(Mapping {
+            coverage: match reason {
+                None => AttemptCoverage::Recorded(coverage),
+                Some(reason) => AttemptCoverage::Incomplete {
+                    known: coverage,
+                    reason,
+                },
+            },
+            standard_library,
+            own_programs,
         })
     }
 
@@ -517,10 +548,10 @@ impl Mapper {
         Ok(false)
     }
 
-    /// Hits in the directories of `standard_library` are dropped. A macro such as `thread_local!`
-    /// expands to functions of the user's crate that lie there.
-    // @mara implements ADR-BASELINE-VALUE
-    fn add_hits(&self, coverage: &mut Coverage, export: &Export, standard_library: &[PathBuf]) {
+    /// Returns the paths with hits in the standard library, for [`settle`]. A macro such as
+    /// `thread_local!` expands to functions of the user's crate that lie there.
+    fn add_hits(&self, coverage: &mut Coverage, export: &Export) -> BTreeSet<PathBuf> {
+        let mut standard_library = BTreeSet::new();
         let mut files = HashMap::new();
         for function in export.data.iter().flat_map(|data| &data.functions) {
             for region in &function.regions {
@@ -537,9 +568,12 @@ impl Mapper {
                     .entry(path)
                     .or_insert_with(|| self.sources.get_key_value(&path.canonicalize().ok()?));
                 let Some((path, source)) = *source else {
-                    if !is_below(path, standard_library) {
-                        coverage.unresolved.insert(path.clone());
-                    }
+                    let paths = if is_below(path, &self.standard_library) {
+                        &mut standard_library
+                    } else {
+                        &mut coverage.unresolved
+                    };
+                    paths.insert(path.clone());
                     continue;
                 };
                 let range = source.range((line, column), (end_line, end_column));
@@ -555,7 +589,30 @@ impl Mapper {
                 }
             }
         }
+        standard_library
     }
+}
+
+/// Drop the hits in the standard library from each test whose attempts all ran only programs of
+/// its own package. A failed attempt can leave the output of another program to the next one.
+// @mara implements ADR-BASELINE-VALUE
+fn settle(mapped: Vec<(AttemptId, Mapping)>) -> BTreeMap<AttemptId, AttemptCoverage> {
+    let others: BTreeSet<_> = mapped
+        .iter()
+        .filter(|(_, mapping)| !mapping.own_programs)
+        .map(|(attempt, _)| attempt.test.clone())
+        .collect();
+    let settled = mapped.into_iter().map(|(attempt, mapping)| {
+        let mut coverage = mapping.coverage;
+        if others.contains(&attempt.test)
+            && let AttemptCoverage::Recorded(known) | AttemptCoverage::Incomplete { known, .. } =
+                &mut coverage
+        {
+            known.unresolved.extend(mapping.standard_library);
+        }
+        (attempt, coverage)
+    });
+    settled.collect()
 }
 
 /// The directories under which the compiler names the sources of its own standard library. `host`
@@ -563,22 +620,25 @@ impl Mapper {
 ///
 /// Without `rust-src`, the compiler uses `/rustc/<commit>/library`. With it, it uses the installed
 /// files. An installation under `root` could change with the workspace, so it does not count.
+///
+/// Empty if the compiler of the toolchain does not answer. Fails only after a signal.
 fn standard_library(host: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut directories = Vec::new();
     let Some(sysroot) = host.ancestors().nth(3) else {
-        return Ok(directories);
+        return Ok(Vec::new());
     };
-    let rustc = sysroot.join("bin/rustc");
-    if rustc.is_file() {
-        let version = process::output(Command::new(rustc).arg("-vV"))?;
-        let text = String::from_utf8_lossy(&version.stdout);
-        let commit = text
-            .lines()
-            .find_map(|line| line.strip_prefix("commit-hash: "))
-            // Some distributions build a compiler that reports `unknown`.
-            .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
-        directories.extend(commit.map(|commit| Path::new("/rustc").join(commit).join("library")));
-    }
+    let version = process::output(Command::new(sysroot.join("bin/rustc")).arg("-vV"));
+    process::check()?;
+    let Some(version) = version.ok().filter(|version| version.status.success()) else {
+        return Ok(Vec::new());
+    };
+    let text = String::from_utf8_lossy(&version.stdout);
+    let commit = text
+        .lines()
+        .find_map(|line| line.strip_prefix("commit-hash: "))
+        // Some distributions build a compiler that reports `unknown`.
+        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    let named = commit.map(|commit| Path::new("/rustc").join(commit).join("library"));
+    let mut directories = Vec::from_iter(named);
     let installed = sysroot.join("lib/rustlib/src/rust/library");
     if let Ok(real) = installed.canonicalize()
         && !real.starts_with(root)

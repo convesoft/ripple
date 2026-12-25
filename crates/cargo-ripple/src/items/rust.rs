@@ -558,6 +558,22 @@ fn path_start(tokens: &[TokenTree], name: usize) -> usize {
     start
 }
 
+/// Whether `include!` could accept this text and a macro could run in it. Prose, data, and other
+/// languages rarely split into Rust tokens.
+pub(crate) fn can_invoke_macros(text: &str) -> bool {
+    fn found(tokens: TokenStream) -> bool {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        tokens.iter().enumerate().any(|(index, token)| match token {
+            TokenTree::Ident(ident) => invocation(ident, &tokens[index + 1..]).is_some(),
+            TokenTree::Group(group) => {
+                is_attribute(&tokens[..index], group) || found(group.stream())
+            }
+            _ => false,
+        })
+    }
+    text.parse().is_ok_and(found)
+}
+
 fn is_keyword(ident: &Ident) -> bool {
     syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err()
 }
@@ -624,6 +640,8 @@ fn digest(hash: Sha256) -> ItemHash {
 }
 
 /// Standard macros whose value ignores the call site. A panic message still names its line.
+/// `thread_local` is absent. No hit names its initializer, which can call a function that reports
+/// its caller.
 const POSITION_FREE_MACROS: &[&str] = &[
     "assert",
     "assert_eq",
@@ -650,7 +668,6 @@ const POSITION_FREE_MACROS: &[&str] = &[
     "print",
     "println",
     "stringify",
-    "thread_local",
     "todo",
     "unimplemented",
     "unreachable",

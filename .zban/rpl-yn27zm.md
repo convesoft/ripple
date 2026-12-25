@@ -40,22 +40,32 @@ See [REQ-PROFILE-RECOVERY, ADR-BUILD-IDS](../docs/collection.mara.md), [ADR-BASE
 
 ## Summary of Changes
 
-A hit in the standard library of the active toolchain no longer counts as `unresolved-source` if all of these hold:
+A hit in the standard library of the active toolchain no longer counts as `unresolved-source` if every condition in ADR-BASELINE-VALUE is known to hold. Any other case keeps the gap.
 
-- Its path lies below `/rustc/<commit>/library`, with the commit that `<sysroot>/bin/rustc -vV` reports, or below the `lib/rustlib/src/rust/library` of the same sysroot. Whole components count, a path with `..` never matches, and installed sources that resolve into the root do not count.
-- Every local source of the build lies under the root.
-- Every instrumented file that the attempt ran is a program of the test's own package.
+A review of 4896c77 found six edits that a test noticed and Ripple did not. Each has a test in `standard_library.rs` that fails there:
 
-No hit names the declaration itself. An edit to it lies outside every function, so it selects the package of the file and its dependents. The last two conditions keep the gap where that does not reach the test.
+- A line shift changed an initializer that calls a `#[track_caller]` function. `thread_local!` is now a macro that can observe its position.
+- A retry read the output that a program of another package left in the first attempt. The condition on programs now covers all attempts of a test.
+- `--remap-path-prefix` gave user code the name of the standard library. The compiler wrapper now records beside each crate which package it compiled and whether a path could be renamed. Another wrapper or a replaced compiler counts as a rename.
+- A parent package compiled the source of a nested package. The package nearest above a source must now be the one that compiles it. This also covers `#[path]` and `include!` of a file in another package.
+- A path dependency lay in the output directory. Only the files of Ripple's own build are now exempt.
+- The compiler in the sysroot failed, or could not start. Both now keep the gap.
 
-Proof: `cargo nextest run -p cargo-ripple --test standard_library` passes 5 tests. On the base, 3 of them fail with the gap: `thread_local_variables_leave_no_gap`, the same with installed sources, and `an_edited_thread_local_variable_selects_the_tests_that_use_it`. The reproduction also gave no gap with the real `rust-src` component. `pnpm run checks` passes.
+Two more edits turned up while listing the conditions. Both selected nothing on this branch before the fix: one to a source that Git ignores, and one to a thread-local variable in an included file without the extension `rs`. Both keep the gap now and have a test.
+
+Proof: `cargo nextest run -p cargo-ripple --test standard_library` passes 13 tests. `pnpm run checks` passes. The original reproduction leaves no gap, also with the variable inside a function.
 
 Ruled out:
 
 - Dropping every hit below `/rustc/`. Another toolchain or a remapped path can use it.
-- Dropping the hit whatever the test ran. An edited variable in a program of another package then selected nothing.
+- Reading the compiler flags from Cargo's configuration. It misses what wrappers, profiles, and `trim-paths` add.
 - Selecting tests by the programs they ran. This contradicts ADR-CHANGE-EFFECTS and five existing expectations.
 
-Limits: a variable in a file that another package compiles through `#[path]` or `include!`, or in a file that a build script generates from inputs outside the root, now goes unnoticed like a constant there. So does a `--remap-path-prefix` onto the exact library directory of the toolchain.
+Limits:
 
-Mara: ADR-BASELINE-VALUE changed. Tests verify it with REQ-PROFILE-RECOVERY and ADR-CHANGE-EFFECTS. The collection of Mara is still open.
+- An edit to an input outside the root of a build script that generates a thread-local variable goes unnoticed.
+- After a build with a path-renaming flag, the gaps stay until `cargo clean`, even without the flag.
+- A line shift anywhere above code outside the functions of a file with a module-level `thread_local!` selects the package and its dependents.
+- With a compiler wrapper such as sccache, every test that uses `thread_local!` keeps its gap.
+
+Mara: ADR-BASELINE-VALUE changed. The collection of Mara is still open.
