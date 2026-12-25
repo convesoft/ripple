@@ -231,7 +231,7 @@ Mara keeps its cargo-affected rules in the same place. Moving them means renamin
 | `build` | `sha256:` and 64 hexadecimal digits. |
 | `operations` | The commands this build can run. |
 | `features` | Optional behavior of those commands. A caller treats a missing name as unsupported. |
-| `formats` | The versions of `database`, `exit_status`, and each report under `reports`. |
+| `formats` | The versions of `configuration`, `database`, `exit_status`, and each report under `reports`. |
 
 List an operation or feature only when a command provides it. `child-coverage` joins the features together with `collect`.
 

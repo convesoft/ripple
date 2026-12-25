@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::baseline::{self, Value};
 use crate::collect::Collected;
+use crate::config::CONFIGURATION_VERSION;
 use crate::report::{
     Content, EXIT_STATUS_VERSION, Failure, FailureCode, PreviousBaseline, Report, Usage,
 };
@@ -38,6 +39,8 @@ pub struct Capabilities {
 // @mara implements REQ-FORMAT-VERSIONS
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Formats {
+    /// The `ripple` table in the Cargo manifest.
+    pub configuration: u64,
     pub database: u32,
     pub exit_status: u32,
     pub reports: BTreeMap<&'static str, u32>,
@@ -57,6 +60,7 @@ pub fn capabilities() -> Report<Capabilities> {
             operations: OPERATIONS,
             features: FEATURES,
             formats: Formats {
+                configuration: CONFIGURATION_VERSION,
                 database: baseline::FORMAT_VERSION,
                 exit_status: EXIT_STATUS_VERSION,
                 reports: BTreeMap::from([
@@ -108,8 +112,8 @@ impl fmt::Display for Capabilities {
         writeln!(f, "features: {}", list(self.features))?;
         write!(
             f,
-            "formats: database {}, exit status {}",
-            self.formats.database, self.formats.exit_status
+            "formats: configuration {}, database {}, exit status {}",
+            self.formats.configuration, self.formats.database, self.formats.exit_status
         )?;
         for (report, version) in &self.formats.reports {
             write!(f, ", {report} report {version}")?;
