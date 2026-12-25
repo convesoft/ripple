@@ -262,3 +262,35 @@ A shared library has its own ID. Its hits therefore never count as a start of an
 If a profile names an unknown build ID, its hits cannot be mapped. Keep the other hits and mark the attempt incomplete. Do the same if the test process itself left no profile. Collection stops if a built file has no build ID.
 
 Matching paths or file names would miss copies. Passing every built file to `llvm-cov` for every test would cost more and could not show which program ran.
+
+---
+
+<a id="01MAPBPD5G15MW2A54V7ZZ0756"></a>
+
+## Copy the profiles of an attempt before checking them
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-PROFILE-CHECKS |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PROFILE-RECOVERY](#01MAN07Q671KXXM8ESAWZ15Z11) |
+
+Open every staged profile before LLVM sees it. `llvm-profdata` from LLVM 23.1 crashes on a file it cannot open, which would lose the hits of every other profile. Restore owner read access only for a regular file that has a single name and the same owner as the attempt directory. A symbolic or hard link can lead to a file of the user or to the profile of another attempt, so leave it alone. Either always counts as a lost profile.
+
+A child that outlives its test can change the attempt directory at any time, so no check of a file there holds until its use. After the run, copy every profile into a new directory inside the session directory, which only the owner can enter. The empty check, the conversion, the merge, and the export read only the copies. Nothing reads the attempt directory again. A process that writes after the copy loses its later hits without notice ([RISK-LOST-CHILD](#01MAN07Q6TW2RXSXNXZ7911TGZ)).
+
+Open the attempt directory without following a link, and look for the mark that the runner left in it before reading a profile. A file system can give a new directory the inode number of a removed one, so the number proves nothing. If another directory took its place, change no permissions there. Copy what is readable and mark the attempt incomplete. If there is no directory to open, the attempt has no usable coverage. Check a profile, change its permissions, and read it through one descriptor. Keep the runner's record beside the directory, so the test's result still counts.
+
+Merge all copies of an attempt at once. If that fails, convert each one alone, drop those that fail, and merge the converted files. An attempt without a corrupt profile therefore needs no extra process. After a failed first merge the attempt is incomplete at best. It has no usable coverage if no profile converts or the second merge fails. LLVM can reject a combination of profiles that it accepts alone.
+
+Give the copies names that Ripple chose. LLVM's input list has no quoting. It skips a name that starts with `#`, trims spaces, splits at a newline, and takes the text before a comma for a weight.
+
+An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.
+
+These checks cover a process that outlives its test and keeps writing. They do not cover a test that attacks Ripple on purpose. Such a test runs as the same user. It can find the session directory, forge the runner's mark or record, and change the copies, so it can hide its own coverage.
+
+Rejected alternatives:
+
+- `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
+- Links that lead LLVM to the profiles in the attempt directory save the copy. LLVM then opens each file by name after Ripple's checks, and a surviving process can replace or empty it in between.

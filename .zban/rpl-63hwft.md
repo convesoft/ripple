@@ -2,6 +2,9 @@
 title: Investigate coverage from a workspace library loaded by a non-Rust host
 status: todo
 type: task
+priority: low
+blocked_by:
+  - rpl-ydm5vs
 related:
   - rpl-14tydt
   - rpl-ybj4e8
@@ -10,7 +13,7 @@ created_at: 2026-12-25T10:48:12Z
 
 A test can start a host other than Rust, such as Node, that loads a workspace library built as a `cdylib`. Ripple has no evidence that the library's hits reach the test that loaded it. This issue produces that evidence and a recommendation. It changes no production code and no Mara item.
 
-Mara is the evidence for the need. Its `mara::hosts` suite has 10 tests with 244 to 279 s of summed test time on x64. They run the engine inside Node through the Node-API addon `mara-node`, which is `cdylib` only. Coverage does not see that code, so a path rule in Mara's `Cargo.toml` selects all 10 tests for any edit to the engine or CLI sources. With coverage of the addon, the `library_*` tests would be selected only when they reached the edited code. Mara tracks its side in `mara-ryb5rz`, a draft that waits for a Ripple release. The maintainer asked for this issue on 2026-12-25.
+Mara prompted this issue. Its `mara::hosts` suite has 10 tests that run the engine inside Node through the Node-API addon `mara-node`, which is `cdylib` only. Coverage does not see that code, so a path rule in Mara's `Cargo.toml` selects all 10 tests for any edit to the engine or CLI sources. Coverage of the addon could narrow at most `library_timing`, 5 s of 244 s on x64, and that is not established. The other `library_*` tests also load a browser package, end daemons with `SIGKILL`, or never load the addon. The Mara thread recommends cancelling Mara's issue `mara-ryb5rz`.
 
 See [REQ-INSTRUMENTATION, REQ-ATTRIBUTION, ADR-BUILD-IDS, RISK-LOST-CHILD](../docs/collection.mara.md), [RISK-INDIRECT-INPUTS](../docs/selection.mara.md).
 
@@ -39,3 +42,7 @@ Use a disposable project with a `cdylib`-only package that Node loads from a tes
 - [ ] Record the evidence here. Recommend whether the feature issue can proceed and what it must build, report, and test. Name the changes it would need in REQ-INSTRUMENTATION and REQ-ATTRIBUTION.
 
 WebAssembly loaded by a browser is out of scope. RISK-INDIRECT-INPUTS keeps it on explicit rules.
+
+## Status
+
+The maintainer decided on 2026-12-25 (rpl-ydm5vs) to keep the feature rpl-8a2nde on its merit for any workspace. Mara's small gain lowers the priority, so this has low priority and does not run ahead of first-release work. It is proposal 14 in [ADR-CANDIDATES](../docs/product.mara.md), "Investigate later".

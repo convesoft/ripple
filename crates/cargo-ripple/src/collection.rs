@@ -11,7 +11,9 @@ pub mod runner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -95,7 +97,7 @@ pub fn collect(
         return Err(CollectError::Mismatch(Box::new(mismatch)));
     }
 
-    let coverage = mapper.map(plan.suite(), &attempts.profiles)?;
+    let coverage = mapper.map(plan.suite(), &session, &attempts.profiles)?;
     let mut tests: BTreeMap<_, _> = results
         .into_iter()
         .map(|(test, result)| {
@@ -116,6 +118,12 @@ pub fn collect(
         status: Some(status),
         tests,
     })
+}
+
+/// Reaches the open file itself, whatever its old path names now. A child process can use it as
+/// its working directory.
+fn descriptor_path(file: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
 }
 
 /// Planned test binaries that this build did not produce.

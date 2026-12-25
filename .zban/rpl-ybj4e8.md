@@ -1,10 +1,7 @@
 ---
 title: Investigate coverage from forcibly terminated children
-status: draft
+status: todo
 type: task
-priority: deferred
-tags:
-  - deferred
 blocked_by:
   - rpl-v91569
 discovered_from: rpl-2p5mw3
@@ -20,6 +17,8 @@ See [ADR-CANDIDATES](../docs/product.mara.md), [RISK-LOST-CHILD](../docs/collect
 
 ## Added on 2026-12-25
 
-The maintainer said on 2026-12-25, in a Mara thread, that Mara's signal tests are to be fixed in Ripple. This issue is still a deferred draft. rpl-v91569 puts its priority to the maintainer. Nobody changed the priority, status, or tags here.
+The maintainer said on 2026-12-25, in a Mara thread, that Mara's signal tests are to be fixed in Ripple. The maintainer then agreed in rpl-v91569 to move this issue to `todo` with normal priority and to drop its `deferred` tag. It stays outside the first release. Proposal 5 in ADR-CANDIDATES and RISK-LOST-CHILD stay as written until this issue reports.
 
-rpl-63hwft checks whether a Vitest worker that loads a `cdylib` in Node exits normally and writes a profile. If it is killed first, add that worker as a case to compare here.
+Mara has two kinds of test that depend on this. Eight tests end `mara` by a signal and are selected by a name rule. The host test `library_daemon` ends daemons with `SIGKILL`, so its processes write no profile.
+
+rpl-63hwft is a draft that would check whether a Vitest worker that loads a `cdylib` in Node exits normally and writes a profile. If it runs and the worker is killed first, add that worker as a case to compare here.

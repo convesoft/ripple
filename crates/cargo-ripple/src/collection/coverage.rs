@@ -1,20 +1,23 @@
 //! Maps LLVM profiles to the Rust items and programs that one attempt ran.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Write as _};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 
 use object::{Object as _, ReadCache};
+use rustix::fs::{Mode, OFlags, openat};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use tempfile::TempDir;
 
-use super::AttemptId;
-use super::runner::Profiles;
+use super::runner::{Profiles, Session};
+use super::{AttemptId, descriptor_path};
 use crate::build::{ArtifactId, BuildOutput};
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
@@ -45,7 +48,7 @@ pub enum AttemptCoverage {
     Incomplete { known: Coverage, reason: String },
     /// The attempt ran and left no profile.
     Missing,
-    /// LLVM could not read the profiles.
+    /// The attempt left profiles, and none of them was usable.
     Unusable(String),
 }
 
@@ -95,6 +98,138 @@ struct ExportFunction {
 struct Region(usize, usize, usize, usize, u64, usize, IgnoredAny, u64);
 
 const CODE_REGION: u64 = 0;
+
+/// A private copy of the profiles that one attempt left. LLVM's tools work in its directory.
+///
+/// A process that outlives its test can change the attempt directory at any time. Nothing reads
+/// that directory after this copy, so every check and every use see the same bytes. The directory
+/// is new and holds only names that Ripple chose.
+struct Snapshot {
+    directory: TempDir,
+    /// The original names of the copied profiles. None of them is empty.
+    profiles: Vec<OsString>,
+    /// Why hits are lost, if the file system can tell.
+    lost: Option<String>,
+}
+
+const MERGED: &str = "merged.profdata";
+
+/// The copy of a profile, by its position.
+///
+/// LLVM's input list has no quoting. It skips a line that starts with `#`, trims spaces, and takes
+/// the text before a comma for a weight. A test can choose any name for a profile.
+fn raw_name(index: usize) -> String {
+    format!("{index}.profraw")
+}
+
+impl Snapshot {
+    /// Fails only if Ripple cannot list the attempt directory or write the copy.
+    // @mara implements REQ-PROFILE-RECOVERY
+    // @mara implements ADR-PROFILE-CHECKS
+    fn take(session: &Session, attempt: &File) -> io::Result<Self> {
+        // Another directory in this place is not Ripple's to change.
+        let owner = if Session::created(attempt) {
+            Some(attempt.metadata()?.uid())
+        } else {
+            None
+        };
+        let mut snapshot = Self {
+            directory: tempfile::tempdir_in(session.directory())?,
+            profiles: Vec::new(),
+            lost: None,
+        };
+        for entry in fs::read_dir(descriptor_path(attempt))? {
+            let name = entry?.file_name();
+            // `Path::extension` finds none in a file named `.profraw`.
+            if !name.as_encoded_bytes().ends_with(b".profraw") {
+                continue;
+            }
+            match open_profile(attempt, &name, owner) {
+                Ok(mut profile) => {
+                    let copy = snapshot
+                        .directory
+                        .path()
+                        .join(raw_name(snapshot.profiles.len()));
+                    // An empty or partial copy is written again or removed with the directory.
+                    match copy_profile(&mut profile, &mut File::create(copy)?)? {
+                        Ok(0) => snapshot.lost = Some("a process left an empty profile".to_owned()),
+                        Ok(_) => snapshot.profiles.push(name),
+                        Err(error) => snapshot.lost = Some(unreadable(&error)),
+                    }
+                }
+                Err(error) => snapshot.lost = Some(unreadable(&error)),
+            }
+        }
+        if owner.is_none() {
+            snapshot.lost = Some("the directory for its profiles was replaced".to_owned());
+        }
+        Ok(snapshot)
+    }
+
+    fn command(&self, tool: &Path) -> Command {
+        let mut command = Command::new(tool);
+        command.current_dir(self.directory.path());
+        command
+    }
+}
+
+fn unreadable(error: &io::Error) -> String {
+    format!("a profile is unreadable: {error}")
+}
+
+/// Returns the number of bytes copied. A profile that cannot be read costs its own hits, so that
+/// error is the inner one. A copy that cannot be written stops the collection.
+fn copy_profile(
+    profile: &mut impl Read,
+    copy: &mut impl Write,
+) -> io::Result<Result<u64, io::Error>> {
+    let mut buffer = vec![0; 1 << 16];
+    let mut copied = 0;
+    loop {
+        match profile.read(&mut buffer) {
+            Ok(0) => return Ok(Ok(copied)),
+            Ok(count) => {
+                copy.write_all(&buffer[..count])?;
+                copied += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+}
+
+/// A child with a restrictive umask leaves a profile without read permission. Only a regular
+/// file of `owner` with a single name belongs to Ripple. A link can lead to a user's file.
+///
+/// The file can be replaced at any time. One descriptor therefore serves for the checks, the
+/// change, and the read. `O_PATH` opens a file without read permission.
+// @mara implements REQ-PROFILE-RECOVERY
+// @mara implements ADR-PROFILE-CHECKS
+fn open_profile(directory: &File, name: &OsStr, owner: Option<u32>) -> io::Result<File> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = File::from(openat(directory, name, flags, Mode::empty())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    // A second name can lead to the profile of another attempt, which holds hits of another test.
+    if metadata.nlink() != 1 {
+        return Err(io::Error::other("the file has another name"));
+    }
+    let path = descriptor_path(&file);
+    match File::open(&path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if owner != Some(metadata.uid()) {
+                return Err(error);
+            }
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(permissions.mode() | 0o400);
+            fs::set_permissions(&path, permissions)?;
+            File::open(&path)
+        }
+        opened => opened,
+    }
+}
 
 impl Export {
     /// A test can replace itself with the same binary running a different test.
@@ -166,6 +301,7 @@ impl Mapper {
     pub fn map(
         &self,
         suite: &TestSuite,
+        session: &Session,
         attempts: &BTreeMap<AttemptId, Profiles>,
     ) -> io::Result<BTreeMap<AttemptId, AttemptCoverage>> {
         let queue = Mutex::new(attempts.iter());
@@ -179,7 +315,7 @@ impl Mapper {
                 let test = &attempt.test;
                 let target = &suite.binaries()[&test.binary].name;
                 let function = format!("{}::{}", target.replace('-', "_"), test.name);
-                let coverage = self.attempt(&test.binary, &function, profiles)?;
+                let coverage = self.attempt(session, &test.binary, &function, profiles)?;
                 mapped.push((attempt.clone(), coverage));
             }
         };
@@ -198,43 +334,43 @@ impl Mapper {
     }
 
     // @mara implements REQ-ATTRIBUTION
+    // @mara implements REQ-PROFILE-RECOVERY
     fn attempt(
         &self,
+        session: &Session,
         binary: &TestBinaryId,
         function: &str,
         attempt: &Profiles,
     ) -> io::Result<AttemptCoverage> {
-        let directory = &attempt.directory;
-        let mut profiles = Vec::new();
-        let mut empty = false;
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            if Path::new(&entry.file_name()).extension() == Some("profraw".as_ref()) {
-                empty |= entry.metadata()?.len() == 0;
-                profiles.push(entry.file_name());
+        let directory = match session.open(attempt) {
+            Ok(directory) => directory,
+            Err(error) => {
+                let reason = format!("the directory for its profiles is unusable: {error}");
+                return Ok(AttemptCoverage::Unusable(reason));
             }
+        };
+        let mut snapshot = Snapshot::take(session, &directory)?;
+        let mut lost = match (snapshot.lost.take(), snapshot.profiles.is_empty()) {
+            (None, true) => return Ok(AttemptCoverage::Missing),
+            (Some(reason), true) => return Ok(AttemptCoverage::Unusable(reason)),
+            (lost, false) => lost,
+        };
+        let all: Vec<_> = (0..snapshot.profiles.len()).map(raw_name).collect();
+        let mut merged = self.merge(&snapshot, &all, MERGED)?;
+        if !merged.status.success() {
+            // One bad profile fails the merge of all of them.
+            let (usable, reason) = self.convert_each(&snapshot)?;
+            if usable.is_empty() {
+                return Ok(unusable(&merged));
+            }
+            // LLVM can also reject the combination of profiles that it accepts alone.
+            lost = Some(reason.unwrap_or_else(|| stderr(&merged)));
+            merged = self.merge(&snapshot, &usable, MERGED)?;
         }
-        if profiles.is_empty() {
-            return Ok(AttemptCoverage::Missing);
-        }
-        // A test can start more children than one command line can name.
-        let mut list = fs::File::create(directory.join("profiles"))?;
-        for profile in &profiles {
-            writeln!(list, "{}", profile.display())?;
-        }
-        let run = |command: &mut Command| command.current_dir(directory).output();
-        let merged = run(Command::new(&self.profdata).args([
-            "merge",
-            "--sparse",
-            "--input-files=profiles",
-            "-o",
-            "merged.profdata",
-        ]))?;
         if !merged.status.success() {
             return Ok(unusable(&merged));
         }
-        let shown =
-            run(Command::new(&self.profdata).args(["show", "--binary-ids", "merged.profdata"]))?;
+        let shown = self.binary_ids(&snapshot, MERGED)?;
         if !shown.status.success() {
             return Ok(unusable(&shown));
         }
@@ -251,18 +387,19 @@ impl Mapper {
         };
         let mut missed_test = false;
         if !objects.is_empty() {
-            let mut export = Command::new(&self.cov);
+            let mut export = snapshot.command(&self.cov);
             // The filter drops the per-file summaries. The functions stay.
             export.args([
                 "export",
                 "--format=text",
                 "--ignore-filename-regex=.",
-                "--instr-profile=merged.profdata",
+                "--instr-profile",
             ]);
+            export.arg(MERGED);
             for object in &objects {
                 export.arg("--object").arg(&object.path);
             }
-            let exported = run(&mut export)?;
+            let exported = export.output()?;
             if !exported.status.success() {
                 return Ok(unusable(&exported));
             }
@@ -272,11 +409,11 @@ impl Mapper {
         }
 
         let known: BTreeSet<_> = self.objects.iter().map(|object| &object.build_id).collect();
-        let reason = if ids.iter().any(|id| !known.contains(id)) {
+        let reason = if let Some(lost) = lost {
+            lost
+        } else if ids.iter().any(|id| !known.contains(id)) {
             "a program outside the instrumented build also wrote a profile".to_owned()
-        } else if empty {
-            "a process left an empty profile".to_owned()
-        } else if !self.has_test_profile(binary, attempt, &profiles, &objects)? {
+        } else if !self.has_test_profile(&snapshot, binary, attempt.test_pid, &objects)? {
             "the test process left no profile".to_owned()
         } else if missed_test {
             format!("the profile contains a zero count for test function {function}")
@@ -289,30 +426,69 @@ impl Mapper {
         })
     }
 
+    fn merge(&self, snapshot: &Snapshot, inputs: &[String], to: &str) -> io::Result<Output> {
+        // A test can start more children than one command line can name.
+        let list = "inputs";
+        fs::write(snapshot.directory.path().join(list), inputs.join("\n"))?;
+        snapshot
+            .command(&self.profdata)
+            .args(["merge", "--sparse", "--input-files", list, "-o", to])
+            .output()
+    }
+
+    fn binary_ids(&self, snapshot: &Snapshot, profile: &str) -> io::Result<Output> {
+        snapshot
+            .command(&self.profdata)
+            .args(["show", "--binary-ids", profile])
+            .output()
+    }
+
+    /// Convert each profile alone after a failed merge. Returns the converted files and why a
+    /// profile was dropped.
+    // @mara implements ADR-PROFILE-CHECKS
+    fn convert_each(&self, snapshot: &Snapshot) -> io::Result<(Vec<String>, Option<String>)> {
+        let mut usable = Vec::new();
+        let mut bad = None;
+        for (index, profile) in snapshot.profiles.iter().enumerate() {
+            let converted = format!("{index}.profdata");
+            let output = self.merge(snapshot, &[raw_name(index)], &converted)?;
+            if output.status.success() {
+                usable.push(converted);
+            } else {
+                bad.get_or_insert_with(|| {
+                    format!("LLVM could not read {profile:?}: {}", stderr(&output))
+                });
+            }
+        }
+        Ok((usable, bad))
+    }
+
     /// A child can run the same binary. A test can also replace itself with another
     /// program. Both the PID and the build ID must identify the same profile.
     fn has_test_profile(
         &self,
+        snapshot: &Snapshot,
         binary: &TestBinaryId,
-        attempt: &Profiles,
-        profiles: &[OsString],
+        test_pid: u32,
         objects: &[&Object],
     ) -> io::Result<bool> {
         let test = ArtifactId::Test(binary.clone());
         let Some(object) = objects.iter().find(|o| o.program.as_ref() == Some(&test)) else {
             return Ok(false);
         };
-        let prefix = format!("{}-", attempt.test_pid);
+        let prefix = format!("{}-", test_pid);
         let from_test = |file: &OsString| file.as_encoded_bytes().starts_with(prefix.as_bytes());
         // If only one PID wrote profiles, the merged build IDs already prove the match.
-        if profiles.iter().all(from_test) {
+        if snapshot.profiles.iter().all(from_test) {
             return Ok(true);
         }
-        for file in profiles.iter().filter(|file| from_test(file)) {
-            let shown = Command::new(&self.profdata)
-                .args(["show", "--binary-ids"])
-                .arg(attempt.directory.join(file))
-                .output()?;
+        for (index, _) in snapshot
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| from_test(file))
+        {
+            let shown = self.binary_ids(snapshot, &raw_name(index))?;
             if shown.status.success()
                 && binary_ids(&String::from_utf8_lossy(&shown.stdout)).contains(&object.build_id)
             {
@@ -359,7 +535,11 @@ impl Mapper {
 }
 
 fn unusable(output: &Output) -> AttemptCoverage {
-    AttemptCoverage::Unusable(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    AttemptCoverage::Unusable(stderr(output))
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
 
 /// The lines after the heading, each a hexadecimal build ID.
@@ -374,7 +554,7 @@ fn binary_ids(text: &str) -> BTreeSet<String> {
 
 fn build_id(path: &Path) -> io::Result<String> {
     let error = |reason: String| io::Error::other(format!("{}: {reason}", path.display()));
-    let cache = ReadCache::new(fs::File::open(path)?);
+    let cache = ReadCache::new(File::open(path)?);
     let file = object::File::parse(&cache).map_err(|e| error(e.to_string()))?;
     let id = file.build_id().map_err(|e| error(e.to_string()))?;
     let id = id.ok_or_else(|| {
@@ -416,5 +596,88 @@ impl Source {
         };
         let start = offset(start);
         start..offset(end).max(start + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    use super::*;
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("failed"))
+        }
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // @mara verifies REQ-PROFILE-RECOVERY
+    #[test]
+    fn only_a_copy_that_cannot_be_written_stops_the_collection() {
+        let mut copy = Vec::new();
+        // The profile fails after its first bytes. What was copied is not a profile.
+        let lost = copy_profile(&mut b"start".chain(Failing), &mut copy).unwrap();
+        assert_eq!(lost.unwrap_err().to_string(), "failed");
+        assert_eq!(
+            copy_profile(&mut &b"whole"[..], &mut copy)
+                .unwrap()
+                .unwrap(),
+            5
+        );
+        assert_eq!(copy_profile(&mut &b""[..], &mut copy).unwrap().unwrap(), 0);
+        assert!(copy_profile(&mut &b"whole"[..], &mut Failing).is_err());
+    }
+
+    // @mara verifies ADR-PROFILE-CHECKS
+    #[test]
+    fn a_profile_replaced_during_the_check_leaves_the_new_target_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let [private, staged, other] =
+            ["private", "staged", "other"].map(|name| scratch.path().join(name));
+        let unreadable = || fs::Permissions::from_mode(0o0);
+        fs::write(&private, "private").unwrap();
+        fs::set_permissions(&private, unreadable()).unwrap();
+        fs::create_dir(&staged).unwrap();
+        let directory = File::open(&staged).unwrap();
+        let owner = Some(directory.metadata().unwrap().uid());
+        let profile = staged.join("child.profraw");
+        let owned = File::create(&profile).unwrap();
+        symlink(&private, &other).unwrap();
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Stands in for a child that outlives its test.
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    renameat_with(CWD, &other, CWD, &profile, RenameFlags::EXCHANGE).unwrap();
+                }
+            });
+            for _ in 0..20_000 {
+                owned.set_permissions(unreadable()).unwrap();
+                // Which of the two files it finds is up to the race.
+                let _ = open_profile(&directory, "child.profraw".as_ref(), owner);
+                if private.metadata().unwrap().permissions().mode() & 0o777 != 0 {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let mode = private.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0);
     }
 }
