@@ -49,10 +49,33 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --bin mara
           scripts/build-souffle.sh
           install -Dt "$RUNNER_TEMP/mara-bin" target/debug/mara target/souffle-2.5/souffle
-      - name: Check Ripple
+
+      # The pins and the Mara revision name every grammar file, so an entry under this key holds
+      # exactly those files. `mara code add` downloads only what the cache lacks.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: grammars
+        with:
+          path: ~/.cache/mara
+          key: mara-grammars-${{ env.MARA_REV }}-${{ hashFiles('.mara/config.toml') }}
+      - name: Add the pinned grammar
         env:
           MARA: ${{ runner.temp }}/mara-bin/mara
         run: |
+          # The servers sometimes answer 503.
+          for delay in 5 20 60; do
+            if "$MARA" code add rust; then break; fi
+            echo "mara code add rust failed; trying again in $delay s" >&2
+            sleep "$delay"
+          done
           "$MARA" code add rust
           git diff --exit-code -- .mara
-          pnpm run checks
+      # Saved before the checks, so a failing check does not cost the next run its grammar.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.grammars.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/mara
+          key: ${{ steps.grammars.outputs.cache-primary-key }}
+      - name: Check Ripple
+        env:
+          MARA: ${{ runner.temp }}/mara-bin/mara
+        run: pnpm run checks
