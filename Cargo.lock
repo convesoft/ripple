@@ -60,6 +60,7 @@ dependencies = [
  "quote",
  "rusqlite",
  "rustc-demangle",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -7,12 +7,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
+use cargo_ripple::baseline::{Gap, Gaps, TestCoverage};
 use cargo_ripple::build::{ArtifactId, BuildConfig, BuildOptions, BuildOutput};
 use cargo_ripple::collection::{
     AttemptCoverage, AttemptId, CollectError, Collection, Coverage, RunMismatch, collect,
 };
 use cargo_ripple::items::changes::SourceChanges;
 use cargo_ripple::items::rust::RustSource;
+use cargo_ripple::items::workspace::WorkspaceSnapshot;
 use cargo_ripple::items::{ItemId, SourcePath};
 use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
 
@@ -198,7 +200,7 @@ fn program_workspace() -> Project {
     project.write("ws/app/src/main.rs", PROGRAM);
     project.write(
         "ws/app/tests/calls.rs",
-        r#"use std::os::unix::process::CommandExt;
+        r##"use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -314,6 +316,197 @@ fn garbled_profile() {
     add_profile("garbled");
 }
 
+/// Every profile that this process ID wrote. The program and its library write one each.
+fn profiles(pid: u32) -> Vec<PathBuf> {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let found: Vec<_> = std::fs::read_dir(pattern.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name().unwrap().to_str().unwrap().starts_with(&format!("{pid}-"))
+        })
+        .collect();
+    assert!(!found.is_empty());
+    found
+}
+
+/// Leave what a child leaves if it dies while it writes its profiles.
+fn start_truncated(action: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_app")).arg(action).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    for path in profiles(child.id()) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    }
+}
+
+#[test]
+fn restrictive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut child = Command::new("sh")
+        .args(["-c", "umask 0777; exec \"$0\" read", env!("CARGO_BIN_EXE_app")])
+        .spawn()
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    for path in profiles(child.id()) {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0);
+    }
+}
+
+#[test]
+fn mixed_children() {
+    start_truncated("read");
+    start(env!("CARGO_BIN_EXE_app"), "rename");
+}
+
+#[test]
+fn failing_with_truncated_child() {
+    mixed_children();
+    panic!("the test itself fails");
+}
+
+#[test]
+fn only_truncated() {
+    start_truncated("read");
+    replaced();
+}
+
+#[test]
+fn only_empty() {
+    add_profile("");
+    replaced();
+}
+
+#[test]
+fn symbolic_link() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::os::unix::fs::symlink(
+        scratch.join("symbolic"),
+        pattern.with_file_name("link.profraw"),
+    )
+    .unwrap();
+    for name in ["profiles", "merged.profdata"] {
+        let link = pattern.with_file_name(name);
+        std::os::unix::fs::symlink(scratch.join("notes"), link).unwrap();
+    }
+}
+
+#[test]
+fn hard_link() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::hard_link(scratch.join("hard"), pattern.with_file_name("link.profraw")).unwrap();
+}
+
+/// The profile of this process follows the link too.
+#[test]
+fn replaced_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let moved = PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("moved");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, directory).unwrap();
+    let private = moved.join("private.profraw");
+    std::fs::write(&private, "private").unwrap();
+    std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o0)).unwrap();
+}
+
+/// Moves the profiles of the child away. This process then writes into a new directory.
+#[test]
+fn renamed_directory() {
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, directory.with_file_name("renamed.json")).unwrap();
+}
+
+/// Removes the profiles of the child. This process then writes into a new directory, which the
+/// file system can give the same inode number.
+#[test]
+fn removed_directory() {
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::remove_dir_all(pattern.parent().unwrap()).unwrap();
+}
+
+/// Other users cannot reach the profiles or Ripple's copies of them.
+#[test]
+fn private_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let session = pattern.ancestors().nth(3).unwrap();
+    assert!(session.join("settings.json").exists());
+    assert_eq!(session.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+/// Another directory takes the place of this attempt's. This process then writes into it.
+#[test]
+fn exchanged_directory() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, scratch.join("original")).unwrap();
+    std::fs::rename(scratch.join("other"), directory).unwrap();
+}
+
+#[test]
+fn stray_entries() {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let beside = |name: &str| pattern.parent().unwrap().with_file_name(name);
+    std::fs::write(beside("text.json"), "not a record").unwrap();
+    std::os::unix::fs::symlink("missing", beside("link.json")).unwrap();
+    assert!(Command::new("mkfifo").arg(beside("pipe.json")).status().unwrap().success());
+}
+
+/// The parent's profile is intact. Those of the child are cut short. `late` holds complete ones.
+#[test]
+fn late_child() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_app")).arg("read").spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    let late = PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("late");
+    std::fs::create_dir(&late).unwrap();
+    for path in profiles(child.id()) {
+        std::fs::copy(&path, late.join(path.file_name().unwrap())).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    }
+}
+
+/// Start a child whose profiles have this text before their usual names.
+fn start_with_prefix(prefix: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let name = [prefix, b"%p-%m.profraw"].concat();
+    let pattern = pattern.with_file_name(std::ffi::OsStr::from_bytes(&name));
+    let status = Command::new(env!("CARGO_BIN_EXE_app"))
+        .arg("read")
+        .env("LLVM_PROFILE_FILE", pattern)
+        .status();
+    assert!(status.unwrap().success());
+}
+
+macro_rules! prefixes {
+    ($($name:ident: $prefix:expr;)*) => {
+        $(#[test] fn $name() { start_with_prefix($prefix); })*
+    };
+}
+prefixes! {
+    name_comment: b"#";
+    name_spaces: b" \t";
+    name_newline: b"first\n#second";
+    name_weight: b"1,";
+    name_option: b"--";
+    name_bytes: b"\xff";
+}
+
+#[test]
+fn name_extension_only() {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::write(pattern.with_file_name(".profraw"), "").unwrap();
+}
+
 #[test]
 fn outdated_program() {
     start(PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("outdated"), "read");
@@ -331,7 +524,7 @@ fn environment() {
     generated();
     assert_eq!(std::env::var_os("RUSTC_WRAPPER"), std::env::var_os("EXPECTED_WRAPPER"));
 }
-"#,
+"##,
     );
     project
 }
@@ -481,12 +674,9 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         [built.root.join(CALLS)].into()
     );
 
-    assert!(matches!(
-        attempts("garbled_profile"),
-        [AttemptCoverage::Unusable(reason)] if !reason.is_empty()
-    ));
     for (name, cause) in [
         ("empty_profile", "empty profile"),
+        ("garbled_profile", "could not read"),
         ("outdated_program", "outside the instrumented build"),
     ] {
         let [AttemptCoverage::Incomplete { known, reason }] = attempts(name) else {
@@ -539,6 +729,321 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         .unwrap()
         .any(|entry| entry.unwrap().path().extension() == Some("profraw".as_ref()));
     assert!(!stray, "a listing wrote a profile into the source tree");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn an_unusable_profile_costs_only_its_own_hits() {
+    let project = program_workspace();
+    project.write("notes", "the user's");
+    let private = ["symbolic", "hard"].map(|name| project.base.join(name));
+    for path in &private {
+        fs::write(path, "private").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
+    }
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let failing = test("calls", "failing_with_truncated_child");
+    let names = [
+        "hard_link",
+        "mixed_children",
+        "only_empty",
+        "only_truncated",
+        "replaced",
+        "replaced_directory",
+        "restrictive_umask",
+        "symbolic_link",
+    ];
+    let mut tests = names.map(|name| test("calls", name)).to_vec();
+    tests.push(failing.clone());
+    let collection = built
+        .collect(&nextest, &tests, &["--no-fail-fast"])
+        .unwrap();
+
+    // A lost profile neither hides a failure nor causes one.
+    assert_eq!(collection.status.unwrap().code(), Some(100));
+    for (test, result) in &collection.tests {
+        assert_eq!(result.passed, *test != failing, "{test}");
+    }
+    let snapshot = WorkspaceSnapshot::capture(&built.root, None).unwrap();
+    let outcome = |name: &str| {
+        let [attempt] = &collection.tests[&test("calls", name)].attempts[..] else {
+            panic!("one attempt")
+        };
+        let stored = TestCoverage::of(std::slice::from_ref(attempt), &snapshot);
+        (attempt, stored)
+    };
+
+    // Ripple can read the whole profile again, so nothing is lost.
+    let (attempt, stored) = outcome("restrictive_umask");
+    let coverage = recorded(attempt);
+    assert!(coverage.items.contains(&item(MAIN, "read")));
+    assert!(coverage.items.contains(&item(CALLS, "restrictive_umask")));
+    assert!(coverage.programs.contains(&app()));
+    assert!(matches!(stored, TestCoverage::Complete(_)), "{stored:?}");
+
+    for (name, cause) in [
+        ("mixed_children", "could not read"),
+        ("failing_with_truncated_child", "could not read"),
+        ("symbolic_link", "not a regular file"),
+        ("hard_link", "another name"),
+    ] {
+        let (attempt, stored) = outcome(name);
+        let AttemptCoverage::Incomplete { known, reason } = attempt else {
+            panic!("{name}: {attempt:?}")
+        };
+        assert!(reason.contains(cause), "{name}: {reason}");
+        assert!(known.items.contains(&item(CALLS, name)));
+        if name.ends_with("_link") {
+            continue;
+        }
+        // The hits of the intact child survive. Those of the truncated one do not.
+        assert!(known.items.contains(&item(MAIN, "rename")));
+        assert!(!known.items.contains(&item(MAIN, "read")));
+        let TestCoverage::Incomplete { known, gaps } = stored else {
+            panic!("{name}: {stored:?}")
+        };
+        assert_eq!(gaps, Gaps::new([Gap::LostHits]).unwrap());
+        assert!(known.items.contains_key(&item(MAIN, "rename")));
+    }
+    let moved = project.base.join("moved/private.profraw");
+    for path in private.iter().chain([&moved]) {
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0, "{} changed", path.display());
+    }
+    let notes = fs::read_to_string(project.base.join("notes")).unwrap();
+    assert_eq!(notes, "the user's");
+
+    for (name, gap) in [
+        ("only_empty", Gap::UnusableProfile),
+        ("only_truncated", Gap::UnusableProfile),
+        ("replaced_directory", Gap::UnusableProfile),
+        ("replaced", Gap::NoProfile),
+    ] {
+        let (attempt, stored) = outcome(name);
+        let unusable = matches!(attempt, AttemptCoverage::Unusable(reason) if !reason.is_empty());
+        assert_eq!(unusable, gap == Gap::UnusableProfile, "{name}: {attempt:?}");
+        let gaps = Gaps::new([gap]).unwrap();
+        assert_eq!(stored, TestCoverage::Missing { gaps }, "{name}");
+    }
+
+    // A test without a result is an error, unlike a test without coverage.
+    let skipped = test("calls", "mixed_children");
+    let plan = [failing.clone(), skipped.clone()];
+    let args = ["--test-threads", "1", "--fail-fast"];
+    let (stopped, _) = mismatch(built.collect(&nextest, &plan, &args));
+    assert_eq!(stopped.missing, set(&[skipped]));
+    assert_eq!(stopped.results, BTreeMap::from([(failing, false)]));
+}
+
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies REQ-PROFILE-RECOVERY
+#[test]
+fn an_entry_that_is_no_record_neither_stops_collection_nor_hides_lost_hits() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let tests = ["renamed_directory", "stray_entries"].map(|name| test("calls", name));
+    let collection = built.collect(&nextest, &tests, &[]).unwrap();
+    assert!(collection.tests.values().all(|result| result.passed));
+    let [renamed, stray] = tests
+        .each_ref()
+        .map(|test| &collection.tests[test].attempts);
+    recorded(&stray[0]);
+    let [AttemptCoverage::Incomplete { known, reason }] = &renamed[..] else {
+        panic!("{renamed:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "renamed_directory")));
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_new_directory_for_a_removed_one_leaves_the_attempt_incomplete() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let tests = ["removed_directory", "private_session"].map(|name| test("calls", name));
+    let collection = built.collect(&nextest, &tests, &[]).unwrap();
+    assert!(collection.tests.values().all(|result| result.passed));
+    let [removed, private] = tests
+        .each_ref()
+        .map(|test| &collection.tests[test].attempts);
+    recorded(&private[0]);
+    let [AttemptCoverage::Incomplete { known, reason }] = &removed[..] else {
+        panic!("{removed:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "removed_directory")));
+    assert!(!known.items.contains(&item(MAIN, "read")));
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn the_name_of_a_profile_cannot_hide_its_hits() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let names = [
+        "name_bytes",
+        "name_comment",
+        "name_newline",
+        "name_option",
+        "name_spaces",
+        "name_weight",
+    ];
+    let mut tests = names.map(|name| test("calls", name)).to_vec();
+    let bare = test("calls", "name_extension_only");
+    tests.push(bare.clone());
+    let mut collection = built.collect(&nextest, &tests, &[]).unwrap();
+    let bare = collection.tests.remove(&bare).unwrap().attempts;
+    let wrong: Vec<_> = collection
+        .tests
+        .iter()
+        .filter(|(_, result)| {
+            !matches!(&result.attempts[..], [AttemptCoverage::Recorded(coverage)]
+                if coverage.items.contains(&item(MAIN, "read")))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let [AttemptCoverage::Incomplete { reason, .. }] = &bare[..] else {
+        panic!("{bare:?}")
+    };
+    assert!(reason.contains("empty profile"), "{reason}");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_directory_in_the_place_of_an_attempts_keeps_its_permissions() {
+    let project = program_workspace();
+    project.write("other/other.profraw", "private");
+    // Shows the permissions even after collection has removed the file.
+    let private = fs::File::open(project.base.join("other/other.profraw")).unwrap();
+    private
+        .set_permissions(fs::Permissions::from_mode(0o0))
+        .unwrap();
+    let built = project.build(&["--test", "calls"]);
+    let exchanged = test("calls", "exchanged_directory");
+    let nextest = built.nextest(&["--test", "calls"]);
+    let collection = built
+        .collect(&nextest, std::slice::from_ref(&exchanged), &[])
+        .unwrap();
+    let mode = private.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0);
+    let attempts = &collection.tests[&exchanged].attempts;
+    let [AttemptCoverage::Incomplete { reason, .. }] = &attempts[..] else {
+        panic!("{attempts:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+}
+
+/// Collect one test while a process that outlived it still changes its profiles.
+///
+/// Discovery names a toolchain whose `llvm-profdata` runs `change` once, right before its first
+/// call or right after its first failure. All the work is still done by the real tools. `change`
+/// starts in the attempt directory. `$pid` is the process ID of the test, `$scratch` its `SCRATCH`.
+fn collect_during(name: &str, before: bool, change: &str) -> AttemptCoverage {
+    let mut project = program_workspace();
+    let cargo = project.environment[&OsString::from("CARGO")].clone();
+    let listing = project.script(
+        "cargo-list",
+        r#"#!/bin/sh
+if [ "$1 $2" = "nextest list" ]; then
+    "$REAL_CARGO" "$@" > "$SCRATCH/listing" || exit
+    tools=$(sed -n 's|.*"libdir":{[^}]*"path":"\([^"]*\)/lib"}.*|\1|p' "$SCRATCH/listing")
+    [ -n "$tools" ] || exit 1
+    ln -sfn "$tools" "$SCRATCH/real-tools"
+    exec sed "s|\"$tools/lib\"|\"$SCRATCH/tools/lib\"|g" "$SCRATCH/listing"
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    );
+    project.environment.insert("REAL_CARGO".into(), cargo);
+    project.environment.insert("CARGO".into(), listing.into());
+    let base = project.base.display();
+    project.write(
+        "change",
+        &format!(
+            "set -e\nscratch='{base}'\ncd \"$scratch\"/ws/target/ripple/collect-*/attempts\n\
+             pid=$(sed 's/.*\"test_pid\":\\([0-9]*\\).*/\\1/' *.json)\n\
+             cd */\n{change}\ntouch '{base}/changed'\n"
+        ),
+    );
+    let once = format!("[ -e '{base}/changed' ] || sh '{base}/change' || exit 99");
+    let (first, last) = if before {
+        (once, String::new())
+    } else {
+        (String::new(), format!("[ $status -eq 0 ] || {once}"))
+    };
+    project.script(
+        "tools/bin/llvm-profdata",
+        &format!(
+            "#!/bin/sh\n{first}\n'{base}/real-tools/bin/llvm-profdata' \"$@\"\nstatus=$?\n\
+             {last}\nexit $status\n"
+        ),
+    );
+    project.script(
+        "tools/bin/llvm-cov",
+        &format!("#!/bin/sh\nexec '{base}/real-tools/bin/llvm-cov' \"$@\"\n"),
+    );
+    let built = project.build(&["--test", "calls"]);
+    let test = test("calls", name);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let mut collection = built
+        .collect(&nextest, std::slice::from_ref(&test), &[])
+        .unwrap();
+    assert!(project.base.join("changed").exists(), "nothing changed");
+    let mut attempts = collection.tests.remove(&test).unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    attempts.remove(0)
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_change_before_the_merge_cannot_hide_the_hits_of_a_child() {
+    let missed: Vec<_> = ["ln -sf \"$(ls $pid-* | head -n 1)\"", ": >"]
+        .into_iter()
+        .filter(|replace| {
+            let change = format!(
+                "for file in *; do case $file in $pid-*) ;; *) {replace} \"$file\" ;; esac; done"
+            );
+            let attempt = collect_during("copied", true, &change);
+            !recorded(&attempt).items.contains(&item(MAIN, "read"))
+        })
+        .collect();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn corrupt_profiles_emptied_after_the_failed_merge_stay_unusable() {
+    let change = "for file in *; do : > \"$file\"; done";
+    let attempt = collect_during("only_truncated", false, change);
+    assert!(
+        matches!(attempt, AttemptCoverage::Unusable(_)),
+        "{attempt:?}"
+    );
+}
+
+/// Later hits are lost, but the attempt never counts as complete.
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_profile_completed_after_the_failed_merge_leaves_the_attempt_incomplete() {
+    let attempt = collect_during("late_child", false, "mv \"$scratch\"/late/* .");
+    let AttemptCoverage::Incomplete { known, reason } = &attempt else {
+        panic!("{attempt:?}")
+    };
+    assert!(reason.contains("could not read"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "late_child")));
+    assert!(!known.items.contains(&item(MAIN, "read")));
 }
 
 /// Two test binaries repeat the names `one` and `two`. Only `first` has the failing `broken`.

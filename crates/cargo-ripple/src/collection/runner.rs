@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::symlink;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use target_spec::TargetSpec;
 use tempfile::TempDir;
@@ -22,7 +24,10 @@ use crate::nextest::{Platforms, TestId, TestSuite};
 const LINK_NAME: &str = "ripple-target-runner";
 const SETTINGS_NAME: &str = "settings.json";
 const ATTEMPTS_NAME: &str = "attempts";
-const RECORD_NAME: &str = "attempt.json";
+/// A record lies beside its attempt directory, which can then be lost without hiding the attempt.
+const RECORD_EXTENSION: &str = "json";
+/// The runner leaves this file in the directory it creates. A profile never has this name.
+const MARK_NAME: &str = "ripple";
 /// Nextest sets this for a test and leaves it unset while it lists tests.
 pub(super) const TEST_NAME: &str = "NEXTEST_TEST_NAME";
 
@@ -42,6 +47,8 @@ struct Record {
 /// The private files of one collection. They disappear with this value.
 pub(super) struct Session {
     directory: TempDir,
+    /// Holds every attempt directory. Opened before a test can replace it.
+    attempts: File,
     triples: BTreeSet<String>,
 }
 
@@ -53,14 +60,17 @@ pub(super) struct Attempts {
 
 /// The test and its descendants share a directory. Only the test inherits the runner's PID.
 pub(super) struct Profiles {
-    pub directory: PathBuf,
+    /// The name of the directory. Open it with [`Session::open`].
+    pub directory: OsString,
     pub test_pid: u32,
 }
 
 impl Session {
     pub fn create(config: &BuildConfig, platforms: &Platforms) -> io::Result<Self> {
+        // The profiles and their copies show what the tests ran. Other users have no business here.
         let directory = tempfile::Builder::new()
             .prefix("collect-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(config.scratch_parent())?;
         let path = directory.path();
         if path.as_os_str().as_encoded_bytes().contains(&b'%') {
@@ -70,18 +80,38 @@ impl Session {
                 path.display()
             )));
         }
-        std::fs::create_dir(path.join(ATTEMPTS_NAME))?;
+        let attempts = path.join(ATTEMPTS_NAME);
+        std::fs::create_dir(&attempts)?;
+        let attempts = File::open(attempts)?;
         let settings = serde_json::to_vec(&Vec::from_iter(config.replaced_variables()))?;
         std::fs::write(path.join(SETTINGS_NAME), settings)?;
         symlink(config.ripple(), path.join(LINK_NAME))?;
         Ok(Self {
             triples: triples(platforms),
+            attempts,
             directory,
         })
     }
 
     pub fn directory(&self) -> &Path {
         self.directory.path()
+    }
+
+    /// Open the directory of an attempt. Fails if a test put a link or another file in its place.
+    // @mara implements ADR-PROFILE-CHECKS
+    pub fn open(&self, attempt: &Profiles) -> io::Result<File> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = openat(&self.attempts, &attempt.directory, flags, Mode::empty())?;
+        Ok(directory.into())
+    }
+
+    /// Whether the runner created this directory. If a test moves or removes the original,
+    /// LLVM's runtime creates another one with the same name, which lacks the earlier profiles.
+    /// The file system can give that one the same inode number, so a mark inside tells them apart.
+    // @mara implements ADR-PROFILE-CHECKS
+    pub fn created(directory: &File) -> bool {
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        openat(directory, MARK_NAME, flags, Mode::empty()).is_ok()
     }
 
     pub fn nextest_args(&self) -> impl Iterator<Item = String> {
@@ -99,15 +129,18 @@ impl Session {
             run_ids: BTreeSet::new(),
             profiles: BTreeMap::new(),
         };
-        for entry in std::fs::read_dir(self.directory.path().join(ATTEMPTS_NAME))? {
-            let directory = entry?.path();
-            let content = match std::fs::read(directory.join(RECORD_NAME)) {
-                Ok(content) => content,
-                // The runner failed here and ran the test without coverage.
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+        for entry in std::fs::read_dir(super::descriptor_path(&self.attempts))? {
+            let name = PathBuf::from(entry?.file_name());
+            // If the runner failed, it left no record and ran the test without coverage.
+            if name.extension() != Some(OsStr::new(RECORD_EXTENSION)) {
+                continue;
+            }
+            let Some(directory) = name.file_stem() else {
+                continue;
             };
-            let record: Record = serde_json::from_slice(&content)?;
+            let Some(record) = self.record(&name)? else {
+                continue;
+            };
             let attempt = AttemptId {
                 test: TestId {
                     binary: suite.binary_id(&record.binary_id),
@@ -121,7 +154,7 @@ impl Session {
                 attempt.number, attempt.test
             );
             let profiles = Profiles {
-                directory,
+                directory: directory.to_owned(),
                 test_pid: record.test_pid,
             };
             if attempts.profiles.insert(attempt, profiles).is_some() {
@@ -129,6 +162,27 @@ impl Session {
             }
         }
         Ok(attempts)
+    }
+
+    /// Returns `None` for anything the runner did not write. A test can leave or rename entries
+    /// here. If a real record is lost this way, the report still names its attempt.
+    // @mara implements REQ-COLLECTION-RESULTS
+    fn record(&self, name: &Path) -> io::Result<Option<Record>> {
+        // `O_PATH` never waits for the other end of a pipe.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = match openat(&self.attempts, name, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        match std::fs::read(super::descriptor_path(&file)) {
+            Ok(content) => Ok(serde_json::from_slice(&content).ok()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -276,6 +330,9 @@ fn attempt_directory(session: &Path) -> io::Result<PathBuf> {
         .prefix("")
         .tempdir_in(session.join(ATTEMPTS_NAME))?
         .keep();
-    std::fs::write(directory.join(RECORD_NAME), serde_json::to_vec(&record)?)?;
+    File::create_new(directory.join(MARK_NAME))?;
+    // This never writes through a link.
+    File::create_new(directory.with_extension(RECORD_EXTENSION))?
+        .write_all(&serde_json::to_vec(&record)?)?;
     Ok(directory)
 }
