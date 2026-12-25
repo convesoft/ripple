@@ -427,12 +427,11 @@ fn unchanged_code_that_observes_its_position_and_can_reach_further_selects_the_p
     let cases = [
         ([line, write, ""], ["\n", line, write], "CompileTime"),
         ([print, rules, write], [rules, print, write], "CompileTime"),
-        (
-            [rewritten, write, ""],
-            ["\n", rewritten, write],
-            "AttributeMacro",
-        ),
     ];
+    // An attribute macro alone keeps a moved function with the tests that recorded it.
+    let moved = ["\n", rewritten, write].concat();
+    let world = World::edit(&[rewritten, write].concat(), &moved);
+    assert!(effect(&world.select(), LIB).starts_with("tests"));
     for (source, edited, cause) in cases {
         let world = World::edit(&source.concat(), &edited.concat());
         let selection = world.select();

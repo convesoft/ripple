@@ -94,8 +94,17 @@ impl SourceChanges {
                             .uncertain
                             .insert(Uncertainty::MacroScope((*id).clone()));
                     }
-                    if rescoped || old.positions != new.positions {
-                        changes.reach(id, &[old, new]);
+                    // Unchanged code that runs during compilation can pass its new position to
+                    // code that never executes it. An attribute macro or a local declaration
+                    // stays with the tests that ran the function, or every line shift above a
+                    // function with an attribute would select the whole package.
+                    let moved = rescoped || old.positions != new.positions;
+                    let compiled = [old, new]
+                        .iter()
+                        .any(|function| function.reach.contains(&Reach::CompileTime));
+                    if moved && compiled {
+                        let reach = Uncertainty::Reach((*id).clone(), Reach::CompileTime);
+                        changes.uncertain.insert(reach);
                     }
                 }
             } else {
