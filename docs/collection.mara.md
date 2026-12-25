@@ -294,3 +294,51 @@ Rejected alternatives:
 
 - `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
 - Links that lead LLVM to the profiles in the attempt directory save the copy. LLVM then opens each file by name after Ripple's checks, and a surviving process can replace or empty it in between.
+
+---
+
+<a id="01MAPJPR6FAN3BGACPRKVES06T"></a>
+
+## Describe the inputs that the build and the tests read
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-COLLECTION-INPUTS |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-FULL-COLLECTION](#01MAN07Q509VCBRS0M3FMN8QZW) |
+| Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+A collection reads its inputs once Cargo has resolved the dependencies and before it compiles anything. If there was no `Cargo.lock`, Cargo has just written one. The context and the refresh point then hold the lockfile that the build uses, and `status` reports `usable` right after a first collection.
+
+In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files and cache directories do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
+
+After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it.
+
+Ripple marks the `target` directory as a cache if it creates it, as Cargo does. Otherwise a workspace without ignore rules would take the build output for inputs.
+
+- Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
+- Leaving the lockfile out of the comparison would hide a change to a dependency.
+
+---
+
+<a id="01MAPJPR6FYP7797QTKGQPR4YT"></a>
+
+## End an interrupted collection in order
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-INTERRUPTION |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PUBLISH-BASELINE](baseline.mara.md#01MAN0892KPWN3XDEGWBFGMW79) |
+
+On SIGINT or SIGTERM, Ripple passes the signal to the build or to nextest, waits for it to end, removes its private directory, and reports the outcome `error`. Nextest stops the tests. Ripple stores nothing unless it had already started to publish.
+
+A signal from the terminal reaches the tools as well, so Ripple does not pass that one on. Nextest takes a second signal as a request to kill the tests at once.
+
+SIGKILL leaves the private directory `target/ripple/collect-*` behind. The previous baseline stays intact in any case.
+
+- Without a handler, each interrupted collection would leave its profiles on disk and give a caller no result to read.

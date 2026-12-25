@@ -177,7 +177,7 @@ fn git_listing(workspace: &Path) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>,
         return Ok(None);
     }
     let root = git_root(workspace)?;
-    let files = git_files(&root)?;
+    let files = git_files(&root)?.all;
     // An unpacked archive can sit in an ignored directory of an unrelated repository.
     let holds_workspace = files.contains(&workspace.join("Cargo.toml"));
     Ok(holds_workspace.then_some((root, files)))
@@ -302,9 +302,44 @@ fn walk_directory(
     Ok(())
 }
 
+/// Every path below the root of a Git checkout whose content is not that of the current commit.
+/// This covers the inputs that Git does not track and the submodules. It names no ignored file.
+// @mara implements REQ-FULL-COLLECTION
+pub(crate) fn uncommitted(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+    let untracked = git_files(root)?.untracked;
+    let relative = untracked
+        .iter()
+        .filter_map(|path| path.strip_prefix(root).ok());
+    let mut paths: BTreeSet<_> = relative.map(Path::to_path_buf).collect();
+    // The listing above names the untracked files, also those in submodules. So Git need not open
+    // an ignore file here.
+    let arguments = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=no",
+        "--ignore-submodules=untracked",
+    ];
+    let status = git(root, &arguments)?;
+    let entries = status.split(|byte| *byte == 0);
+    // Two letters and a space come before each path.
+    let changed = entries.filter_map(|entry| entry.get(3..));
+    paths.extend(changed.map(|path| PathBuf::from(OsStr::from_bytes(path))));
+    Ok(paths)
+}
+
+#[derive(Default)]
+struct GitFiles {
+    all: BTreeSet<PathBuf>,
+    /// The files that no index names.
+    untracked: BTreeSet<PathBuf>,
+}
+
 /// `root` must be the canonical top level of a checkout.
-fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
-    let mut files = BTreeSet::new();
+fn git_files(root: &Path) -> Result<GitFiles, SnapshotError> {
+    let mut files = GitFiles::default();
     let mut list = |arguments: &[&str], untracked: bool, walked: Option<&BTreeSet<PathBuf>>| {
         let output = git(root, arguments)?;
         for name in output
@@ -328,14 +363,24 @@ fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
                     // so a repository found at exactly `path` lies strictly below it. A link back
                     // to a parent fails this test, which bounds the recursion.
                     let nested = path.join(".git").exists() && git_root(&path)? == path;
-                    files.extend(if nested {
-                        git_files(&path)?
+                    let mut inner = GitFiles::default();
+                    if nested {
+                        inner = git_files(&path)?;
                     } else {
-                        walk(&path)?
+                        inner.all = walk(&path)?;
+                    }
+                    files.untracked.extend(if nested && !untracked {
+                        inner.untracked
+                    } else {
+                        inner.all.clone()
                     });
+                    files.all.extend(inner.all);
                 }
                 _ if walked.is_none_or(|walked| walked.contains(&path)) => {
-                    files.insert(path);
+                    if untracked {
+                        files.untracked.insert(path.clone());
+                    }
+                    files.all.insert(path);
                 }
                 _ => {}
             }

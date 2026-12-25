@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_ripple::capabilities::capabilities;
+use cargo_ripple::collect::collect;
 use cargo_ripple::nextest::Nextest;
 use cargo_ripple::report::{Content, Report, Usage};
 use cargo_ripple::status::status;
@@ -23,6 +24,7 @@ use clap::{Parser, Subcommand};
     after_help = "Examples:\n  \
         cargo ripple capabilities\n  \
         cargo ripple capabilities --json\n  \
+        cargo ripple collect --full\n  \
         cargo ripple status"
 )]
 struct Cli {
@@ -42,6 +44,23 @@ enum Command {
         Read the build identifier in a script:\n    \
         cargo ripple capabilities --json | jq -r .build")]
     Capabilities,
+    /// Run the suite with coverage and store what each test ran as the baseline
+    #[command(after_help = "Examples:\n  \
+        Collect the whole suite:\n    \
+        cargo ripple collect --full\n  \
+        Collect a suite with a feature and read the result in a script:\n    \
+        cargo ripple collect --full --json -- --features slow | jq -r .result")]
+    Collect {
+        /// Run every eligible test and replace the whole baseline
+        #[arg(long, required = true)]
+        full: bool,
+        /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+        /// The options for nextest that choose the suite, such as its features and profile
+        #[arg(last = true, value_name = "NEXTEST_ARGS")]
+        nextest_args: Vec<OsString>,
+    },
     /// Inspect the baseline and whether it fits, without building or running tests
     #[command(after_help = "Examples:\n  \
         Explain why the baseline does not fit:\n    \
@@ -71,6 +90,15 @@ fn main() -> ExitCode {
     let printed = match Cli::try_parse_from(&args) {
         Ok(cli) => match cli.command {
             Command::Capabilities => print(&capabilities(), cli.json),
+            // The parser requires `--full`, the only mode so far.
+            Command::Collect {
+                full: _,
+                baseline,
+                nextest_args,
+            } => print(
+                &collect(&request(nextest_args), baseline.as_deref()),
+                cli.json,
+            ),
             Command::Status {
                 baseline,
                 nextest_args,

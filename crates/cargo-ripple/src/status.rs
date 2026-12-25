@@ -294,7 +294,7 @@ impl Reason {
 }
 
 impl Evidence {
-    fn of(header: &Header, checkout: Option<&Checkout>) -> Self {
+    pub(crate) fn of(header: &Header, checkout: Option<&Checkout>) -> Self {
         let commit = |revision: &Revision| Commit::of(revision, checkout);
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.map_or(0, |elapsed| elapsed.as_secs());

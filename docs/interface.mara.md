@@ -296,3 +296,33 @@ The field `state` of the `status` report holds one of these codes. An inspection
 If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The same holds if Git cannot read the current commit of a damaged repository. A repository without a commit is no error. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
 
 - A failing exit status for a missing or incompatible baseline would look the same as a broken tool.
+
+---
+
+<a id="01MAPJPR6F1278MJTGXGQ6CYDT"></a>
+
+## Name what stopped a collection
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-COLLECT-REPORT |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-REFRESH-OUTCOME](baseline.mara.md#01MAN08938BTGV3SSKN55W4D4B) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+| Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
+
+The field `result` of the `collect` report is `new-coverage`, `unchanged-coverage`, or `not-stored`. The first two mean that the baseline was replaced. They come with the fields that `status` reports about a baseline, the number of tests, and the reason for each loss of coverage. Coverage is unchanged if the same tests have the same hits and gaps as in the previous baseline. The refresh point advances either way.
+
+With `not-stored`, the field `cause` holds one of these codes. An error before Ripple knows the place of the baseline has no `result`.
+
+| Outcome | Causes |
+| --- | --- |
+| `refused` | `dirty-checkout`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline` |
+| `tests-failed` | `tests-failed` |
+| `error` | `invalid-workspace`, `unreadable-checkout`, `setup-failed`, `unknown-inputs`, `build-failed`, `discovery-failed`, `run-failed`, `storage-failed`, `interrupted` |
+
+A run with a failed test is `tests-failed` even if other tests have no result, because nextest cancels the rest after a failure by default. It stores nothing. An empty suite is a success and replaces the baseline with one that holds no tests.
+
+The options after `--` are those of `cargo nextest run`. Ripple passes each to the build, the listing, or the run that takes it. An option that it does not know is an error, because the build could differ from the one that the user asked for.

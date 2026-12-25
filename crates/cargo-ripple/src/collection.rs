@@ -21,6 +21,7 @@ pub use coverage::{AttemptCoverage, Coverage};
 pub use report::RunMismatch;
 
 use crate::build::{ArtifactId, BuildConfig, BuildOutput};
+use crate::interrupt;
 use crate::nextest::{TestBinaryId, TestId, TestPlan};
 
 /// The results of a run that matched its plan. Tests can still have failed.
@@ -82,14 +83,16 @@ pub fn collect(
     let destination =
         report::Destination::choose(plan.suite(), config.workspace_root(), session.directory())?;
 
-    let status = plan
-        .run_command()
+    let mut command = plan.run_command();
+    command
         .args(session.nextest_args())
         .args(destination.nextest_args())
         .args(run_args)
         // An outer nextest run sets this. The runner would take a listing for a test.
         .env_remove(runner::TEST_NAME)
-        .status()?;
+        // Standard output is for the result of Ripple.
+        .stdout(io::stderr());
+    let status = interrupt::spawn(&mut command)?.wait()?;
     let attempts = session.attempts(plan.suite())?;
     let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
     let recorded = attempts.profiles.keys().cloned().collect();

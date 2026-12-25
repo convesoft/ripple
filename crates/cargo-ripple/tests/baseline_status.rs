@@ -7,7 +7,6 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::store::{DEFAULT_PATH, publish};
@@ -25,6 +24,9 @@ use tempfile::TempDir;
 
 mod common;
 use common::{git, write};
+#[path = "common/listing.rs"]
+mod listing;
+use listing::listing;
 
 /// `O_NONBLOCK` on x86-64 and ARM64 Linux.
 const NONBLOCK: i32 = 0o4000;
@@ -268,22 +270,6 @@ fn named(report: &Json) -> Vec<String> {
 
 fn text(value: &Json) -> String {
     value.as_str().unwrap().to_owned()
-}
-
-/// The directory itself comes first. Its time also shows a file that existed only for a moment.
-fn listing(directory: &Path) -> Vec<(PathBuf, u64, SystemTime, Option<Vec<u8>>)> {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return vec![];
-    };
-    let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
-    paths.push(directory.into());
-    paths.sort();
-    let entry = |path: PathBuf| {
-        let metadata = fs::metadata(&path).unwrap();
-        let bytes = fs::read(&path).ok();
-        (path, metadata.len(), metadata.modified().unwrap(), bytes)
-    };
-    paths.into_iter().map(entry).collect()
 }
 
 fn test_id(name: &str) -> TestId {

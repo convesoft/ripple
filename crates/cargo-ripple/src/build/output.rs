@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::config::Package;
 use super::{ArtifactId, BuildArtifact, BuildConfig};
+use crate::interrupt;
 use crate::nextest::TestBinaryId;
 
 #[derive(Clone, Debug, Default)]
@@ -63,7 +64,7 @@ impl BuildConfig {
             "--no-run",
             "--message-format=json-render-diagnostics",
         ]);
-        let mut child = command.args(args).stdout(Stdio::piped()).spawn()?;
+        let mut child = interrupt::spawn(command.args(args).stdout(Stdio::piped()))?;
         let stdout = child.stdout.take().expect("standard output is piped");
         let artifacts = read_artifacts(BufReader::new(stdout));
         let status = child.wait()?;

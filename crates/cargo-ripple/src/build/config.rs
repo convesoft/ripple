@@ -115,6 +115,7 @@ impl BuildConfig {
             .target_directory
             .join("ripple")
             .join(format!("build-{:016x}", hasher.finish()));
+        create_target(&metadata.target_directory)?;
         install(&root, &content, &options.ripple)?;
 
         Ok(Self {
@@ -343,6 +344,21 @@ fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
 /// A value for `--config`. JSON escapes are also valid in a TOML basic string.
 fn path_setting(name: &str, path: &Path) -> String {
     format!("{name}={}", serde_json::Value::from(path.to_string_lossy()))
+}
+
+/// Cargo marks a target directory as a cache only if it creates the directory itself. Without the
+/// mark, a workspace without ignore rules would take every build output for an input.
+fn create_target(directory: &Path) -> io::Result<()> {
+    if directory.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(
+        directory.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n\
+         # This file is a cache directory tag created by cargo-ripple.\n\
+         # For information about cache directory tags see https://bford.info/cachedir/\n",
+    )
 }
 
 fn install(root: &Path, plan: &[u8], ripple: &Path) -> io::Result<()> {

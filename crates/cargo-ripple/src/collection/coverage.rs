@@ -19,6 +19,7 @@ use tempfile::TempDir;
 use super::runner::{Profiles, Session};
 use super::{AttemptId, descriptor_path};
 use crate::build::{ArtifactId, BuildOutput};
+use crate::interrupt;
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
 use crate::nextest::{Platforms, TestBinaryId, TestSuite};
@@ -312,6 +313,7 @@ impl Mapper {
                 let Some((attempt, profiles)) = next else {
                     return Ok(mapped);
                 };
+                interrupt::check()?;
                 let test = &attempt.test;
                 let target = &suite.binaries()[&test.binary].name;
                 let function = format!("{}::{}", target.replace('-', "_"), test.name);

@@ -1,0 +1,42 @@
+---
+title: Collect a full nextest baseline on request
+status: done
+type: feature
+parent: rpl-9ybw0t
+blocked_by:
+  - rpl-1mt9y0
+  - rpl-7dn1w8
+created_at: 2026-12-24T21:48:51Z
+closed_at: 2026-12-25T12:27:35Z
+---
+
+A developer needs a first baseline before any selection. Collect from the actual build inputs. Leave any cargo-affected database alone.
+
+See [ADR-EXPLICIT-COLLECTION, REQ-FULL-COLLECTION, REQ-COLLECTION-RESULTS](../docs/collection.mara.md), [REQ-PUBLISH-BASELINE, REQ-REFRESH-OUTCOME](../docs/baseline.mara.md).
+
+- [x] Run `cargo ripple collect --full` in a disposable clean checkout and a workspace without Git. Verify the eligible suite and inspect the resulting snapshot.
+- [x] Record individual gaps alongside usable coverage. Refuse to replace an existing baseline if a nonempty collection yields no usable coverage.
+- [x] Exercise a dirty checkout, build failure, failed test, missing result, and interrupted collection. Compare the previous bytes and check the status, reason, and recovery action.
+
+## Shared contracts
+
+Build a `baseline::Baseline` from the workspace snapshot and `TestCoverage::of`. Publish it against the identity read before the build ([ADR-EVIDENCE-IDENTITY](../docs/baseline.mara.md)).
+
+Return a `report::Report` and list `collect` and the `child-coverage` feature in `capabilities` ([ADR-RESULT-OUTCOME, ADR-BUILD-IDENTIFIER](../docs/interface.mara.md)).
+
+## Summary of Changes
+
+`cargo ripple collect --full` builds with instrumentation, runs the eligible suite, and publishes a baseline. `src/collect.rs` joins the existing parts and derives the report and the exit status from one enum of causes. `src/interrupt.rs` ends a collection in order after SIGINT or SIGTERM. `capabilities` lists `collect` and `child-coverage`.
+
+Implements REQ-FULL-COLLECTION, REQ-PUBLISH-BASELINE, REQ-REFRESH-OUTCOME, and REQ-COLLECTION-RESULTS for a full collection. New Draft decisions: ADR-COLLECTION-INPUTS, ADR-INTERRUPTION, ADR-COLLECT-REPORT.
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks` passed with 172 tests, 10 of them in `tests/full_collection.rs`. Each of these variants made at least one of those 10 fail: publishing without usable coverage, after a failed test, after an input changed, from a dirty checkout, or over a replaced baseline. So did ignoring untracked files, leaving signals unhandled, recording the context before Cargo writes the lockfile, leaving `target` unmarked, and letting nextest write to standard output.
+
+Rejected approaches:
+
+- Reading the context before Cargo resolves the dependencies, with an exception for the lockfile afterwards. Reading it after `BuildConfig::prepare` needs no exception.
+- Reading only the header of the previous baseline. A damaged baseline would then be found only after the whole run, and the comparison of the coverage needs the tests.
+- Passing options that Ripple does not know to every tool. The build could then differ from the listing.
+- Always passing SIGINT on. After Ctrl-C, nextest would get it twice and kill the tests at once.
+
+An untracked baseline inside the checkout, for example from `--baseline`, makes the next collection refuse the checkout. rpl-9159me covers that.

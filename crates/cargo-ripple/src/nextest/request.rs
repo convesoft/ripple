@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 
 use serde::de::DeserializeOwned;
 
-use super::options::{Options, Other};
+use super::options::{Options, Other, Parts};
 
 /// How to call nextest for one requested suite.
 #[derive(Clone, Debug)]
@@ -96,6 +96,21 @@ impl Nextest {
     /// Every option in `common_args` that Ripple does not know, in order.
     pub(crate) fn other_options(&self) -> Vec<Other> {
         Options::parse(&self.common_args).other
+    }
+
+    /// The options sorted by the command that takes them. An option that Ripple does not know is an
+    /// error, since the build would leave it out in silence.
+    pub(crate) fn parts(&self) -> io::Result<Parts> {
+        self.require_own_build()?;
+        let parts = Options::parse(&self.common_args).parts();
+        let mut parts = parts.map_err(|option| {
+            io::Error::other(format!(
+                "a collection does not support the option `{}`",
+                option.display()
+            ))
+        })?;
+        parts.filters.extend(self.filter_args.iter().cloned());
+        Ok(parts)
     }
 
     /// Reject a request for tests that an earlier build made. Nothing here describes that build.
