@@ -261,15 +261,17 @@ environment = ["TMPDIR"]
 runtime = ["souffle", "tools/schema.bin"]
 ```
 
-`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. The context stores the digest of the content, never the location.
+`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
 
-An unset variable has the text value `unset`, and an absent file has `missing`. A variable that is set always has a digest, so an empty one or one that holds the word `unset` stays distinct.
+An unset variable has the text value `unset`, and an absent file has `missing`. A variable that is set always has a digest, so an empty one or one that holds the word `unset` stays distinct. If Cargo's `[env]` table names the variable, the digest covers that entry too. The same holds for `PATH` and a declared program.
+
+This protects a declared value under its own name only. Compiler flags are stored as readable text, so a declared `RUSTFLAGS` is digested as `env:RUSTFLAGS` and still readable as `compiler-flags`.
 
 ---
 
 <a id="01MAPDTTQAG7TH2XTEFT026H25"></a>
 
-## Report each baseline state as a successful inspection
+## Report the state of a baseline and fail only without an answer
 
 | Type | Decision |
 | --- | --- |

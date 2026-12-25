@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde::ser::{SerializeStruct, Serializer};
 
-use crate::baseline::history::{Checkout, Relation};
+use crate::baseline::history::Checkout;
 use crate::baseline::store::{DEFAULT_PATH, StoreError, read_header};
-use crate::baseline::{Context, ContextError, FORMAT_VERSION, Header, Mismatch, Revision};
+use crate::baseline::{
+    Context, ContextError, FORMAT_VERSION, Header, Mismatch, Relation, Revision,
+};
 use crate::build::ArtifactId;
 use crate::config::{ConfigError, Workspace};
 use crate::items::workspace::{PathBase, SnapshotError};
@@ -31,26 +34,38 @@ pub struct Status {
 pub enum State {
     Missing,
     Usable(Box<Evidence>),
-    /// There is at least one reason.
     Incompatible {
-        reasons: Vec<Reason>,
+        reasons: Reasons,
         #[serde(flatten)]
         evidence: Box<Evidence>,
     },
-    Unreadable {
-        problem: Problem,
-        /// The format version, if another Ripple wrote the file.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        format: Option<i32>,
-    },
+    Unreadable(Problem),
+}
+
+/// Why a baseline does not fit. There is always at least one reason.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Reasons(Vec<Reason>);
+
+impl Reasons {
+    /// `None` without a reason.
+    pub fn new(reasons: Vec<Reason>) -> Option<Self> {
+        (!reasons.is_empty()).then_some(Self(reasons))
+    }
+
+    pub fn as_slice(&self) -> &[Reason] {
+        &self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(tag = "problem", rename_all = "kebab-case")]
 pub enum Problem {
     Inaccessible,
     NotABaseline,
-    OtherFormat,
+    /// Another Ripple wrote the file, with this format version.
+    OtherFormat {
+        format: i32,
+    },
     Damaged,
     /// Another program left a journal beside the file.
     Unsettled,
@@ -96,10 +111,9 @@ pub struct RefreshPoint {
 #[derive(Clone, Debug, Serialize)]
 pub struct Commit {
     pub revision: String,
-    /// What the commit is to the current revision.
-    pub relation: &'static str,
-    /// The number of commits in between.
-    pub distance: Option<u64>,
+    /// What the commit is to the current revision, with the number of commits in between.
+    #[serde(flatten)]
+    pub relation: Relation,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -202,15 +216,13 @@ fn inspect(nextest: &Nextest, path: Option<&Path>) -> Result<Status, Stop> {
     let moved = (header.path_base != base.workspace)
         .then(|| Reason::path_base(&header.path_base, &base.workspace));
     let differences = header.context.differences(&current);
-    let reasons: Vec<_> = moved
+    let reasons = moved
         .into_iter()
-        .chain(differences.iter().map(Reason::input))
-        .collect();
+        .chain(differences.iter().map(Reason::input));
     let evidence = Box::new(Evidence::of(&header, checkout.as_ref()));
-    let state = if reasons.is_empty() {
-        State::Usable(evidence)
-    } else {
-        State::Incompatible { reasons, evidence }
+    let state = match Reasons::new(reasons.collect()) {
+        None => State::Usable(evidence),
+        Some(reasons) => State::Incompatible { reasons, evidence },
     };
     Ok(Status { baseline, state })
 }
@@ -226,21 +238,16 @@ fn failure(reason: String, recovery: String, previous_baseline: PreviousBaseline
 
 impl State {
     fn unreadable(error: &StoreError) -> Self {
-        let mut format = None;
-        let problem = match error {
+        Self::Unreadable(match error {
             StoreError::NotABaseline(_) => Problem::NotABaseline,
-            StoreError::Version { found, .. } => {
-                format = Some(*found);
-                Problem::OtherFormat
-            }
+            StoreError::Version { found, .. } => Problem::OtherFormat { format: *found },
             StoreError::Damaged { .. } => Problem::Damaged,
             StoreError::Unsettled { .. } => Problem::Unsettled,
             // Only a writer returns the last two.
             StoreError::Io { .. } | StoreError::Write { .. } | StoreError::Stale { .. } => {
                 Problem::Inaccessible
             }
-        };
-        Self::Unreadable { problem, format }
+        })
     }
 }
 
@@ -311,33 +318,50 @@ impl Evidence {
 
 impl Commit {
     fn of(revision: &Revision, checkout: Option<&Checkout>) -> Self {
-        let relation = checkout.map_or(Relation::Unknown, |checkout| checkout.relation(revision));
-        let (relation, distance) = match relation {
-            Relation::Same => ("same", Some(0)),
-            Relation::Ancestor { distance } => ("ancestor", distance),
-            Relation::Descendant { distance } => ("descendant", distance),
-            Relation::Diverged => ("diverged", None),
-            Relation::Unknown => ("unknown", None),
-        };
         Self {
             revision: revision.as_str().to_owned(),
-            relation,
-            distance,
+            relation: checkout.map_or(Relation::Unknown, |checkout| checkout.relation(revision)),
         }
+    }
+}
+
+impl Relation {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::Ancestor { .. } => "ancestor",
+            Self::Descendant { .. } => "descendant",
+            Self::Diverged => "diverged",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn distance(self) -> Option<u64> {
+        match self {
+            Self::Same => Some(0),
+            Self::Ancestor { distance } | Self::Descendant { distance } => distance,
+            Self::Diverged | Self::Unknown => None,
+        }
+    }
+}
+
+/// Two fields, `relation` and `distance`. An unknown distance is null.
+impl Serialize for Relation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("Relation", 2)?;
+        fields.serialize_field("relation", self.code())?;
+        fields.serialize_field("distance", &self.distance())?;
+        fields.end()
     }
 }
 
 impl Program {
     fn of(id: &ArtifactId) -> Self {
-        let (kind, package, name) = match id {
-            ArtifactId::Test(binary) => ("test", &binary.package, &binary.nextest_id),
-            ArtifactId::Executable { package, target } => ("executable", package, target),
-            ArtifactId::Example { package, target } => ("example", package, target),
-        };
+        let (kind, package, name) = id.parts();
         Self {
             kind,
             package: package.0.clone(),
-            name: name.clone(),
+            name: name.to_owned(),
         }
     }
 }
@@ -347,11 +371,11 @@ impl fmt::Display for Status {
         write!(f, "baseline: {}\nstate: ", self.baseline)?;
         match &self.state {
             State::Missing => f.write_str("missing"),
-            State::Unreadable { .. } => f.write_str("unreadable"),
+            State::Unreadable(_) => f.write_str("unreadable"),
             State::Usable(evidence) => write!(f, "usable\n{evidence}"),
             State::Incompatible { reasons, evidence } => {
                 f.write_str("incompatible")?;
-                for reason in reasons {
+                for reason in reasons.as_slice() {
                     write!(f, "\n  {}", reason.explanation)?;
                 }
                 write!(f, "\n{evidence}")
@@ -392,8 +416,8 @@ impl fmt::Display for Evidence {
 
 impl fmt::Display for Commit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}", self.revision, self.relation)?;
-        if let Some(distance) = self.distance.filter(|distance| *distance > 0) {
+        write!(f, "{} ({}", self.revision, self.relation.code())?;
+        if let Some(distance) = self.relation.distance().filter(|distance| *distance > 0) {
             write!(f, ", distance {distance}")?;
         }
         f.write_str(")")

@@ -1,7 +1,7 @@
 //! Finds the tests eligible for a nextest run and restricts a run to a subset of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::path::PathBuf;
@@ -10,26 +10,11 @@ use std::process::{Command, ExitStatus};
 use serde::Deserialize;
 use target_spec::summaries::PlatformSummary;
 
-use super::{TestBinaryId, TestId};
+use super::{Nextest, TestBinaryId, TestId};
 use crate::PackageName;
 
 /// Linux rejects a single argument of 128 KiB or more.
 const MAX_FILTERSET_BYTES: usize = 100 * 1024;
-
-/// How to call nextest for one requested suite.
-#[derive(Clone, Debug)]
-pub struct Nextest {
-    pub working_directory: PathBuf,
-    /// Changes to the inherited environment. `None` removes a variable.
-    pub environment: BTreeMap<OsString, Option<OsString>>,
-    /// Options for every call. They choose packages, targets, features, the Cargo profile, the
-    /// nextest profile, and configuration files. Include the deprecated `--platform-filter`
-    /// here because it removes whole binaries. Keep case filters in `filter_args`.
-    pub common_args: Vec<OsString>,
-    /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
-    /// and the test binary arguments starting with `--`.
-    pub filter_args: Vec<OsString>,
-}
 
 /// One test binary with all its cases, including ignored and excluded ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,88 +115,6 @@ impl Nextest {
             (id, suite)
         });
         Ok((suites.collect(), list.rust_build_meta.platforms))
-    }
-
-    /// Cargo in the requested directory and environment. `environment` can name another Cargo.
-    pub(crate) fn cargo(&self) -> Command {
-        let cargo = self.environment.get(OsStr::new("CARGO")).cloned().flatten();
-        self.program(&cargo.unwrap_or_else(|| "cargo".into()))
-    }
-
-    /// Any program in the requested directory and environment.
-    pub(crate) fn program(&self, program: &OsStr) -> Command {
-        let mut command = Command::new(program);
-        command.current_dir(&self.working_directory);
-        for (name, value) in &self.environment {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-        command
-    }
-
-    /// The value nextest sees for this variable.
-    pub(crate) fn variable(&self, name: &str) -> Option<OsString> {
-        match self.environment.get(OsStr::new(name)) {
-            Some(value) => value.clone(),
-            None => std::env::var_os(name),
-        }
-    }
-
-    /// Every variable nextest sees.
-    pub(crate) fn variables(&self) -> BTreeMap<OsString, OsString> {
-        let mut variables: BTreeMap<_, _> = std::env::vars_os().collect();
-        for (name, value) in &self.environment {
-            match value {
-                Some(value) => variables.insert(name.clone(), value.clone()),
-                None => variables.remove(name),
-            };
-        }
-        variables
-    }
-
-    /// Whether `common_args` holds an option that takes no value.
-    pub(crate) fn has_flag(&self, long: &str, short: Option<char>) -> bool {
-        self.common_args
-            .iter()
-            .filter_map(|arg| arg.to_str())
-            .any(|arg| {
-                // Only -v and -r combine, as in `option_values`.
-                let combined = arg.strip_prefix('-').filter(|flags| {
-                    !flags.is_empty() && flags.chars().all(|flag| matches!(flag, 'v' | 'r'))
-                });
-                arg == long
-                    || short
-                        .zip(combined)
-                        .is_some_and(|(short, flags)| flags.contains(short))
-            })
-    }
-
-    /// The values of an option in `common_args`, written as two arguments or one.
-    pub(crate) fn option_values(&self, long: &str, short: Option<char>) -> Vec<OsString> {
-        let mut values = Vec::new();
-        let mut args = self.common_args.iter();
-        while let Some(arg) = args.next() {
-            let Some(text) = arg.to_str() else { continue };
-            if text == long {
-                values.extend(args.next().cloned());
-            } else if let Some(value) = text.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
-                values.push(value.into());
-            } else if let (Some(short), Some(flags)) = (short, text.strip_prefix('-')) {
-                // Only -v and -r take no value in both list and run. Don't mistake the
-                // P in a package or feature name (-pParser, -FPretty) for a profile.
-                let Some(value) = flags.trim_start_matches(['v', 'r']).strip_prefix(short) else {
-                    continue;
-                };
-                if value.is_empty() {
-                    values.extend(args.next().cloned());
-                } else {
-                    values.push(value.strip_prefix('=').unwrap_or(value).into());
-                }
-            }
-        }
-        values
     }
 
     fn command(&self, subcommand: &str) -> Command {

@@ -11,28 +11,8 @@ use cargo_ripple::items::workspace::{InputChange, SnapshotError, WorkspaceSnapsh
 use cargo_ripple::items::{ItemId, SourcePath};
 use tempfile::TempDir;
 
-fn git(directory: &Path, arguments: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-        .args(["-c", "protocol.file.allow=always"])
-        .args(arguments)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-}
-
-fn write(root: &Path, path: &str, text: &str) {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
+mod common;
+use common::{git, write};
 
 /// A Cargo workspace with one file for each kind of edit, plus build output and an ignored file
 /// that must never count.
@@ -51,7 +31,7 @@ fn populate(root: &Path) {
     ] {
         write(
             root,
-            &format!("src/{name}.rs"),
+            format!("src/{name}.rs"),
             &format!("fn {name}() {{ 1 }}\n"),
         );
     }
@@ -315,7 +295,7 @@ fn a_nested_repository_supplies_the_ignored_files_that_it_tracks() {
     for directory in ["embedded", "middle", "middle/inner"] {
         write(
             &root,
-            &format!("{directory}/tracked.rs"),
+            format!("{directory}/tracked.rs"),
             "fn tracked() { 2 }\n",
         );
     }

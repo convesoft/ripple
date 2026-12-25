@@ -3,7 +3,7 @@
 
 mod context;
 mod current;
-pub mod history;
+pub(crate) mod history;
 mod identity;
 pub mod store;
 
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
 pub use current::ContextError;
+pub use history::Relation;
 pub use identity::Identity;
 
 use crate::build::ArtifactId;
@@ -149,7 +150,7 @@ pub struct Hits {
 
 impl Gap {
     /// The stable code in the database and the reports.
-    pub fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::NoProfile => "no-profile",
             Self::UnusableProfile => "unusable-profile",

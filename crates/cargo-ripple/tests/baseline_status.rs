@@ -2,7 +2,7 @@
 //! `rustc` that refuse to build or list tests, and leaves the baseline's directory untouched.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -19,23 +19,25 @@ use cargo_ripple::build::ArtifactId;
 use cargo_ripple::config::Workspace;
 use cargo_ripple::items::workspace::{PathBase, WorkspaceSnapshot};
 use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
+use rusqlite::Connection;
 use serde_json::{Value as Json, json};
 use tempfile::TempDir;
 
+mod common;
+use common::{git, write};
+
 const RIPPLE: &str = env!("CARGO_BIN_EXE_cargo-ripple");
 
-/// Records each call and refuses all but the ones that only read.
+/// Refuses and records every call except the ones that only read.
 const CARGO: &str = r#"#!/bin/sh
-echo "cargo $*" >> "$CALLS"
 case "$*" in
     "metadata --no-deps "* | "-Zunstable-options config get "* | "nextest --version") ;;
-    *) echo "refused: cargo $*" >&2; exit 97 ;;
+    *) echo "cargo $*" >> "$REFUSED"; exit 97 ;;
 esac
 PATH="$REAL_PATH" exec cargo "$@"
 "#;
 const RUSTC: &str = r#"#!/bin/sh
-echo "rustc $*" >> "$CALLS"
-[ "$*" = "-vV" ] || { echo "refused: rustc $*" >&2; exit 97; }
+[ "$*" = "-vV" ] || { echo "rustc $*" >> "$REFUSED"; exit 97; }
 PATH="$REAL_PATH" exec rustc "$@"
 "#;
 
@@ -60,32 +62,9 @@ struct Project {
     variables: BTreeMap<OsString, Option<OsString>>,
 }
 
-fn write(path: impl AsRef<Path>, text: &str) {
-    let path = path.as_ref();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
 fn program(path: PathBuf, text: &str) {
-    write(&path, text);
+    write(Path::new("/"), &path, text);
     fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-}
-
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-        .args(arguments)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn commit(directory: &Path, message: &str) -> Revision {
@@ -98,13 +77,14 @@ impl Project {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ws");
-        write(root.join("Cargo.toml"), MANIFEST);
-        write(root.join("Cargo.lock"), "version = 4\n");
-        write(root.join("src/lib.rs"), "#[test] fn passes() {}\n");
-        write(root.join("data/table.bin"), "1");
-        write(root.join(".gitignore"), "target/\n");
+        write(&root, "Cargo.toml", MANIFEST);
+        write(&root, "Cargo.lock", "version = 4\n");
+        write(&root, "src/lib.rs", "#[test] fn passes() {}\n");
+        write(&root, "data/table.bin", "1");
+        write(&root, ".gitignore", "target/\n");
         write(
-            root.join(".config/nextest.toml"),
+            &root,
+            ".config/nextest.toml",
             "[profile.default]\ntest-threads = 2\nretries = 1\n",
         );
         git(&root, &["init", "-q"]);
@@ -127,8 +107,8 @@ impl Project {
         let real = std::env::var_os("PATH").unwrap();
         let path = [bin].into_iter().chain(std::env::split_paths(&real));
         let path = std::env::join_paths(path).unwrap();
-        let calls = dir.path().join("calls").into_os_string();
-        for (name, value) in [("PATH", path), ("REAL_PATH", real), ("CALLS", calls)] {
+        let refused = dir.path().join("refused").into_os_string();
+        for (name, value) in [("PATH", path), ("REAL_PATH", real), ("REFUSED", refused)] {
             variables.insert(name.into(), Some(value));
         }
         variables.insert("DECLARED".into(), Some("a secret".into()));
@@ -145,11 +125,11 @@ impl Project {
     }
 
     /// The context that the executable records, although this test is another program.
-    fn context(&self, directory: &Path) -> Context {
+    fn context(&self, directory: &Path, args: &[&str]) -> Context {
         let nextest = Nextest {
             working_directory: directory.into(),
             environment: self.variables.clone(),
-            common_args: vec![],
+            common_args: args.iter().map(Into::into).collect(),
             filter_args: vec![],
         };
         let workspace = Workspace::read(&nextest).unwrap();
@@ -163,17 +143,42 @@ impl Project {
 
     /// Publish a baseline of the workspace at `directory` in its usual place.
     fn publish(&self, directory: &Path, revision: Option<Revision>) -> String {
-        let baseline = baseline(directory, self.context(directory), revision);
+        let baseline = baseline(directory, self.context(directory, &[]), revision);
         let file = directory.join(DEFAULT_PATH);
         publish(&file, &baseline, None).unwrap().to_string()
     }
 
-    /// Inspect the workspace and return the report. The baseline's directory must stay as it was.
+    /// The inputs that differ between a baseline of the root for `args` and a later `change`.
+    /// The change returns the arguments of the new request.
+    fn reasons_after<const N: usize>(
+        &mut self,
+        args: &[&str],
+        change: impl FnOnce(&mut Self) -> [&'static str; N],
+    ) -> Vec<String> {
+        let root = self.root();
+        let baseline = baseline(&root, self.context(&root, args), None);
+        // Start without the baseline of an earlier call.
+        let file = root.join(DEFAULT_PATH);
+        let _ = fs::remove_file(&file);
+        publish(&file, &baseline, None).unwrap();
+        let unchanged = [&["--"], args].concat();
+        assert_eq!(self.reasons(&unchanged), [""; 0]);
+        let args = change(self);
+        self.reasons(&[&["--"], &args[..]].concat())
+    }
+
+    /// Inspect the workspace around `directory` and return the report. The directory of the
+    /// baseline must stay as it was.
     fn status(&self, directory: &Path, args: &[&str]) -> Json {
-        let calls = self.dir.path().join("calls");
-        fs::write(&calls, "").unwrap();
-        let store = directory.join(DEFAULT_PATH);
-        let store = store.parent().unwrap();
+        let workspace = directory
+            .ancestors()
+            .find(|path| path.join("Cargo.lock").exists());
+        let named = args.iter().position(|arg| *arg == "--baseline");
+        let file = match named {
+            Some(option) => directory.join(args[option + 1]),
+            None => workspace.unwrap().join(DEFAULT_PATH),
+        };
+        let store = file.parent().unwrap();
         let before = listing(store);
         let mut command = Command::new(RIPPLE);
         command.args(["ripple", "status", "--json"]).args(args);
@@ -186,8 +191,8 @@ impl Project {
         }
         let output = command.output().unwrap();
         assert_eq!(before, listing(store));
-        let calls = fs::read_to_string(calls).unwrap();
-        assert!(calls.starts_with("cargo metadata --no-deps "), "{calls}");
+        let refused = fs::read_to_string(self.dir.path().join("refused"));
+        assert!(refused.is_err(), "{refused:?}");
         assert!(!directory.join("target/debug").exists());
 
         let report: Json = serde_json::from_slice(&output.stdout).unwrap();
@@ -198,6 +203,9 @@ impl Project {
         let status = if report["outcome"] == "success" { 0 } else { 1 };
         assert_eq!(output.status.code(), Some(status), "{report}");
         assert_eq!(report["failure"].is_null(), status == 0, "{report}");
+        if !report["state"].is_null() {
+            assert_eq!(report["baseline"], json!(file));
+        }
         report
     }
 
@@ -364,6 +372,7 @@ fn a_missing_and_a_usable_baseline_are_successful_answers() {
         "target",
         "manifests",
         "lockfile",
+        "packages",
         "features",
         "compiler-flags",
         "cargo-profile",
@@ -417,10 +426,7 @@ fn a_copied_baseline_keeps_its_identity_in_another_checkout() {
         "data/table.bin",
         ".config/nextest.toml",
     ] {
-        write(
-            bare.join(file),
-            &fs::read_to_string(root.join(file)).unwrap(),
-        );
+        write(&bare, file, &fs::read_to_string(root.join(file)).unwrap());
     }
     let full = project.status(&root, &[]);
     assert_eq!(full["refresh"]["commit"]["relation"], "ancestor");
@@ -468,19 +474,21 @@ fn how_many_tests_run_at_once_is_no_input() {
     let args = ["--", "--test-threads", "4", "--retries=2", "-j1"];
     assert_eq!(project.reasons(&args), [""; 0]);
     let configuration = root.join(".config/nextest.toml");
-    write(&configuration, "[profile.default]\ntest-threads = 9\n");
+    write(
+        &root,
+        &configuration,
+        "[profile.default]\ntest-threads = 9\n",
+    );
     assert_eq!(project.reasons(&[]), [""; 0]);
 
     // A path rule and the layout of a manifest do not reach the build either.
     let rule = "[[package.metadata.ripple.rule]]\npaths = ['a']\nfilterset = 'all()'\n";
-    write(
-        root.join("Cargo.toml"),
-        &format!("# Comment\n{MANIFEST}{rule}"),
-    );
+    write(&root, "Cargo.toml", &format!("# Comment\n{MANIFEST}{rule}"));
     assert_eq!(project.reasons(&[]), [""; 0]);
 
     // The rest of the profile counts.
     write(
+        &root,
         &configuration,
         "[profile.default]\ndefault-filter = 'none()'\n",
     );
@@ -532,7 +540,7 @@ fn a_changed_variable_is_named_and_an_unset_one_is_not_empty() {
         ("DECLARED", None, "env:DECLARED"),
         ("RUSTC", compiler.to_str(), "toolchain"),
         ("RUSTFLAGS", Some("--cfg other"), "compiler-flags"),
-        ("CARGO_PROFILE_DEV_OPT_LEVEL", Some("1"), "cargo-profile"),
+        ("CARGO_PROFILE_TEST_OPT_LEVEL", Some("1"), "cargo-profile"),
         (
             "CARGO_BUILD_TARGET",
             Some("aarch64-unknown-linux-gnu"),
@@ -552,7 +560,7 @@ fn a_changed_variable_is_named_and_an_unset_one_is_not_empty() {
         );
     }
     assert_eq!(seen[3], "unset");
-    assert_eq!(seen[4], "rustc 9.9.9");
+    assert!(seen[4].contains("rustc 9.9.9"), "{}", seen[4]);
     assert!(seen[..3].iter().all(|value| value.starts_with("sha256:")));
     assert_ne!(seen[0], seen[1]);
     assert_ne!(seen[1], seen[2]);
@@ -573,11 +581,7 @@ fn a_changed_file_or_declaration_is_named() {
             format!("{MANIFEST}[profile.dev]\ndebug = 0\n"),
             "manifests",
         ),
-        (
-            root.join("Cargo.lock"),
-            "version = 4\n# x\n".into(),
-            "lockfile",
-        ),
+        (root.join("Cargo.lock"), "version = 3\n".into(), "lockfile"),
         (
             root.join("data/table.bin"),
             "2".into(),
@@ -595,11 +599,11 @@ fn a_changed_file_or_declaration_is_named() {
     fs::remove_file(root.join("data/table.bin")).unwrap();
     let report = project.status(&root, &[]);
     assert_eq!(report["reasons"][0]["current"], "missing");
-    write(root.join("data/table.bin"), "1");
+    write(&root, "data/table.bin", "1");
 
     // A new declaration has no value in the baseline.
     let declared = MANIFEST.replace("[\"DECLARED\"]", "[\"DECLARED\", \"NEW\"]");
-    write(root.join("Cargo.toml"), &declared);
+    write(&root, "Cargo.toml", &declared);
     let report = project.status(&root, &[]);
     assert_eq!(report["reasons"].as_array().unwrap().len(), 1);
     assert_eq!(report["reasons"][0]["input"], "env:NEW");
@@ -623,7 +627,7 @@ fn the_comparison_point_is_the_refresh_and_not_the_origin_of_a_test() {
     let b = commit(&root, "b");
 
     // One test kept its coverage from A, one from a branch. The refresh at B ran the third.
-    let mut refreshed = baseline(&root, project.context(&root), Some(b.clone()));
+    let mut refreshed = baseline(&root, project.context(&root, &[]), Some(b.clone()));
     let origins = [("loses", &a), ("passes", &side), ("new", &b)];
     let evidence = refreshed.tests[&test_id("passes")].clone();
     for (name, origin) in origins {
@@ -678,10 +682,12 @@ fn an_unreadable_baseline_is_an_error_with_its_own_code() {
     let file = root.join(DEFAULT_PATH);
     let intact = fs::read(&file).unwrap();
     let version = {
-        // `user_version` in the header of the SQLite format.
-        let mut bytes = intact.clone();
-        bytes[60..64].copy_from_slice(&7_u32.to_be_bytes());
-        bytes
+        let other = root.join("other.sqlite");
+        fs::copy(&file, &other).unwrap();
+        let connection = Connection::open(&other).unwrap();
+        connection.execute_batch("PRAGMA user_version = 7").unwrap();
+        connection.close().unwrap();
+        fs::read(other).unwrap()
     };
     let cases = [
         ("damaged", intact[..intact.len() / 2].to_vec(), Json::Null),
@@ -739,12 +745,336 @@ fn an_unknown_current_context_is_an_error_without_a_state() {
     ] {
         let start = MANIFEST.find("environment").unwrap();
         write(
-            root.join("Cargo.toml"),
+            &root,
+            "Cargo.toml",
             &format!("{}{declaration}\n", &MANIFEST[..start]),
         );
         let report = project.status(&root, &[]);
         assert_eq!(report["failure"]["previous_baseline"], "unverified");
         let reason = text(&report["failure"]["reason"]);
         assert!(reason.contains(named), "{reason}");
+    }
+}
+
+/// A workspace whose member `b` alone enables a feature of the package that both use.
+fn members(project: &Project) {
+    let root = project.root();
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nresolver = '3'\nmembers = ['a', 'b', 'shared']\n",
+    );
+    let uses = [("a", ""), ("b", ", features = ['loud']"), ("shared", "")];
+    for (name, features) in uses {
+        let mut manifest = format!("[package]\nname = '{name}'\nversion = '0.1.0'\n");
+        manifest += &match name {
+            "shared" => "[features]\nloud = []\n".to_owned(),
+            _ => format!("[dependencies]\nshared = {{ path = '../shared'{features} }}\n"),
+        };
+        write(&root, format!("{name}/Cargo.toml"), &manifest);
+        write(&root, format!("{name}/src/lib.rs"), "");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_packages_built_together_are_an_input() {
+    let mut project = Project::new();
+    members(&project);
+    let reasons = project.reasons_after(&["-p", "a"], |_| ["--workspace"]);
+    assert_eq!(reasons, ["packages"]);
+    let reasons = project.reasons_after(&["-p", "a", "--package=b"], |_| ["-pb", "-p=a"]);
+    assert_eq!(reasons, [""; 0]);
+    // Without options, Cargo builds the package of the working directory.
+    fs::remove_file(project.root().join(DEFAULT_PATH)).unwrap();
+    project.publish(&project.root(), None);
+    assert_eq!(
+        named(&project.status(&project.root().join("a"), &[])),
+        ["packages"]
+    );
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_default_cargo_profile_is_test() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&[], |_| ["--cargo-profile", "dev"]);
+    assert_eq!(reasons, ["cargo-profile"]);
+    let reasons = project.reasons_after(&[], |_| ["--cargo-profile", "test"]);
+    assert_eq!(reasons, [""; 0]);
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn short_options_count_in_any_combination() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&["-Fslow"], |_| ["-rFslow"]);
+    assert_eq!(reasons, ["cargo-profile"]);
+    let root = project.root();
+    let long = project.context(&root, &["--release", "--features", "slow"]);
+    for args in [
+        &["-rFslow"][..],
+        &["-vrF=slow"],
+        &["-r", "-F", "slow"],
+        &["-vrF", "slow"],
+    ] {
+        assert_eq!(project.context(&root, args), long, "{args:?}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-DECLARED-INPUTS
+#[test]
+fn cargo_can_set_a_declared_variable() {
+    let mut project = Project::new();
+    let configure = |entry: &'static str| {
+        move |project: &mut Project| {
+            let text = format!("[env]\nDECLARED = {entry}\nOTHER = 'secret'\n");
+            write(&project.root(), ".cargo/config.toml", &text);
+            []
+        }
+    };
+    let forced = "{ value = 'blue', force = true }";
+    assert_eq!(
+        project.reasons_after(&[], configure(forced)),
+        ["env:DECLARED"]
+    );
+    let relative = "{ value = 'blue', force = true, relative = true }";
+    assert_eq!(
+        project.reasons_after(&[], configure(relative)),
+        ["env:DECLARED"]
+    );
+    let report = project.status(&project.root(), &[]);
+    assert!(!report.to_string().contains("blue"), "{report}");
+
+    // The entry can also replace the search path of a declared program.
+    let path = |project: &mut Project| {
+        let text = "[env]\nPATH = { value = '/nonexistent', force = true }\n";
+        write(&project.root(), ".cargo/config.toml", text);
+        []
+    };
+    fs::remove_file(project.root().join(".cargo/config.toml")).unwrap();
+    assert_eq!(project.reasons_after(&[], path), ["runtime:solver"]);
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn compiler_flags_keep_the_bounds_of_each_argument() {
+    let mut project = Project::new();
+    project.set(
+        "CARGO_ENCODED_RUSTFLAGS",
+        Some("-Cmetadata=abc\u{1f}--cfg\u{1f}alt"),
+    );
+    let reasons = project.reasons_after(&[], |project| {
+        project.set("CARGO_ENCODED_RUSTFLAGS", Some("-Cmetadata=abc --cfg alt"));
+        []
+    });
+    assert_eq!(reasons, ["compiler-flags"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn manifests_of_local_packages_outside_the_workspace_count() {
+    let mut project = Project::new();
+    let base = project.dir.path().to_owned();
+    let package = |name: &str, rest: &str| {
+        let text = format!("[package]\nname = '{name}'\nversion = '0.1.0'\n{rest}");
+        write(&base, format!("{name}/Cargo.toml"), &text);
+        write(&base, format!("{name}/src/lib.rs"), "");
+    };
+    package("near", "[dependencies]\nfar = { path = '../far' }\n");
+    package("far", "[features]\nloud = []\n");
+    package("patched", "[features]\nloud = []\n");
+    let uses = "[dependencies]\nnear = { path = '../near' }\n\
+                [patch.crates-io]\npatched = { path = '../patched' }\n";
+    write(&project.root(), "Cargo.toml", &format!("{MANIFEST}{uses}"));
+
+    let loud = "[features]\ndefault = ['loud']\nloud = []\n";
+    for name in ["far", "patched"] {
+        let reasons = project.reasons_after(&[], |_| {
+            package(name, loud);
+            []
+        });
+        assert_eq!(reasons, ["manifests"], "{name}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn every_source_of_the_target_counts() {
+    let mut project = Project::new();
+    let host = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    project.set("CARGO_BUILD_TARGET", Some(&host));
+    let reasons = project.reasons_after(&[], |_| {
+        ["--config", "build.target=\"aarch64-unknown-linux-musl\""]
+    });
+    assert_eq!(reasons, ["target"]);
+
+    // A relative specification in a file starts from the directory above `.cargo`.
+    let root = project.root();
+    write(
+        &root,
+        ".cargo/config.toml",
+        "[build]\ntarget = ['spec/own.json']\n",
+    );
+    write(&root, "spec/own.json", "{}");
+    let reasons = project.reasons_after(&[], |project| {
+        write(&project.root(), "spec/own.json", "{ }");
+        []
+    });
+    assert_eq!(reasons, ["target"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-DECLARED-INPUTS
+#[test]
+fn a_program_that_this_user_cannot_start_is_skipped() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&[], |project| {
+        let blocked = project.dir.path().join("blocked");
+        program(blocked.join("solver"), "another");
+        // Others could start it, but the owner cannot.
+        let mode = Permissions::from_mode(0o605);
+        fs::set_permissions(blocked.join("solver"), mode).unwrap();
+        let path = project.variables[OsStr::new("PATH")].clone().unwrap();
+        let path = [blocked].into_iter().chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(path).unwrap();
+        project.variables.insert("PATH".into(), Some(path));
+        []
+    });
+    assert_eq!(reasons, [""; 0]);
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_configured_compiler_is_found_from_a_member_directory() {
+    let project = Project::new();
+    members(&project);
+    let root = project.root();
+    let compiler = |version: &str| {
+        let script = format!("#!/bin/sh\nrustc \"$@\" | sed '1s/.*/rustc {version}/'\n");
+        program(root.join("tools/rustc"), &script);
+    };
+    write(
+        &root,
+        ".cargo/config.toml",
+        "[build]\nrustc = 'tools/rustc'\n[target.'cfg(windows)']\nrunner = 'run --token hush'\n",
+    );
+    compiler("9.9.9");
+    let member = root.join("a");
+    let snapshot = baseline(&root, project.context(&member, &[]), None);
+    publish(&root.join(DEFAULT_PATH), &snapshot, None).unwrap();
+    let report = project.status(&member, &[]);
+    assert_eq!(report["state"], "usable", "{report}");
+    assert!(report.to_string().contains("rustc 9.9.9"), "{report}");
+    assert!(!report.to_string().contains("hush"), "{report}");
+    compiler("9.9.10");
+    assert_eq!(named(&project.status(&member, &[])), ["toolchain"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_file_that_only_schedules_tests_equals_none() {
+    let mut project = Project::new();
+    let configure = |text: &'static str| {
+        move |project: &mut Project| {
+            write(&project.root(), ".config/nextest.toml", text);
+            []
+        }
+    };
+    let file = project.root().join(".config/nextest.toml");
+    fs::remove_file(&file).unwrap();
+    let scheduling = "[profile.default]\ntest-threads = 3\n\
+                      [[profile.default.overrides]]\nfilter = 'all()'\nretries = 2\n";
+    assert_eq!(project.reasons_after(&[], configure(scheduling)), [""; 0]);
+    let group = "[test-groups.one]\nmax-threads = 2\n\
+                 [[profile.default.overrides]]\nfilter = 'all()'\ntest-group = 'one'\n";
+    write(&project.root(), &file, group);
+    let more = "[test-groups.one]\nmax-threads = 3\n\
+                [[profile.default.overrides]]\nfilter = 'all()'\ntest-group = 'one'\n";
+    assert_eq!(project.reasons_after(&[], configure(more)), [""; 0]);
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_relative_tool_configuration_starts_from_the_working_directory() {
+    let mut project = Project::new();
+    let tool = "[profile.default]\nslow-timeout = '1s'\n";
+    write(&project.root(), "tool.toml", tool);
+    let args = ["--tool-config-file", "own:tool.toml"];
+    let reasons = project.reasons_after(&args, |project| {
+        write(
+            &project.root(),
+            "tool.toml",
+            "[profile.default]\nslow-timeout = '2s'\n",
+        );
+        args
+    });
+    assert_eq!(reasons, ["nextest-profile"]);
+}
+
+// @mara verifies REQ-CONTEXT
+#[test]
+fn the_line_endings_of_the_lockfile_do_not_count() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&[], |project| {
+        write(&project.root(), "Cargo.lock", "version = 4\r\n");
+        []
+    });
+    assert_eq!(reasons, [""; 0]);
+    let reasons = project.reasons_after(&[], |project| {
+        fs::remove_file(project.root().join("Cargo.lock")).unwrap();
+        write(&project.root(), "Cargo.lock", "");
+        []
+    });
+    assert_eq!(reasons, ["lockfile"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies REQ-PATH-BASE
+#[test]
+fn equal_checkouts_in_two_places_agree() {
+    let context = || {
+        let mut project = Project::new();
+        let root = project.root();
+        let near = "[package]\nname = 'near'\nversion = '0.1.0'\n";
+        write(project.dir.path(), "near/Cargo.toml", near);
+        write(project.dir.path(), "near/src/lib.rs", "");
+        let uses = "[dependencies]\nnear = { path = '../near' }\n";
+        write(&root, "Cargo.toml", &format!("{MANIFEST}{uses}"));
+        let config = "[env]\nDECLARED = { value = 'here', relative = true }\n";
+        write(&root, ".cargo/config.toml", config);
+        let wrapper = root.join("tools/wrap");
+        project.set("RUSTC_WRAPPER", wrapper.to_str());
+        project.set("RUSTFLAGS", Some(&format!("-L{}/lib", root.display())));
+        project.context(&root, &[])
+    };
+    let (one, other) = (context(), context());
+    assert_eq!(one.differences(&other), []);
+    let flags = one.0[&InputName::CompilerFlags].to_string();
+    assert_eq!(flags, "{\"RUSTFLAGS\":\"-L<root>/lib\"}");
+}
+
+// @mara verifies ADR-STATUS-STATES
+#[test]
+fn a_cargo_that_cannot_show_its_configuration_is_an_error() {
+    let mut project = Project::new();
+    project.publish(&project.root(), None);
+    let cargo = project.dir.path().join("other-cargo");
+    project.set("CARGO", cargo.to_str());
+    for answer in ["echo 'no such command' >&2; exit 101", "echo '[]'; exit"] {
+        let script =
+            format!("#!/bin/sh\ncase \"$*\" in *config*) {answer} ;; esac\nexec cargo \"$@\"\n");
+        program(cargo.clone(), &script);
+        let report = project.status(&project.root(), &[]);
+        assert_eq!(report["outcome"], "error");
+        assert_eq!(report["state"], Json::Null);
+        assert_eq!(report["failure"]["previous_baseline"], "intact");
+        let reason = text(&report["failure"]["reason"]);
+        assert!(reason.contains("cargo config get"), "{reason}");
     }
 }

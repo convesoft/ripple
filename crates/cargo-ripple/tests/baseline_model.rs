@@ -250,6 +250,7 @@ fn every_input_name_survives_its_text_form() {
         (InputName::Target, "target"),
         (InputName::Manifests, "manifests"),
         (InputName::Lockfile, "lockfile"),
+        (InputName::Packages, "packages"),
         (InputName::Features, "features"),
         (InputName::CompilerFlags, "compiler-flags"),
         (InputName::CargoProfile, "cargo-profile"),

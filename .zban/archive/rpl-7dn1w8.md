@@ -38,3 +38,16 @@ Ruled out:
 - A failing exit status for a missing or incompatible baseline. It would look the same as a broken tool.
 - Working out which `cfg(...)` tables supply compiler flags. The context names all of them, so a flag for another target can make a baseline incompatible without need.
 - `cargo metadata` with dependencies. It can write `Cargo.lock` and use the network.
+
+## Review round 1
+
+- `Context::current` records every source that can decide an input and resolves none of them. A new input, `packages`, holds the package selection (ADR-CONTEXT-INPUTS, approved by the maintainer on 2026-12-25).
+- `Nextest` in `nextest/request.rs` is the one place that decodes options, reads Cargo's configuration and finds the nextest profile and its files. Collection uses it too.
+- If `cargo config get` fails, `status` reports an `error` (approved with that condition).
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks`. The new cases in `tests/baseline_status.rs` fail on the code before this round, except the one for a relative tool configuration, which nextest itself rejects.
+
+Ruled out:
+
+- Fixing each wrong precedence rule on its own. The next one would again report `usable` for other code.
+- Asking `cargo config get` for a single setting. That answer mixes in environment variables, which the full listing leaves out.

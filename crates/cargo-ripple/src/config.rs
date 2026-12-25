@@ -4,6 +4,7 @@
 //! crate. Every problem in it is an error, since a rule dropped in silence would lose tests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,8 +28,11 @@ pub const CONFIGURATION_VERSION: u64 = 1;
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub root: PathBuf,
-    /// The manifest of each member, by package name.
-    pub members: BTreeMap<String, PathBuf>,
+    /// The packages, as `name@version`, that Cargo builds in the requested directory if no option
+    /// names any.
+    pub default_members: BTreeSet<String>,
+    /// The canonical manifest of each member, with the directories of its path dependencies.
+    pub(crate) members: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     pub configuration: Configuration,
 }
 
@@ -68,13 +72,65 @@ impl Workspace {
     /// Read the workspace that `nextest` tests.
     // @mara implements ADR-CARGO-METADATA
     pub fn read(nextest: &Nextest) -> Result<Self, ConfigError> {
+        let manifest = nextest.option_values("--manifest-path").pop();
+        let metadata = Metadata::read(nextest, manifest.as_deref())?;
+        let default_members = metadata
+            .packages
+            .iter()
+            .filter(|package| metadata.workspace_default_members.contains(&package.id));
+        Ok(Self {
+            default_members: default_members
+                .map(|package| format!("{}@{}", package.name, package.version))
+                .collect(),
+            configuration: Configuration::find(&metadata)?,
+            members: metadata.path_dependencies()?,
+            root: metadata.workspace_root,
+        })
+    }
+
+    /// The canonical path of every manifest that defines local code: the workspace, its members,
+    /// and the path dependencies outside it with the workspaces they inherit from. `extra` names
+    /// directories of more path dependencies.
+    pub(crate) fn manifests(
+        &self,
+        nextest: &Nextest,
+        extra: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<BTreeSet<PathBuf>, ConfigError> {
+        let mut manifests = BTreeSet::from([canonical(&self.root.join("Cargo.toml"))?]);
+        let mut known = self.members.clone();
+        let mut pending: Vec<_> = extra
+            .into_iter()
+            .map(|path| path.join("Cargo.toml"))
+            .collect();
+        pending.extend(self.members.keys().cloned());
+        let mut visited = BTreeSet::new();
+        while let Some(manifest) = pending.pop() {
+            let manifest = canonical(&manifest)?;
+            if !visited.insert(manifest.clone()) {
+                continue;
+            }
+            if !known.contains_key(&manifest) {
+                let metadata = Metadata::read(nextest, Some(manifest.as_os_str()))?;
+                manifests.insert(canonical(&metadata.workspace_root.join("Cargo.toml"))?);
+                known.extend(metadata.path_dependencies()?);
+            }
+            let dependencies = known.get(&manifest).into_iter().flatten();
+            pending.extend(dependencies.map(|path| path.join("Cargo.toml")));
+        }
+        manifests.append(&mut visited);
+        Ok(manifests)
+    }
+}
+
+impl Metadata {
+    fn read(nextest: &Nextest, manifest: Option<&OsStr>) -> Result<Self, ConfigError> {
         let mut command = nextest.cargo();
         command.args(["metadata", "--no-deps", "--format-version=1"]);
-        if let Some(manifest) = nextest.option_values("--manifest-path", None).pop() {
+        if let Some(manifest) = manifest {
             command.arg("--manifest-path").arg(manifest);
         }
         // A manifest can need these to load, for example to find a registry it names.
-        for setting in nextest.option_values("--config", None) {
+        for setting in nextest.option_values("--config") {
             command.arg("--config").arg(setting);
         }
         let output = command.output().map_err(ConfigError::Start)?;
@@ -84,18 +140,19 @@ impl Workspace {
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
-        let metadata: Metadata =
-            serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)?;
+        serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)
+    }
 
-        Ok(Self {
-            configuration: Configuration::find(&metadata)?,
-            root: metadata.workspace_root,
-            members: metadata
-                .packages
-                .into_iter()
-                .map(|package| (package.name, package.manifest_path))
-                .collect(),
-        })
+    /// The canonical manifest of each package, with the directories of its path dependencies.
+    fn path_dependencies(&self) -> Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>, ConfigError> {
+        let packages = self.packages.iter().map(|package| {
+            let paths = package
+                .dependencies
+                .iter()
+                .filter_map(|found| found.path.clone());
+            Ok((canonical(&package.manifest_path)?, paths.collect()))
+        });
+        packages.collect()
     }
 }
 
@@ -325,6 +382,11 @@ pub enum ConfigError {
         stderr: String,
     },
     Unreadable(serde_json::Error),
+    /// A manifest that Cargo names cannot be found.
+    Path {
+        path: PathBuf,
+        source: io::Error,
+    },
     Invalid {
         manifest: PathBuf,
         /// The TOML path of the field. Arrays count from 0.
@@ -344,6 +406,7 @@ impl fmt::Display for ConfigError {
             Self::Unreadable(error) => {
                 write!(f, "could not read the output of cargo metadata: {error}")
             }
+            Self::Path { path, source } => write!(f, "cannot find {}: {source}", path.display()),
             Self::Invalid {
                 manifest,
                 field,
@@ -356,7 +419,7 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start(error) => Some(error),
+            Self::Start(error) | Self::Path { source: error, .. } => Some(error),
             Self::Unreadable(error) => Some(error),
             Self::Failed { .. } | Self::Invalid { .. } => None,
         }
@@ -392,6 +455,8 @@ impl std::error::Error for RuleError {
 #[derive(Deserialize)]
 struct Metadata {
     workspace_root: PathBuf,
+    /// Package IDs.
+    workspace_default_members: Vec<String>,
     metadata: Value,
     /// Only workspace members, because of `--no-deps`.
     packages: Vec<Package>,
@@ -399,7 +464,23 @@ struct Metadata {
 
 #[derive(Deserialize)]
 struct Package {
+    id: String,
     name: String,
+    version: String,
     manifest_path: PathBuf,
     metadata: Value,
+    dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    /// The directory of a path dependency.
+    path: Option<PathBuf>,
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, ConfigError> {
+    std::fs::canonicalize(path).map_err(|source| ConfigError::Path {
+        path: path.into(),
+        source,
+    })
 }

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use quick_junit::{Report, TestCaseStatus};
-use toml::{Table, Value};
+use toml::Value;
 
 use super::{AttemptId, CollectError};
-use crate::nextest::{TestId, TestSuite};
+use crate::nextest::{ConfigLayer, TestId, TestSuite};
 
 /// Nextest's verdict on one test.
 pub(super) struct TestResult {
@@ -32,16 +32,9 @@ impl Destination {
     /// Use the active profile's report if it has one, so the user still gets it.
     // @mara implements ADR-RUN-EVIDENCE
     pub fn choose(suite: &TestSuite, workspace: &Path, scratch: &Path) -> io::Result<Self> {
-        let nextest = suite.nextest();
-        let profile = nextest
-            .option_values("--profile", Some('P'))
-            .into_iter()
-            .next()
-            .or_else(|| nextest.variable("NEXTEST_PROFILE"))
-            .unwrap_or_else(|| "default".into());
-        let profile = profile.to_string_lossy();
-        let layers = configuration(suite, workspace)?;
-        if let Some(path) = configured_report(&layers, workspace, &profile) {
+        let config = suite.nextest().nextest_config(workspace)?;
+        let profile = config.profile.to_string_lossy();
+        if let Some(path) = configured_report(&config.layers, workspace, &profile) {
             return Ok(Self {
                 previous: read_report(&path).ok().and_then(|report| run_id(&report)),
                 path,
@@ -141,42 +134,13 @@ fn run_id(report: &Report) -> Option<String> {
     report.uuid.map(|uuid| uuid.to_string())
 }
 
-/// The user's nextest configuration files, highest priority first.
-fn configuration(suite: &TestSuite, workspace: &Path) -> io::Result<Vec<Table>> {
-    let nextest = suite.nextest();
-    let explicit = nextest
-        .option_values("--config-file", None)
-        .into_iter()
-        .next();
-    let repository = match &explicit {
-        Some(path) => nextest.working_directory.join(path),
-        None => workspace.join(".config/nextest.toml"),
-    };
-    let tools = nextest.option_values("--tool-config-file", None);
-    let tools = tools.iter().filter_map(|tool| {
-        let (_, path) = tool.to_str()?.split_once(':')?;
-        Some(PathBuf::from(path))
-    });
-    let mut layers = Vec::new();
-    for path in std::iter::once(repository).chain(tools) {
-        match fs::read_to_string(&path) {
-            Ok(text) => layers.push(toml::from_str(&text).map_err(io::Error::other)?),
-            // Nextest already rejected a missing explicit file during discovery.
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(layers)
-}
-
 /// Resolve `junit.path` as nextest does. A wrong answer leaves the expected report absent.
-fn configured_report(layers: &[Table], workspace: &Path, profile: &str) -> Option<PathBuf> {
+fn configured_report(layers: &[ConfigLayer], workspace: &Path, profile: &str) -> Option<PathBuf> {
     let setting = |keys: &[&str]| {
         layers.iter().find_map(|layer| {
             let (first, rest) = keys.split_first()?;
             rest.iter()
-                .try_fold(layer.get(*first)?, |value, key| value.get(*key))
+                .try_fold(layer.table.get(*first)?, |value, key| value.get(*key))
                 .and_then(Value::as_str)
         })
     };

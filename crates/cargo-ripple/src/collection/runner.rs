@@ -217,15 +217,7 @@ pub(super) fn configured(suite: &TestSuite) -> io::Result<Option<String>> {
         }
     }
 
-    // Only Cargo can apply its includes and merging. The subcommand is unstable.
-    let mut command = nextest.cargo();
-    command
-        .args(["-Zunstable-options", "config", "get", "--format=json"])
-        .env("RUSTC_BOOTSTRAP", "1");
-    for value in nextest.option_values("--config", None) {
-        command.arg("--config").arg(value);
-    }
-    let config: Config = serde_json::from_slice(&stdout("cargo config get", command)?)?;
+    let config: Config = nextest.cargo_config()?;
     let runners: Vec<_> = config
         .target
         .into_iter()
@@ -249,19 +241,6 @@ pub(super) fn configured(suite: &TestSuite) -> io::Result<Option<String>> {
         }
     }
     Ok(None)
-}
-
-fn stdout(name: &str, mut command: Command) -> io::Result<Vec<u8>> {
-    let output = command.output()?;
-    if output.status.success() {
-        return Ok(output.stdout);
-    }
-    // Formatting the command would also print the user's environment.
-    Err(io::Error::other(format!(
-        "{name} failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
 }
 
 /// Replace this process with the test binary if nextest started it through the runner link.

@@ -322,7 +322,7 @@ fn unreadable(path: &Path) -> impl FnOnce(Fault) -> StoreError {
 
 impl StoreError {
     /// What the caller can do next.
-    pub fn recovery(&self) -> &'static str {
+    pub(crate) fn recovery(&self) -> &'static str {
         match self {
             Self::Io { .. } => "Make the path accessible or name another one",
             Self::NotABaseline(_) => "Move it away or name another path",
@@ -340,7 +340,7 @@ impl StoreError {
     }
 
     /// What went wrong, without the recovery.
-    pub fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         let name = |identity: &Option<Identity>| match identity {
             Some(identity) => format!("baseline {identity}"),
             None => "no baseline".to_owned(),

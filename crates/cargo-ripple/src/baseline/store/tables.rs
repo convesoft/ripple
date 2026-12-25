@@ -243,11 +243,7 @@ fn write_tests(transaction: &Transaction, tests: &BTreeMap<TestId, TestEvidence>
             let next = programs.len();
             let row = *programs.entry(program).or_insert(next);
             if row == next {
-                let (kind, package, name) = match program {
-                    ArtifactId::Test(binary) => ("test", &binary.package, &binary.nextest_id),
-                    ArtifactId::Executable { package, target } => ("executable", package, target),
-                    ArtifactId::Example { package, target } => ("example", package, target),
-                };
+                let (kind, package, name) = program.parts();
                 insert_program.execute(params![row, kind, package.0, name])?;
             }
             hit_program.execute(params![test, row])?;

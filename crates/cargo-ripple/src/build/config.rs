@@ -6,13 +6,13 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde::Deserialize;
 
 use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan, is_under};
 use crate::PackageName;
-use crate::nextest::Nextest;
+use crate::nextest::{Nextest, origin_base, run};
 
 /// Where and how the user would run Cargo.
 #[derive(Clone, Debug)]
@@ -335,13 +335,8 @@ fn user_wrapper(options: &BuildOptions) -> io::Result<Option<PathBuf>> {
     };
     let value: String =
         serde_json::from_str(&config(&["build.rustc-wrapper", "--format=json-value"])?)?;
-    // A path in `<base>/.cargo/config.toml` is relative to `<base>`.
-    let base = line
-        .rsplit_once(" # ")
-        .map(|(_, origin)| Path::new(origin))
-        .filter(|origin| origin.is_absolute())
-        .and_then(|origin| origin.parent()?.parent())
-        .unwrap_or(&options.directory);
+    let base = origin_base(line, &options.directory);
+    let base = base.as_deref().unwrap_or(&options.directory);
     Ok(resolve(OsStr::new(&value), base))
 }
 
@@ -365,17 +360,4 @@ fn install(root: &Path, plan: &[u8], ripple: &Path) -> io::Result<()> {
         std::fs::rename(&staged, link)?;
     }
     Ok(())
-}
-
-fn run(name: &str, mut command: Command) -> io::Result<Output> {
-    let output = command.output()?;
-    if output.status.success() {
-        return Ok(output);
-    }
-    // Formatting the command would also print the user's environment.
-    Err(io::Error::other(format!(
-        "{name} failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
 }

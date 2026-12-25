@@ -43,7 +43,7 @@ Resolve stored paths, path rules, and changed paths against the same reported ro
 | Status | Draft |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
-Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
+Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
 
 For example, Mara declares `TMPDIR` and the Soufflé executable as inputs. A change to the number of test threads or retries alone preserves compatibility unless the caller declares it as an input.
 
@@ -204,16 +204,21 @@ A writer names the identity it started from, or states that there was no baselin
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
 
-The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, features, compiler flags, Cargo profile, and nextest profile. A declared environment variable or runtime file adds a name of its own.
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, and nextest profile. A declared environment variable or runtime file adds a name of its own.
 
 Store text for a value that a person can act on, such as a toolchain version. Store a digest for file content and for every declared environment value, so a copied baseline carries no secret.
 
+Record what decides an input without resolving it. A value lists every option, variable, and setting that can influence the input, each as given. Any change to one of them is a mismatch, even if the setting has no effect. Cargo and nextest answer what they can, such as the merged configuration, the default members, and the path dependencies. The packages are an input because Cargo unifies the features of the packages it builds together. The reported root appears as `<root>`, so equal checkouts in two places agree. Compiler flags stay readable, so they must hold no secret. The command of a target runner is digested.
+
+Only `cargo -Zunstable-options config get` shows the merged configuration, and Cargo can change that command. If it fails or its answer is not a table, the inputs are unknown. `status` then reports an `error`, never `usable`.
+
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 
-Digest each manifest after parsing it and removing its `metadata` tables. Cargo ignores them when it builds, and Ripple reads its own configuration from one, so editing a path rule keeps the baseline compatible.
+Digest each manifest after parsing it and removing its `metadata` tables. Cargo ignores them when it builds, and Ripple reads its own configuration from one, so editing a path rule keeps the baseline compatible. Include the path dependencies outside the workspace, since the lockfile does not show their features. Digest the parsed lockfile too, so its line endings do not count.
 
 - A field for each input would change the schema, the report, and the comparison whenever an input is added.
 - One digest of all inputs could not say which input differs.
+- Working out which setting wins would repeat the rules of Cargo and nextest. A wrong guess reports `usable` for a build that runs other code, and tests are lost without notice.
 
 ---
 

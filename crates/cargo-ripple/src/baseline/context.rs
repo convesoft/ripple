@@ -23,6 +23,8 @@ pub enum InputName {
     /// Every manifest without its `metadata` tables.
     Manifests,
     Lockfile,
+    /// The packages whose features Cargo unifies.
+    Packages,
     Features,
     CompilerFlags,
     CargoProfile,
@@ -70,7 +72,7 @@ impl Value {
         Self::Digest(Sha256::digest(bytes).into())
     }
 
-    pub fn digest_from(mut content: impl Read) -> io::Result<Self> {
+    pub(crate) fn digest_from(mut content: impl Read) -> io::Result<Self> {
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
         loop {
@@ -121,7 +123,7 @@ impl fmt::Display for Mismatch {
     }
 }
 
-const FIXED: [(&str, InputName); 11] = [
+const FIXED: [(&str, InputName); 12] = [
     ("collector-build", InputName::CollectorBuild),
     ("instrumentation", InputName::Instrumentation),
     ("toolchain", InputName::Toolchain),
@@ -129,6 +131,7 @@ const FIXED: [(&str, InputName); 11] = [
     ("target", InputName::Target),
     ("manifests", InputName::Manifests),
     ("lockfile", InputName::Lockfile),
+    ("packages", InputName::Packages),
     ("features", InputName::Features),
     ("compiler-flags", InputName::CompilerFlags),
     ("cargo-profile", InputName::CargoProfile),
