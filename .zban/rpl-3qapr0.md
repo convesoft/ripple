@@ -16,3 +16,7 @@ See [ADR-EXPLICIT-COLLECTION, REQ-FULL-COLLECTION, REQ-COLLECTION-RESULTS](../do
 - [ ] Run `cargo ripple collect --full` in a disposable clean checkout and a workspace without Git. Verify the eligible suite and inspect the resulting snapshot.
 - [ ] Record individual gaps alongside usable coverage. Refuse to replace an existing baseline if a nonempty collection yields no usable coverage.
 - [ ] Exercise a dirty checkout, build failure, failed test, missing result, and interrupted collection. Compare the previous bytes and check the status, reason, and recovery action.
+
+## Shared contracts
+
+Build a `baseline::Baseline` from the workspace snapshot and `TestCoverage::of`. Publish it against the identity read before the build ([ADR-EVIDENCE-IDENTITY](../docs/baseline.mara.md)).

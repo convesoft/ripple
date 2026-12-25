@@ -134,3 +134,83 @@ Before advancing the comparison point, account for every test in the baseline's 
 If an input change makes incremental reuse unsafe, Ripple chooses a full collection and names the paths that caused it. Publish the comparison point and coverage together. A failure leaves both intact.
 
 Comparing all paths against old collection revisions can bring back a change that a refresh already handled. Rewriting every test's collection revision would falsely suggest that each test ran again.
+
+---
+
+<a id="01MAP9TW7J6NF0EY57MA5Y557R"></a>
+
+## Read and publish the baseline as one value
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-BASELINE-VALUE |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PATH-BASE](#01MAN08925C9F1M6GNRDQHDHZS) |
+| Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
+| Justifies | [REQ-READ-ONLY](#01MAN0892VPGBYFAW1ZZRW3PVH) |
+
+The `baseline` module owns one value that holds everything a snapshot stores.
+
+| Part | Content |
+| --- | --- |
+| Path base | The Cargo workspace relative to the reported root. |
+| Context | The named inputs of the collection. |
+| Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
+| Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
+
+A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. Store each gap as a fixed code. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
+
+Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. It also lists the retained collection revisions, the tests with gaps, and the observed programs, which is everything `status` reports. SQL stays inside the store.
+
+The baseline lives at `target/ripple/baseline.sqlite` under the Cargo workspace unless `--baseline <path>` names another file. `cargo clean` removes it with the other build outputs.
+
+- Updating rows test by test would let a failed step leave evidence from two collections in one file.
+- A store that exposes its tables would tie selection and reports to the schema.
+
+---
+
+<a id="01MAP9TW7KQTFW1YVWPPFAKEYG"></a>
+
+## Derive the baseline identity from its evidence
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-EVIDENCE-IDENTITY |
+| Status | Accepted |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-BASELINE-IDENTITY](#01MAN08931BAS59BQG557JZEE8) |
+| Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
+
+The identity is a SHA-256 digest of the database format version, path base, context, comparison point, and every test's evidence, in one canonical order. The comparison point includes the stored items of each Rust file, since they decide what a later comparison finds. It leaves out the time of the refresh and every local path. The model computes it. No caller can set it.
+
+The store writes the identity into the header, so `status` reads it without loading the coverage. Loading the whole value recomputes the identity and rejects a snapshot that does not match.
+
+A writer names the identity it started from, or states that there was no baseline. The store refuses to publish if the current baseline has another identity. This stops a stale writer without a clock or a counter.
+
+- A random ID for each publication would change the caller's cache key when a rerun finds the same evidence. It would also hide a damaged file.
+- A digest of the file's bytes would need a full read for each `status`. SQLite can also store the same rows as different bytes.
+
+---
+
+<a id="01MAP9TW7KW2SQDD2QYVPJX44R"></a>
+
+## Record the collection context as named inputs
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-CONTEXT-INPUTS |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, features, compiler flags, Cargo profile, and nextest profile. A declared environment variable or runtime file adds a name of its own.
+
+Store text for a value that a person can act on, such as a toolchain version. Store a digest for file content and for every declared environment value, so a copied baseline carries no secret.
+
+Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
+
+Digest each manifest after parsing it and removing its `metadata` tables. Cargo ignores them when it builds, and Ripple reads its own configuration from one, so editing a path rule keeps the baseline compatible.
+
+- A field for each input would change the schema, the report, and the comparison whenever an input is added.
+- One digest of all inputs could not say which input differs.

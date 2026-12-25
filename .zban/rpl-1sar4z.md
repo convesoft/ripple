@@ -16,3 +16,7 @@ See [REQ-INPUT-RULES, REQ-TEST-SCOPE, RISK-INDIRECT-INPUTS](../docs/selection.ma
 - [ ] Match path globs against changed paths at the reported root. Verify whole binaries and named tests with a real nextest inventory.
 - [ ] Combine rule matches without duplicates. Verify that a rule adds a test with no hits and cannot override the requested suite.
 - [ ] Test both sides of a rename in a nested workspace. Report invalid rules with the field and the correction.
+
+## Shared contracts
+
+Read the rules from `[workspace.metadata.ripple]` as [ADR-CARGO-METADATA](../docs/interface.mara.md) describes. Own the configuration format version.

@@ -18,3 +18,7 @@ See [ADR-BASELINE, ADR-REFRESH-POINT, REQ-READ-ONLY, REQ-CONTEXT, REQ-BASELINE-I
 - [ ] Watch the baseline directory throughout inspection. Check a missing, incompatible, and usable baseline, including one copied to a shallow checkout. Verify that no side files appear.
 
 - [ ] Inspect a snapshot with retained coverage from A and a successful refresh at B. Check the reported comparison point and snapshot identity independently of each test's coverage origin.
+
+## Shared contracts
+
+Compare with `baseline::Context::differences` and report from the stored `Header` ([ADR-CONTEXT-INPUTS](../docs/baseline.mara.md)). Digest each manifest without its `metadata` tables. Read declared inputs from the configuration in [ADR-CARGO-METADATA](../docs/interface.mara.md).

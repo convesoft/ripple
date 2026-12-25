@@ -149,3 +149,63 @@ The npm package resolves its own native executable and provides typed operations
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 The first release provides `cargo ripple` and the npm package on Linux x86-64 and ARM64. Each supports full and incremental collection, local selection, and reuse of a compatible CI baseline on the same architecture.
+
+---
+
+<a id="01MAP9TW7KCHT2KPAH0424NFJG"></a>
+
+## Derive the JSON result and the exit status from one outcome
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-RESULT-OUTCOME |
+| Status | Accepted |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+| Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
+| Justifies | [REQ-FORMAT-VERSIONS](#01MAN08Z91Y1A71A8BTV44AY25) |
+
+Each command builds one report value in the library. The binary prints it and exits with the status that the same value names.
+
+| Field | Content |
+| --- | --- |
+| `report` | The report's name, such as `status`. |
+| `version` | The version of this report. It covers every field of the object. |
+| `outcome` | A stable code. Each code belongs to exactly one exit status. |
+| `failure` | Present for a failure or refusal. It holds `reason`, `recovery`, and `previous_baseline`. |
+
+`previous_baseline` is `intact`, `absent`, or `unverified`. Every other field belongs to the report. A request that Ripple cannot parse returns the report `usage` and exits with 1, because 2 means a refusal.
+
+Each report, the database, the configuration, and the exit status contract has its own version. The constant lives in the module that owns the format. `capabilities` lists the versions of the formats this build reads or writes.
+
+- One version for all reports would make every caller of `status` recheck after a change to the selection report.
+- Choosing the exit status apart from the result would let the two disagree.
+
+---
+
+<a id="01MAPADW9Z9SXRXPCEW1ND6GNA"></a>
+
+## Read the configuration from Cargo metadata
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-CARGO-METADATA |
+| Status | Accepted |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-FORMAT-VERSIONS](#01MAN08Z91Y1A71A8BTV44AY25) |
+| Justifies | [REQ-INPUT-RULES](selection.mara.md#01MAN06ZC0V1V70D1DP820SEM9) |
+
+Ripple reads its configuration from `[workspace.metadata.ripple]` in the workspace manifest. A project with a single crate can use `[package.metadata.ripple]`. The table holds `version = 1`, the path rules under `rule`, and the declared environment and runtime inputs. Reject an unknown field and name it.
+
+```toml
+[workspace.metadata.ripple]
+version = 1
+
+[[workspace.metadata.ripple.rule]]
+paths = ["packages/**"]
+filterset = "binary(host)"
+```
+
+Mara keeps its cargo-affected rules in the same place, so moving them means renaming one table. An edit to a path rule leaves the collection context as it was. Declaring an input adds a name to the context, so the next comparison reports it.
+
+- A separate `ripple.toml` would add a file to find in a nested workspace and a second place to look for test settings.
