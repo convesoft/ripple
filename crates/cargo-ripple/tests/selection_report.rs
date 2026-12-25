@@ -92,8 +92,8 @@ esac
 PATH="$REAL_PATH" exec cargo "$@"
 "#;
 
-/// A checkout with a baseline for these options of nextest.
-fn collected(suite: &[&str]) -> Project {
+/// The files of the fixture, without Git or ignore rules.
+fn workspace() -> Project {
     let project = Project::new();
     let root = project.root();
     write(&root, "Cargo.toml", MANIFEST);
@@ -118,12 +118,19 @@ fn collected(suite: &[&str]) -> Project {
     write(&root, "schemas/table.json", "{}");
     write(&root, "broken/notes.txt", "1");
     write(&root, "shared.txt", "1");
-    write(&root, ".gitignore", "target/\n");
     write(
         &root,
         ".config/nextest.toml",
         "[profile.ci]\ndefault-filter = \"not test(writes)\"\n",
     );
+    project
+}
+
+/// A checkout with a baseline for these options of nextest.
+fn collected(suite: &[&str]) -> Project {
+    let project = workspace();
+    let root = project.root();
+    write(&root, ".gitignore", "target/\n");
     git(&root, &["init", "-q"]);
     project.commit();
 
@@ -599,5 +606,58 @@ impl Project {
             log.contains(&format!("{count} tests run: {count} passed")),
             "{log}"
         );
+    }
+}
+
+/// A continuous integration run restores only the baseline, so `target` has no cache mark.
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn build_outputs_are_no_change_after_only_the_baseline_was_restored() {
+    for in_git in [true, false] {
+        let mut project = workspace();
+        let root = project.root();
+        if in_git {
+            git(&root, &["init", "-q"]);
+            project.commit();
+        }
+        let output = project.run(&["collect", "--full", "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let baseline = root.join(DEFAULT_PATH);
+        let content = fs::read(&baseline).unwrap();
+        fs::remove_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(baseline.parent().unwrap()).unwrap();
+        fs::write(&baseline, content).unwrap();
+
+        let select = |project: &Project, args: &[&str]| -> Json {
+            let output = project.run(&[&["select", "--json"], args].concat());
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        project.edit(LIBRARY, "{ 1 }", "{ 9 }");
+        let first = select(&project, &[]);
+        assert_eq!(first["changes"].as_array().unwrap().len(), 1, "{first}");
+        assert_eq!(first["selection"], "tests", "{first}");
+        assert!(root.join("target/debug").exists());
+        assert!(!root.join("target/CACHEDIR.TAG").exists());
+        assert_eq!(select(&project, &[]), first, "in Git: {in_git}");
+
+        // The caller can move the directory, and then `target` still holds outputs.
+        fs::create_dir(root.join("moved")).unwrap();
+        for _ in 0..2 {
+            let moved = select(&project, &["--", "--target-dir", "moved"]);
+            assert_eq!(moved, first, "in Git: {in_git}");
+        }
+        assert!(root.join("moved/debug").exists());
+        fs::remove_dir_all(root.join("moved")).unwrap();
+        // Cargo no longer names `target`, so nothing leaves out what is in it.
+        fs::remove_dir_all(root.join("target/debug")).unwrap();
+        fs::remove_file(root.join("target/.rustc_info.json")).unwrap();
+        fs::create_dir(root.join("variable")).unwrap();
+        project
+            .environment
+            .insert("CARGO_TARGET_DIR".into(), "variable".into());
+        for _ in 0..2 {
+            assert_eq!(select(&project, &[]), first, "in Git: {in_git}");
+        }
+        assert!(root.join("variable/debug").exists());
     }
 }

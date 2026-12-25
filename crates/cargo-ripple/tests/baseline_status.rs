@@ -284,7 +284,7 @@ fn test_id(name: &str) -> TestId {
 
 /// Every test ran at `revision`.
 fn baseline(directory: &Path, context: Context, revision: Option<Revision>) -> Baseline {
-    let snapshot = WorkspaceSnapshot::capture(directory, None, None).unwrap();
+    let snapshot = WorkspaceSnapshot::capture(directory, None, None, &[]).unwrap();
     let programs = [
         ArtifactId::Test(test_id("").binary),
         ArtifactId::Executable {
@@ -460,7 +460,7 @@ fn a_copied_baseline_keeps_its_identity_in_another_checkout() {
     // In a repository around the workspace, every stored path would start from another directory.
     git(project.dir.path(), &["init", "-q"]);
     let base = PathBase::of(&bare).unwrap();
-    let snapshot = WorkspaceSnapshot::capture(&bare, None, None).unwrap();
+    let snapshot = WorkspaceSnapshot::capture(&bare, None, None, &[]).unwrap();
     assert_eq!(
         (&base.root, &base.workspace),
         (&snapshot.root, &snapshot.workspace)

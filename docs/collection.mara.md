@@ -312,7 +312,7 @@ Rejected alternatives:
 
 A collection reads its inputs once Cargo has resolved the dependencies and before it compiles anything. If there was no `Cargo.lock`, Cargo has just written one. The context and the refresh point then hold the lockfile that the build uses, and `status` reports `usable` right after a first collection.
 
-In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files, cache directories, and the files of the baseline in use do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
+In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files, cache directories, untracked files in the target directory, and the files of the baseline in use do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
 
 The files of the baseline are the file that a publication writes, its lock file, its temporary file, and the files that SQLite names after it. Ripple recognizes them by the text of their paths. If `--baseline` names the file through a link, they are the file that the link names and the files beside that one, and the link itself counts as an input. So does any other symbolic or hard link that leads to the baseline. `Cargo.toml` and `Cargo.lock` always count, even if Ripple also uses `Cargo.lock` as the lock file of a baseline named `Cargo`.
 
@@ -320,7 +320,7 @@ After the run, Ripple reads the inputs and the context again. If one differs, th
 
 Collection assumes that nobody edits the workspace while it runs. It detects what two snapshots and the revision can show. A change that is undone before the second snapshot goes unnoticed. So does a change to a file outside the snapshot, such as an ignored file or one outside the root that `include!` reads.
 
-Ripple marks the `target` directory as a cache if it creates it, as Cargo does. Otherwise a workspace without ignore rules would take the build output for inputs.
+Ripple leaves out the target directory of the request as [REQ-WORKSPACE-CHANGES](selection.mara.md#01MAN06ZBG5DTM75EK74RT8V5W) describes. The directory can lack a cache mark, for example if only the baseline was restored into it. Ripple marks the directory as a cache if it creates it, as Cargo does. A later request with another target directory then leaves it out too.
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
 - Leaving the lockfile out of the comparison would hide a change to a dependency.

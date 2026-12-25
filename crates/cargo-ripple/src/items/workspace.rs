@@ -2,7 +2,8 @@
 //!
 //! Both listings cover the whole root, follow `.gitignore`, and leave out cache directories such
 //! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it. The
-//! files of the baseline in use never count.
+//! files of the baseline in use never count. Neither do untracked files in the output directories of
+//! the request, whether or not those are marked as caches.
 //!
 //! Opening a pipe waits for a writer. An ignore file that is a pipe is never opened and supplies
 //! no rules, so the listing can only grow.
@@ -87,17 +88,20 @@ impl WorkspaceSnapshot {
     /// Read the inputs of the Cargo workspace at `workspace`. Pass the snapshot to compare with
     /// as `known`. Its paths stay inputs even if this listing would leave them out. Only the paths
     /// of `baseline`, the one in use, are never inputs. No link is followed to find them.
+    ///
+    /// Take `outputs` from [`Workspace::output_directories`](crate::config::Workspace).
     // @mara implements ADR-OPTIONAL-GIT
     // @mara implements REQ-WORKSPACE-CHANGES
     pub fn capture(
         workspace: &Path,
         known: Option<&Self>,
         baseline: Option<&BaselineFiles>,
+        outputs: &[PathBuf],
     ) -> Result<Self, SnapshotError> {
         let workspace = canonical_workspace(workspace)?;
-        let (root, mut files) = match git_listing(&workspace)? {
+        let (root, mut files) = match git_listing(&workspace, outputs)? {
             Some(listing) => listing,
-            None => (workspace.clone(), walk(&workspace)?),
+            None => (workspace.clone(), walk(&workspace, outputs)?),
         };
         let relative = workspace.strip_prefix(&root).unwrap_or(Path::new(""));
         if let Some(known) = known.filter(|known| known.workspace == relative) {
@@ -160,7 +164,8 @@ impl PathBase {
         let root = if tracked {
             Some(git_root(&workspace)?)
         } else {
-            git_listing(&workspace)?.map(|(root, _)| root)
+            // No output directory holds the manifest.
+            git_listing(&workspace, &[])?.map(|(root, _)| root)
         };
         let git = root.is_some();
         let root = root.unwrap_or_else(|| workspace.clone());
@@ -189,12 +194,15 @@ fn in_repository(workspace: &Path) -> bool {
 }
 
 /// The checkout that holds a canonical workspace, with its files. `None` without one.
-fn git_listing(workspace: &Path) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>, SnapshotError> {
+fn git_listing(
+    workspace: &Path,
+    outputs: &[PathBuf],
+) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>, SnapshotError> {
     if !in_repository(workspace) {
         return Ok(None);
     }
     let root = git_root(workspace)?;
-    let files = git_files(&root)?.all;
+    let files = git_files(&root, outputs)?.all;
     // An unpacked archive can sit in an ignored directory of an unrelated repository.
     let holds_workspace = files.contains(&workspace.join("Cargo.toml"));
     Ok(holds_workspace.then_some((root, files)))
@@ -273,15 +281,16 @@ impl InputChange {
 }
 
 /// List files and links without Git, so that a copied tree yields the paths of its checkout.
-fn walk(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+fn walk(root: &Path, outputs: &[PathBuf]) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     let mut files = BTreeSet::new();
-    walk_directory(root, &mut Vec::new(), &mut files)?;
+    walk_directory(root, outputs, &mut Vec::new(), &mut files)?;
     Ok(files)
 }
 
 /// `rules` holds the ignore rules of the parent directories, outermost first.
 fn walk_directory(
     directory: &Path,
+    outputs: &[PathBuf],
     rules: &mut Vec<Gitignore>,
     files: &mut BTreeSet<PathBuf>,
 ) -> Result<(), SnapshotError> {
@@ -304,13 +313,13 @@ fn walk_directory(
             .map(|rules| rules.matched(&path, is_directory))
             .find(|matched| !matched.is_none())
             .is_some_and(|matched| matched.is_ignore());
-        if ignored || entry.file_name() == ".git" {
+        if ignored || entry.file_name() == ".git" || is_output(&path, outputs) {
             continue;
         }
         if !is_directory {
             files.insert(path);
         } else if !is_cache(&path) {
-            walk_directory(&path, rules, files)?;
+            walk_directory(&path, outputs, rules, files)?;
         }
     }
     if readable {
@@ -320,10 +329,14 @@ fn walk_directory(
 }
 
 /// Every path below the root of a Git checkout whose content is not that of the current commit.
-/// This covers the inputs that Git does not track and the submodules. It names no ignored file.
+/// This covers the inputs that Git does not track and the submodules. It names no ignored file and
+/// no untracked one in `outputs`.
 // @mara implements REQ-FULL-COLLECTION
-pub(crate) fn uncommitted(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
-    let untracked = git_files(root)?.untracked;
+pub(crate) fn uncommitted(
+    root: &Path,
+    outputs: &[PathBuf],
+) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+    let untracked = git_files(root, outputs)?.untracked;
     let relative = untracked
         .iter()
         .filter_map(|path| path.strip_prefix(root).ok());
@@ -355,7 +368,7 @@ struct GitFiles {
 }
 
 /// `root` must be the canonical top level of a checkout.
-fn git_files(root: &Path) -> Result<GitFiles, SnapshotError> {
+fn git_files(root: &Path, outputs: &[PathBuf]) -> Result<GitFiles, SnapshotError> {
     let mut files = GitFiles::default();
     let mut list = |arguments: &[&str], untracked: bool, walked: Option<&BTreeSet<PathBuf>>| {
         let output = git(root, arguments)?;
@@ -370,7 +383,7 @@ fn git_files(root: &Path) -> Result<GitFiles, SnapshotError> {
                     .take_while(|directory| *directory != root)
                     .any(is_cache)
             };
-            if untracked && cached() {
+            if untracked && (is_output(&path, outputs) || cached()) {
                 continue;
             }
             // Git lists a submodule or an embedded repository as one directory.
@@ -382,9 +395,9 @@ fn git_files(root: &Path) -> Result<GitFiles, SnapshotError> {
                     let nested = path.join(".git").exists() && git_root(&path)? == path;
                     let mut inner = GitFiles::default();
                     if nested {
-                        inner = git_files(&path)?;
+                        inner = git_files(&path, outputs)?;
                     } else {
-                        inner.all = walk(&path)?;
+                        inner.all = walk(&path, outputs)?;
                     }
                     files.untracked.extend(if nested && !untracked {
                         inner.untracked
@@ -407,7 +420,7 @@ fn git_files(root: &Path) -> Result<GitFiles, SnapshotError> {
     list(&["ls-files", "-z", "--cached"], false, None)?;
     if git_reads_a_pipe(root) {
         // Without `--exclude-standard`, Git reads no ignore file. The walk applies the usable ones.
-        let walked = walk(root)?;
+        let walked = walk(root, outputs)?;
         list(&["ls-files", "-z", "--others"], true, Some(&walked))?;
     } else {
         list(
@@ -495,6 +508,12 @@ pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, Snaps
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ))
     }
+}
+
+/// Whether the path lies below one of the directories. A link in place of one is an input itself.
+fn is_output(path: &Path, outputs: &[PathBuf]) -> bool {
+    let inside = |directory: &PathBuf| path != directory && path.starts_with(directory);
+    outputs.iter().any(inside)
 }
 
 /// Cargo marks its target directories with the [cache directory tag](https://bford.info/cachedir/).

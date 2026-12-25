@@ -266,12 +266,13 @@ fn replace(
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
     let own = BaselineFiles::of(file).map_err(Stop::Store)?;
+    let outputs = &workspace.output_directories;
     // @mara implements ADR-COLLECTION-INPUTS
     let require_clean = |except: Option<&Path>| {
         if checkout.is_none() {
             return Ok(());
         }
-        let mut paths = uncommitted(&base.root).map_err(Stop::Checkout)?;
+        let mut paths = uncommitted(&base.root, outputs).map_err(Stop::Checkout)?;
         paths.retain(|path| Some(path.as_path()) != except && !own.contains(&base.root.join(path)));
         match paths.is_empty() {
             true => Ok(()),
@@ -307,7 +308,7 @@ fn replace(
     })
     .map_err(Stop::Setup)?;
     let capture = |known| {
-        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known, Some(&own));
+        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known, Some(&own), outputs);
         snapshot.map_err(Stop::Checkout)
     };
     let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);

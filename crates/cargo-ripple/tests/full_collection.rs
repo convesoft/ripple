@@ -916,6 +916,43 @@ fn a_baseline_inside_the_checkout_does_not_make_it_dirty() {
     }));
 }
 
+/// Restoring only the baseline leaves `target` without a cache mark, and no ignore rule covers it.
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn build_outputs_without_a_cache_mark_are_no_inputs() {
+    for in_git in [true, false] {
+        let project = workspace();
+        let root = project.root();
+        if in_git {
+            git(&root, &["init", "-q"]);
+            commit(&root);
+        }
+        let collect = || {
+            let (report, _) = project.collect_with(&["--baseline", DEFAULT_PATH]);
+            report["result"].clone()
+        };
+        assert_eq!(collect(), "new-coverage");
+        if in_git {
+            // Not the build outputs, since a tracked file is an input wherever it lies.
+            git(&root, &["add", "Cargo.lock"]);
+            git(&root, &["commit", "-qm", "lockfile"]);
+        }
+        let baseline = root.join(DEFAULT_PATH);
+        let content = fs::read(&baseline).unwrap();
+        fs::remove_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(baseline.parent().unwrap()).unwrap();
+        fs::write(&baseline, content).unwrap();
+        for _ in 0..2 {
+            assert_eq!(collect(), "unchanged-coverage", "in Git: {in_git}");
+        }
+        assert!(!root.join("target/CACHEDIR.TAG").exists());
+        let stored = load(&baseline).unwrap().unwrap();
+        let mut paths = stored.inputs.keys().map(|path| path.as_path());
+        assert!(!paths.any(|path| path.starts_with("target")));
+    }
+}
+
 /// The names of the baseline neither hide a file that one of them links to nor one with a longer
 /// name.
 // @mara verifies REQ-FULL-COLLECTION

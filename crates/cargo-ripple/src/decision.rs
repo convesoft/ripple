@@ -144,7 +144,8 @@ impl Compared {
             inputs: baseline.inputs.clone(),
             baseline_files: BTreeSet::new(),
         };
-        let now = WorkspaceSnapshot::capture(&fit.workspace.root, Some(&before), Some(&own));
+        let (root, outputs) = (&fit.workspace.root, &fit.workspace.output_directories);
+        let now = WorkspaceSnapshot::capture(root, Some(&before), Some(&own), outputs);
         let now = now.map_err(|error| Stop::Unknown(FitError::Checkout(error)))?;
         let changes = before.changes_to(&now).map_err(Stop::Moved)?;
         let explained = fit.workspace.configuration.explained(changes.keys());

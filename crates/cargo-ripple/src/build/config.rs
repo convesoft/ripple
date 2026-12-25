@@ -346,8 +346,8 @@ fn path_setting(name: &str, path: &Path) -> String {
     format!("{name}={}", serde_json::Value::from(path.to_string_lossy()))
 }
 
-/// Cargo marks a target directory as a cache only if it creates the directory itself. Without the
-/// mark, a workspace without ignore rules would take every build output for an input.
+/// Cargo marks a target directory as a cache only if it creates the directory itself. The mark tells
+/// backup tools, and a later request that uses another target directory, to leave this one out.
 fn create_target(directory: &Path) -> io::Result<()> {
     if directory.exists() {
         return Ok(());
