@@ -331,6 +331,13 @@ fn a_skipped_binary_stays_in_the_inventory_and_a_renamed_one_leaves_it() {
 #[test]
 fn a_successful_discovery_can_be_empty_but_a_failed_one_cannot() {
     let dir = workspace();
+    // The deprecated platform option removes whole binaries from both inventories.
+    let host = nextest(&dir, &["--platform-filter", "host"], &[])
+        .discover()
+        .unwrap();
+    assert!(host.binaries().is_empty());
+    assert!(host.eligible().is_empty());
+
     let empty = nextest(&dir, &[], &["-E", "test(=missing)"])
         .discover()
         .unwrap();

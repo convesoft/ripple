@@ -16,13 +16,14 @@ use crate::PackageName;
 const MAX_FILTERSET_BYTES: usize = 100 * 1024;
 
 /// How to call nextest for one requested suite.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Nextest {
     pub working_directory: PathBuf,
     /// Changes to the inherited environment. `None` removes a variable.
     pub environment: BTreeMap<OsString, Option<OsString>>,
     /// Options for every call. They choose packages, targets, features, the Cargo profile, the
-    /// nextest profile, and configuration files. Never include a test filter.
+    /// nextest profile, and configuration files. Include the deprecated `--platform-filter`
+    /// here because it removes whole binaries. Keep case filters in `filter_args`.
     pub common_args: Vec<OsString>,
     /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
     /// and the test binary arguments starting with `--`.
