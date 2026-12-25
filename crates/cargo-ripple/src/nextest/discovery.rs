@@ -92,35 +92,8 @@ impl Nextest {
             return Err(DiscoveryError::Incomplete(incomplete));
         }
 
-        let (mut filtered, _) = self.list(&[], &self.filter_args)?;
-        let mut eligible = BTreeSet::new();
-        for (id, binary) in &binaries {
-            let Some(suite) = filtered
-                .remove(id)
-                .filter(|s| s.binary_path == binary.path && s.binary_name == binary.name)
-            else {
-                return Err(DiscoveryError::Changed(id.clone()));
-            };
-            // Only a skipped binary can omit its cases. A listed binary retains mismatches.
-            if suite.status != ListStatus::Listed && suite.testcases.is_empty() {
-                continue;
-            }
-            if suite.status != ListStatus::Listed || suite.testcases.keys().ne(binary.cases.iter())
-            {
-                return Err(DiscoveryError::Changed(id.clone()));
-            }
-            for (name, case) in suite.testcases {
-                if case.matches() {
-                    eligible.insert(TestId {
-                        binary: id.clone(),
-                        name,
-                    });
-                }
-            }
-        }
-        if let Some((id, _)) = filtered.pop_first() {
-            return Err(DiscoveryError::Changed(id));
-        }
+        let (filtered, _) = self.list(&[], &self.filter_args)?;
+        let eligible = matching_cases(&binaries, filtered)?;
         Ok(TestSuite {
             nextest: self.clone(),
             binaries,
@@ -278,6 +251,19 @@ impl TestSuite {
         }
     }
 
+    /// The eligible tests that satisfy `filterset`. Nextest evaluates it against the requested build
+    /// without the user's filters, since a second `-E` would widen them.
+    // @mara implements REQ-TEST-SCOPE
+    pub fn matching(&self, filterset: &str) -> Result<BTreeSet<TestId>, DiscoveryError> {
+        let scope = ["--ignore-default-filter", "--run-ignored", "all"];
+        let (filtered, _) = self
+            .nextest
+            .list(&scope, &["-E".into(), filterset.into()])?;
+        let mut tests = matching_cases(&self.binaries, filtered)?;
+        tests.retain(|test| self.eligible.contains(test));
+        Ok(tests)
+    }
+
     /// Keep the selected tests that are eligible. Drop excluded and stale identities.
     pub fn plan<'a>(&self, selected: impl IntoIterator<Item = &'a TestId>) -> TestPlan<'_> {
         TestPlan {
@@ -315,6 +301,41 @@ impl TestPlan<'_> {
         }
         command
     }
+}
+
+/// The cases that a filtered listing of the same build matches.
+fn matching_cases(
+    binaries: &BTreeMap<TestBinaryId, TestBinary>,
+    mut filtered: BTreeMap<TestBinaryId, ListedSuite>,
+) -> Result<BTreeSet<TestId>, DiscoveryError> {
+    let mut matching = BTreeSet::new();
+    for (id, binary) in binaries {
+        let Some(suite) = filtered
+            .remove(id)
+            .filter(|s| s.binary_path == binary.path && s.binary_name == binary.name)
+        else {
+            return Err(DiscoveryError::Changed(id.clone()));
+        };
+        // Only a skipped binary can omit its cases. A listed binary retains mismatches.
+        if suite.status != ListStatus::Listed && suite.testcases.is_empty() {
+            continue;
+        }
+        if suite.status != ListStatus::Listed || suite.testcases.keys().ne(binary.cases.iter()) {
+            return Err(DiscoveryError::Changed(id.clone()));
+        }
+        for (name, case) in suite.testcases {
+            if case.matches() {
+                matching.insert(TestId {
+                    binary: id.clone(),
+                    name,
+                });
+            }
+        }
+    }
+    if let Some((id, _)) = filtered.pop_first() {
+        return Err(DiscoveryError::Changed(id));
+    }
+    Ok(matching)
 }
 
 /// Expressions whose union is exactly `tests`.

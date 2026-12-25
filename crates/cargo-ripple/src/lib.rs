@@ -4,6 +4,7 @@ pub mod baseline;
 pub mod build;
 pub mod capabilities;
 pub mod collection;
+pub mod config;
 pub mod items;
 pub mod nextest;
 pub mod report;

@@ -1,0 +1,343 @@
+//! Reads Ripple's configuration from the Cargo manifest and applies its path rules.
+//!
+//! The `ripple` table belongs in `[workspace.metadata]`, or in `[package.metadata]` for a single
+//! crate. Every problem in it is an error, since a rule dropped in silence would lose tests.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::items::SourcePath;
+use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+
+mod pattern;
+
+use pattern::Pattern;
+
+/// The configuration format that this build reads.
+// @mara implements REQ-FORMAT-VERSIONS
+pub const CONFIGURATION_VERSION: u64 = 1;
+
+/// The `ripple` table. Without one, there are no rules.
+#[derive(Clone, Debug, Default)]
+pub struct Configuration {
+    /// In the order of the manifest.
+    pub rules: Vec<PathRule>,
+}
+
+/// Tests to add when a matching path changes.
+#[derive(Clone, Debug)]
+pub struct PathRule {
+    /// The TOML path of the rule, such as `workspace.metadata.ripple.rule[0]`.
+    pub field: String,
+    pub filterset: String,
+    paths: Vec<Pattern>,
+}
+
+/// A rule that applies to a set of changes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleMatch {
+    /// An index into [`Configuration::rules`].
+    pub rule: usize,
+    /// The changed paths that the rule names.
+    pub paths: BTreeSet<SourcePath>,
+    /// The eligible tests that satisfy the filterset. Empty if the requested suite has none.
+    pub tests: BTreeSet<TestId>,
+}
+
+impl Configuration {
+    /// Read the workspace that `nextest` tests.
+    // @mara implements ADR-CARGO-METADATA
+    pub fn read(nextest: &Nextest) -> Result<Self, ConfigError> {
+        let mut command = nextest.cargo();
+        command.args(["metadata", "--no-deps", "--format-version=1"]);
+        if let Some(manifest) = nextest.option_values("--manifest-path", None).pop() {
+            command.arg("--manifest-path").arg(manifest);
+        }
+        // A manifest can need these to load, for example to find a registry it names.
+        for setting in nextest.option_values("--config", None) {
+            command.arg("--config").arg(setting);
+        }
+        let output = command.output().map_err(ConfigError::Start)?;
+        if !output.status.success() {
+            return Err(ConfigError::Failed {
+                status: output.status,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        let metadata: Metadata =
+            serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)?;
+
+        let workspace = metadata.workspace_root.join("Cargo.toml");
+        let shared = metadata.metadata.get("ripple");
+        let mut table = shared.map(|value| (workspace, "workspace.metadata.ripple", value));
+        for package in &metadata.packages {
+            let Some(value) = package.metadata.get("ripple") else {
+                continue;
+            };
+            let name = "package.metadata.ripple";
+            if shared.is_some() || metadata.packages.len() > 1 {
+                return Err(ConfigError::Invalid {
+                    manifest: package.manifest_path.clone(),
+                    field: name.into(),
+                    problem: "is only for a single crate without `[workspace.metadata.ripple]`. \
+                              Move its content to that table in the workspace manifest"
+                        .into(),
+                });
+            }
+            table = Some((package.manifest_path.clone(), name, value));
+        }
+        let Some((manifest, name, value)) = table else {
+            return Ok(Self::default());
+        };
+        Self::parse(&manifest, name, value)
+    }
+
+    fn parse(manifest: &Path, name: &str, value: &Value) -> Result<Self, ConfigError> {
+        let table = Table::new(manifest, name.into(), value)?;
+        // Another version can have other fields, so check it first.
+        let version = table.required("version", "Add `version = 1`")?;
+        if version.as_u64() != Some(CONFIGURATION_VERSION) {
+            return Err(table.invalid(
+                "version",
+                format!(
+                    "is {version}, but this build of Ripple reads version \
+                     {CONFIGURATION_VERSION}. Use a matching build or write `version = 1`"
+                ),
+            ));
+        }
+        table.reject_unknown(&["version", "rule"])?;
+
+        let mut rules = Vec::new();
+        if let Some(value) = table.fields.get("rule") {
+            let Some(values) = value.as_array() else {
+                let problem = format!("must be an array of tables. Write `[[{name}.rule]]`");
+                return Err(table.invalid("rule", problem));
+            };
+            for (index, value) in values.iter().enumerate() {
+                let field = format!("{name}.rule[{index}]");
+                rules.push(PathRule::parse(Table::new(manifest, field, value)?)?);
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    /// The rules that name at least one of the changed paths, with the tests they add. Take the
+    /// paths from [`WorkspaceSnapshot::changes_to`], which reports both sides of a rename.
+    ///
+    /// Nextest lists the tests once for each of these rules. It does not see the others, so an
+    /// invalid filterset goes unnoticed until its rule applies.
+    ///
+    /// [`WorkspaceSnapshot::changes_to`]: crate::items::workspace::WorkspaceSnapshot::changes_to
+    // @mara implements REQ-INPUT-RULES
+    // @mara implements REQ-PATH-BASE
+    pub fn matches<'a>(
+        &self,
+        suite: &TestSuite,
+        changed: impl IntoIterator<Item = &'a SourcePath>,
+    ) -> Result<Vec<RuleMatch>, RuleError> {
+        let mut paths = vec![BTreeSet::new(); self.rules.len()];
+        for path in changed {
+            for (rule, paths) in self.rules.iter().zip(&mut paths) {
+                if rule.paths.iter().any(|pattern| pattern.is_match(path)) {
+                    paths.insert(path.clone());
+                }
+            }
+        }
+        let mut matches = Vec::new();
+        for (index, (rule, paths)) in self.rules.iter().zip(paths).enumerate() {
+            if paths.is_empty() {
+                continue;
+            }
+            let tests = suite
+                .matching(&rule.filterset)
+                .map_err(|source| RuleError {
+                    field: format!("{}.filterset", rule.field),
+                    filterset: rule.filterset.clone(),
+                    source,
+                })?;
+            matches.push(RuleMatch {
+                rule: index,
+                paths,
+                tests,
+            });
+        }
+        Ok(matches)
+    }
+}
+
+impl PathRule {
+    fn parse(table: Table<'_>) -> Result<Self, ConfigError> {
+        table.reject_unknown(&["paths", "filterset"])?;
+
+        let example = "Write a list of path patterns, such as `paths = [\"packages/**\"]`";
+        let patterns = table.required("paths", example)?;
+        let patterns = patterns
+            .as_array()
+            .filter(|patterns| !patterns.is_empty())
+            .ok_or_else(|| table.invalid("paths", format!("names no paths. {example}")))?;
+        let mut paths = Vec::new();
+        for (index, pattern) in patterns.iter().enumerate() {
+            let pattern = Pattern::parse(pattern)
+                .map_err(|problem| table.invalid(&format!("paths[{index}]"), problem))?;
+            paths.push(pattern);
+        }
+
+        let example = "Write a nextest filterset, such as `filterset = \"binary(host)\"`";
+        let filterset = table.required("filterset", example)?;
+        let filterset = filterset
+            .as_str()
+            .ok_or_else(|| table.invalid("filterset", format!("is not a string. {example}")))?;
+        Ok(Self {
+            filterset: filterset.into(),
+            paths,
+            field: table.name,
+        })
+    }
+}
+
+/// A table in a manifest, with the name to use in an error.
+struct Table<'a> {
+    manifest: &'a Path,
+    name: String,
+    fields: &'a Map<String, Value>,
+}
+
+impl<'a> Table<'a> {
+    fn new(manifest: &'a Path, name: String, value: &'a Value) -> Result<Self, ConfigError> {
+        match value {
+            Value::Object(fields) => Ok(Self {
+                manifest,
+                name,
+                fields,
+            }),
+            _ => Err(ConfigError::Invalid {
+                manifest: manifest.into(),
+                field: name,
+                problem: format!("is {value}. Write a table"),
+            }),
+        }
+    }
+
+    fn required(&self, field: &str, correction: &str) -> Result<&'a Value, ConfigError> {
+        let value = self.fields.get(field);
+        value.ok_or_else(|| self.invalid(field, format!("is missing. {correction}")))
+    }
+
+    fn reject_unknown(&self, known: &[&str]) -> Result<(), ConfigError> {
+        match self
+            .fields
+            .keys()
+            .find(|field| !known.contains(&field.as_str()))
+        {
+            Some(field) => Err(self.invalid(
+                field,
+                format!(
+                    "is not a known field. Remove it or use one of `{}`",
+                    known.join("`, `")
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn invalid(&self, field: &str, problem: String) -> ConfigError {
+        ConfigError::Invalid {
+            manifest: self.manifest.into(),
+            field: format!("{}.{field}", self.name),
+            problem,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Start(io::Error),
+    /// Cargo rejected the workspace.
+    Failed {
+        status: ExitStatus,
+        stderr: String,
+    },
+    Unreadable(serde_json::Error),
+    Invalid {
+        manifest: PathBuf,
+        /// The TOML path of the field. Arrays count from 0.
+        field: String,
+        /// What is wrong and how to correct it. It reads on from the field.
+        problem: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start(error) => write!(f, "could not start cargo metadata: {error}"),
+            Self::Failed { status, stderr } => {
+                write!(f, "cargo metadata failed ({status}):\n{stderr}")
+            }
+            Self::Unreadable(error) => {
+                write!(f, "could not read the output of cargo metadata: {error}")
+            }
+            Self::Invalid {
+                manifest,
+                field,
+                problem,
+            } => write!(f, "{}: `{field}` {problem}", manifest.display()),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Start(error) => Some(error),
+            Self::Unreadable(error) => Some(error),
+            Self::Failed { .. } | Self::Invalid { .. } => None,
+        }
+    }
+}
+
+/// Nextest could not list the tests of a rule. It never means that the rule has none.
+#[derive(Debug)]
+pub struct RuleError {
+    /// The TOML path of the filterset.
+    pub field: String,
+    pub filterset: String,
+    pub source: DiscoveryError,
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not list the tests of `{}`, which is `{}`: {}",
+            self.field, self.filterset, self.source
+        )
+    }
+}
+
+impl std::error::Error for RuleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Cargo reports a missing `metadata` table as null, which has no fields either.
+#[derive(Deserialize)]
+struct Metadata {
+    workspace_root: PathBuf,
+    metadata: Value,
+    /// Only workspace members, because of `--no-deps`.
+    packages: Vec<Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    manifest_path: PathBuf,
+    metadata: Value,
+}
