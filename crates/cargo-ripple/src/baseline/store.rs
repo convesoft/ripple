@@ -155,8 +155,9 @@ pub(crate) fn publish_unless(
         });
     }
 
-    // SQLite would apply a journal of this name to the new file and delete it.
-    refuse_unsettled(&partial)?;
+    // SQLite would apply a journal of this name to the new file and delete it. A link at the
+    // name is about to be replaced, so the journals are those beside the name itself.
+    refuse_journals(&partial, &partial)?;
     // Every writer creates this file under the lock and holds the lock until the rename, so one that
     // exists now belongs to a writer that is gone.
     let partial = Partial::create(partial)?;
@@ -400,9 +401,13 @@ fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
 /// SQLite has to write to settle them. It would also apply them to a new baseline at this path.
 /// Ripple itself never leaves one. An empty file decides nothing.
 fn refuse_unsettled(path: &Path) -> Result<(), StoreError> {
-    let target = resolve(path)?;
+    refuse_journals(path, &resolve(path)?)
+}
+
+/// Refuse a journal with content beside `target`, the file that SQLite opens for `path`.
+fn refuse_journals(path: &Path, target: &Path) -> Result<(), StoreError> {
     for suffix in JOURNALS {
-        let beside = beside(&target, suffix);
+        let beside = beside(target, suffix);
         match fs::metadata(&beside) {
             Ok(metadata) if metadata.len() > 0 => {
                 let path = path.to_path_buf();

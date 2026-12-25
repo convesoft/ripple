@@ -558,6 +558,13 @@ fn a_journal_beside_the_temporary_name_is_kept_and_refused() {
         assert!(matches!(error, StoreError::Unsettled { .. }), "{error:?}");
         assert_eq!(fs::read(&journal).unwrap(), b"from another program");
         assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+        // A link at the temporary name does not move the journals that count.
+        let partial = file.with_file_name(PARTIAL);
+        symlink(file.with_file_name("elsewhere"), &partial).unwrap();
+        let error = publish(&file, &baseline('b'), Some(identity)).unwrap_err();
+        assert!(matches!(error, StoreError::Unsettled { .. }), "{error:?}");
+        assert_eq!(fs::read(&journal).unwrap(), b"from another program");
+        fs::remove_file(&partial).unwrap();
         fs::remove_file(&journal).unwrap();
     }
 }
