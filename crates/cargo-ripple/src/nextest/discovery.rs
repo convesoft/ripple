@@ -1,7 +1,7 @@
 //! Finds the tests eligible for a nextest run and restricts a run to a subset of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::path::PathBuf;
@@ -43,6 +43,7 @@ pub struct TestSuite {
     nextest: Nextest,
     binaries: BTreeMap<TestBinaryId, TestBinary>,
     eligible: BTreeSet<TestId>,
+    platforms: Platforms,
 }
 
 /// Why a test is or is not part of the requested suite.
@@ -59,7 +60,7 @@ pub enum Presence {
 /// Eligible tests and the invocation that established their eligibility.
 #[derive(Clone, Debug)]
 pub struct TestPlan<'suite> {
-    nextest: &'suite Nextest,
+    suite: &'suite TestSuite,
     tests: BTreeSet<TestId>,
 }
 
@@ -68,7 +69,8 @@ impl Nextest {
     // @mara implements REQ-TEST-SCOPE
     // @mara implements ADR-TWO-INVENTORIES
     pub fn discover(&self) -> Result<TestSuite, DiscoveryError> {
-        let complete = self.list(&["--ignore-default-filter", "--run-ignored", "all"], &[])?;
+        let (complete, platforms) =
+            self.list(&["--ignore-default-filter", "--run-ignored", "all"], &[])?;
         let mut binaries = BTreeMap::new();
         let mut incomplete = Vec::new();
         for (id, suite) in complete {
@@ -86,7 +88,7 @@ impl Nextest {
             return Err(DiscoveryError::Incomplete(incomplete));
         }
 
-        let mut filtered = self.list(&[], &self.filter_args)?;
+        let (mut filtered, _) = self.list(&[], &self.filter_args)?;
         let mut eligible = BTreeSet::new();
         for (id, binary) in &binaries {
             let Some(suite) = filtered.remove(id).filter(|s| s.binary_path == binary.path) else {
@@ -116,6 +118,7 @@ impl Nextest {
             nextest: self.clone(),
             binaries,
             eligible,
+            platforms,
         })
     }
 
@@ -123,7 +126,7 @@ impl Nextest {
         &self,
         scope: &[&str],
         filters: &[OsString],
-    ) -> Result<BTreeMap<TestBinaryId, ListedSuite>, DiscoveryError> {
+    ) -> Result<(BTreeMap<TestBinaryId, ListedSuite>, Platforms), DiscoveryError> {
         let output = self
             .command("list")
             .args(["--message-format", "json"])
@@ -146,11 +149,13 @@ impl Nextest {
             };
             (id, suite)
         });
-        Ok(suites.collect())
+        Ok((suites.collect(), list.rust_build_meta.platforms))
     }
 
-    fn command(&self, subcommand: &str) -> Command {
-        let mut command = Command::new("cargo");
+    /// Cargo in the requested directory and environment. `environment` can name another Cargo.
+    pub(crate) fn cargo(&self) -> Command {
+        let cargo = self.environment.get(OsStr::new("CARGO")).cloned().flatten();
+        let mut command = Command::new(cargo.unwrap_or_else(|| "cargo".into()));
         command.current_dir(&self.working_directory);
         for (name, value) in &self.environment {
             match value {
@@ -158,6 +163,36 @@ impl Nextest {
                 None => command.env_remove(name),
             };
         }
+        command
+    }
+
+    /// The value nextest sees for this variable.
+    pub(crate) fn variable(&self, name: &str) -> Option<OsString> {
+        match self.environment.get(OsStr::new(name)) {
+            Some(value) => value.clone(),
+            None => std::env::var_os(name),
+        }
+    }
+
+    /// The values of an option in `common_args`, written as two arguments or one.
+    pub(crate) fn option_values(&self, long: &str, short: Option<&str>) -> Vec<OsString> {
+        let mut values = Vec::new();
+        let mut args = self.common_args.iter();
+        while let Some(arg) = args.next() {
+            let Some(text) = arg.to_str() else { continue };
+            if text == long || Some(text) == short {
+                values.extend(args.next().cloned());
+            } else if let Some(value) = text.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
+                values.push(value.into());
+            } else if let Some(value) = short.and_then(|short| text.strip_prefix(short)) {
+                values.push(value.strip_prefix('=').unwrap_or(value).into());
+            }
+        }
+        values
+    }
+
+    fn command(&self, subcommand: &str) -> Command {
+        let mut command = self.cargo();
         command
             .args(["nextest", subcommand])
             .args(&self.common_args);
@@ -195,6 +230,24 @@ impl TestSuite {
         &self.eligible
     }
 
+    pub(crate) fn nextest(&self) -> &Nextest {
+        &self.nextest
+    }
+
+    /// The identity behind an ID that nextest reports. An ID starts with its package name, which
+    /// also names a binary outside the inventory.
+    pub(crate) fn binary_id(&self, nextest_id: &str) -> TestBinaryId {
+        let known = self.binaries.keys().find(|id| id.nextest_id == nextest_id);
+        known.cloned().unwrap_or_else(|| TestBinaryId {
+            package: PackageName(nextest_id.split("::").next().unwrap_or(nextest_id).into()),
+            nextest_id: nextest_id.into(),
+        })
+    }
+
+    pub(crate) fn platforms(&self) -> &Platforms {
+        &self.platforms
+    }
+
     pub fn presence(&self, test: &TestId) -> Presence {
         if self.eligible.contains(test) {
             Presence::Eligible
@@ -212,7 +265,7 @@ impl TestSuite {
     /// Keep the selected tests that are eligible. Drop excluded and stale identities.
     pub fn plan<'a>(&self, selected: impl IntoIterator<Item = &'a TestId>) -> TestPlan<'_> {
         TestPlan {
-            nextest: &self.nextest,
+            suite: self,
             tests: selected
                 .into_iter()
                 .filter(|test| self.eligible.contains(test))
@@ -227,14 +280,18 @@ impl TestPlan<'_> {
         &self.tests
     }
 
+    pub(crate) fn suite(&self) -> &TestSuite {
+        self.suite
+    }
+
     /// The `cargo nextest run` command for exactly this plan. The caller can append options that
     /// do not filter tests. For an empty plan, nextest runs nothing and exits with status 4.
     // @mara implements ADR-EXACT-EXECUTION
     // @mara implements ADR-TWO-INVENTORIES
     pub fn run_command(&self) -> Command {
-        let mut command = self.nextest.command("run");
+        let mut command = self.suite.nextest.command("run");
         command.args(["--ignore-default-filter", "--run-ignored", "all"]);
-        if self.nextest.no_capture() {
+        if self.suite.nextest.no_capture() {
             command.arg("--no-capture");
         }
         for filterset in filtersets(&self.tests) {
@@ -344,7 +401,37 @@ impl std::error::Error for DiscoveryError {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct TestList {
+    rust_build_meta: BuildMeta,
     rust_suites: BTreeMap<String, ListedSuite>,
+}
+
+#[derive(Deserialize)]
+struct BuildMeta {
+    platforms: Platforms,
+}
+
+/// Where nextest runs tests. Without `--target`, `targets` is empty.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Platforms {
+    pub host: BuildPlatform,
+    pub targets: Vec<BuildPlatform>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct BuildPlatform {
+    pub platform: Platform,
+    pub libdir: LibraryDirectory,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Platform {
+    pub triple: String,
+}
+
+/// The toolchain's `lib/rustlib/<triple>/lib`.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct LibraryDirectory {
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]

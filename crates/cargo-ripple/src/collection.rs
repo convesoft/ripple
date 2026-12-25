@@ -1,0 +1,205 @@
+//! Runs a planned suite once and keeps the coverage of each nextest attempt in memory.
+//!
+//! [`collect`] returns coverage only if nextest's own report accounts for exactly the planned
+//! tests and the collection runner saw every attempt.
+
+mod coverage;
+mod report;
+#[doc(hidden)]
+pub mod runner;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+
+pub use coverage::{AttemptCoverage, Coverage};
+pub use report::RunMismatch;
+
+use crate::build::{ArtifactId, BuildConfig, BuildOutput};
+use crate::nextest::{TestBinaryId, TestId, TestPlan};
+
+/// The results of a run that matched its plan. Tests can still have failed.
+#[derive(Clone, Debug)]
+pub struct Collection {
+    /// How nextest exited. `None` for an empty plan, which starts nothing.
+    pub status: Option<ExitStatus>,
+    /// Exactly the planned tests.
+    pub tests: BTreeMap<TestId, CollectedTest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CollectedTest {
+    /// Nextest's verdict after all retries.
+    pub passed: bool,
+    /// One entry per attempt, in order. Never empty.
+    pub attempts: Vec<AttemptCoverage>,
+}
+
+/// One process that nextest started for a test. Retries count from 1.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AttemptId {
+    pub test: TestId,
+    pub number: u32,
+}
+
+/// Run the plan and map the coverage of every attempt to Rust items.
+///
+/// Get the plan from [`BuildConfig::nextest`] and `output` from [`BuildConfig::build`] with the
+/// matching options. `root` is the directory that item paths are relative to, as in
+/// [`WorkspaceSnapshot::root`](crate::items::workspace::WorkspaceSnapshot::root). `run_args` are
+/// options of `cargo nextest run` that do not filter tests, such as `--retries`. Pass
+/// configuration, profiles and `--config` to [`BuildConfig::nextest`] instead.
+// @mara implements ADR-NEXTEST
+// @mara implements ADR-RUN-EVIDENCE
+// @mara implements REQ-COLLECTION-RESULTS
+pub fn collect(
+    config: &BuildConfig,
+    output: &BuildOutput,
+    root: &Path,
+    plan: &TestPlan<'_>,
+    run_args: &[OsString],
+) -> Result<Collection, CollectError> {
+    if plan.tests().is_empty() {
+        return Ok(Collection {
+            status: None,
+            tests: BTreeMap::new(),
+        });
+    }
+    let foreign = foreign_binaries(output, plan);
+    if !foreign.is_empty() {
+        return Err(CollectError::OtherBuild(foreign));
+    }
+    if let Some(setting) = runner::configured(plan.suite())? {
+        return Err(CollectError::RunnerConflict(setting));
+    }
+    let mapper = coverage::Mapper::new(plan.suite().platforms(), output, root)?;
+    let session = runner::Session::create(config, plan.suite().platforms())?;
+    let destination =
+        report::Destination::choose(plan.suite(), config.workspace_root(), session.directory())?;
+
+    let status = plan
+        .run_command()
+        .args(session.nextest_args())
+        .args(destination.nextest_args())
+        .args(run_args)
+        // An outer nextest run sets this. The runner would take a listing for a test.
+        .env_remove(runner::TEST_NAME)
+        .status()?;
+    let attempts = session.attempts(plan.suite())?;
+    let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
+    if let Some(mismatch) = report::compare(status, plan.tests(), &results, &attempts.directories) {
+        return Err(CollectError::Mismatch(Box::new(mismatch)));
+    }
+
+    let coverage = mapper.map(&attempts.directories)?;
+    let mut tests: BTreeMap<_, _> = results
+        .into_iter()
+        .map(|(test, result)| {
+            let collected = CollectedTest {
+                passed: result.passed,
+                attempts: Vec::new(),
+            };
+            (test, collected)
+        })
+        .collect();
+    // Attempts of one test are sorted by number.
+    for (attempt, coverage) in coverage {
+        if let Some(test) = tests.get_mut(&attempt.test) {
+            test.attempts.push(coverage);
+        }
+    }
+    Ok(Collection {
+        status: Some(status),
+        tests,
+    })
+}
+
+/// Planned test binaries that this build did not produce.
+fn foreign_binaries(output: &BuildOutput, plan: &TestPlan<'_>) -> BTreeSet<TestBinaryId> {
+    let binaries = plan.suite().binaries();
+    let built: BTreeSet<_> = output
+        .artifacts
+        .iter()
+        .map(|artifact| (&artifact.id, &artifact.path))
+        .collect();
+    let planned: BTreeSet<_> = plan.tests().iter().map(|test| &test.binary).collect();
+    planned
+        .into_iter()
+        .filter(|id| !built.contains(&(&ArtifactId::Test((*id).clone()), &binaries[id].path)))
+        .cloned()
+        .collect()
+}
+
+/// The run gave no complete evidence. No coverage is returned.
+#[derive(Debug)]
+pub enum CollectError {
+    Io(io::Error),
+    /// The plan names test binaries that the instrumented build did not produce.
+    OtherBuild(BTreeSet<TestBinaryId>),
+    /// This setting already configures a target runner for a platform under test.
+    RunnerConflict(String),
+    /// Nextest wrote no JUnit report for this run.
+    NoReport {
+        status: ExitStatus,
+        path: PathBuf,
+    },
+    InvalidReport {
+        status: ExitStatus,
+        path: PathBuf,
+        reason: String,
+    },
+    Mismatch(Box<RunMismatch>),
+}
+
+impl From<io::Error> for CollectError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for CollectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "could not collect coverage: {error}"),
+            Self::OtherBuild(binaries) => {
+                f.write_str("the instrumented build did not produce these test binaries:")?;
+                for binary in binaries {
+                    write!(f, " {}", binary.nextest_id)?;
+                }
+                f.write_str(". Use the same packages, targets and features for both")
+            }
+            Self::RunnerConflict(setting) => write!(
+                f,
+                "{setting} already sets a target runner. Collection needs its own. \
+                 Remove the setting while collecting"
+            ),
+            Self::NoReport { status, path } => write!(
+                f,
+                "nextest ({status}) reported no test results in {}",
+                path.display()
+            ),
+            Self::InvalidReport {
+                status,
+                path,
+                reason,
+            } => write!(
+                f,
+                "cannot use the results of nextest ({status}) in {}: {reason}",
+                path.display()
+            ),
+            Self::Mismatch(mismatch) => mismatch.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CollectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}

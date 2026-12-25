@@ -15,6 +15,10 @@ fn main() -> ExitCode {
         eprintln!("cargo-ripple: cannot run the compiler: {error}");
         return ExitCode::FAILURE;
     }
+    if let Some(error) = cargo_ripple::collection::runner::exec_if_invoked() {
+        eprintln!("cargo-ripple: cannot run the test: {error}");
+        return ExitCode::FAILURE;
+    }
     eprintln!("{}", notice());
     ExitCode::from(2)
 }

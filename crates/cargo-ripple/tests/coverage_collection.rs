@@ -1,0 +1,705 @@
+//! Collects coverage from disposable workspaces with the real Cargo, nextest and LLVM tools.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use cargo_ripple::PackageName;
+use cargo_ripple::build::{ArtifactId, BuildConfig, BuildOptions, BuildOutput};
+use cargo_ripple::collection::{
+    AttemptCoverage, AttemptId, CollectError, Collection, Coverage, RunMismatch, collect,
+};
+use cargo_ripple::items::changes::SourceChanges;
+use cargo_ripple::items::rust::RustSource;
+use cargo_ripple::items::{ItemId, SourcePath};
+use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
+
+struct Project {
+    _scratch: tempfile::TempDir,
+    base: PathBuf,
+    environment: BTreeMap<OsString, OsString>,
+}
+
+impl Project {
+    fn new() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        // Drop what the outer Cargo and nextest set, except the choice of toolchain.
+        let mut environment: BTreeMap<_, _> = std::env::vars_os()
+            .filter(|(name, _)| {
+                let name = name.to_string_lossy();
+                name == "CARGO"
+                    || !["CARGO", "NEXTEST", "RUSTC", "RUSTFLAGS", "LLVM_", "GIT_"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+            })
+            .collect();
+        environment.insert("CARGO_HOME".into(), base.join("cargo-home").into());
+        environment.insert("SCRATCH".into(), base.clone().into());
+        Self {
+            _scratch: scratch,
+            base,
+            environment,
+        }
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.base.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn script(&self, path: &str, content: &str) -> PathBuf {
+        self.write(path, content);
+        let path = self.base.join(path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn build(&self, args: &[&str]) -> Built {
+        let config = BuildConfig::prepare(BuildOptions {
+            directory: self.base.join("ws"),
+            environment: self.environment.clone(),
+            manifest_path: None,
+            global_args: vec!["--offline".into()],
+            ripple: env!("CARGO_BIN_EXE_cargo-ripple").into(),
+        })
+        .unwrap();
+        let output = config.build(args).unwrap();
+        Built {
+            root: self.base.join("ws"),
+            config,
+            output,
+        }
+    }
+}
+
+struct Built {
+    root: PathBuf,
+    config: BuildConfig,
+    output: BuildOutput,
+}
+
+impl Built {
+    fn nextest(&self, common_args: &[&str]) -> Nextest {
+        let args: Vec<_> = common_args.iter().map(Into::into).collect();
+        self.config.nextest(&args, &[])
+    }
+
+    /// Discover the suite and collect the named tests from it.
+    fn collect(
+        &self,
+        nextest: &Nextest,
+        tests: &[TestId],
+        run_args: &[&str],
+    ) -> Result<Collection, CollectError> {
+        let suite = nextest.discover().unwrap();
+        let plan = suite.plan(tests);
+        assert_eq!(plan.tests().len(), tests.len());
+        let run_args: Vec<_> = run_args.iter().map(Into::into).collect();
+        let result = collect(&self.config, &self.output, &self.root, &plan, &run_args);
+        let left: Vec<_> = fs::read_dir(self.root.join("target/ripple"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("collect-"))
+            .collect();
+        assert!(left.is_empty(), "collection left {left:?}");
+        result
+    }
+}
+
+fn package(name: &str, rest: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}")
+}
+
+fn test(binary: &str, name: &str) -> TestId {
+    TestId {
+        binary: TestBinaryId {
+            package: PackageName("app".into()),
+            nextest_id: format!("app::{binary}"),
+        },
+        name: name.into(),
+    }
+}
+
+fn item(path: &str, name: &str) -> ItemId {
+    ItemId {
+        source: SourcePath::new(path).unwrap(),
+        qualified_name: name.into(),
+    }
+}
+
+fn items(names: &[(&str, &str)]) -> BTreeSet<ItemId> {
+    names.iter().map(|(path, name)| item(path, name)).collect()
+}
+
+fn recorded(attempt: &AttemptCoverage) -> &Coverage {
+    match attempt {
+        AttemptCoverage::Recorded(coverage) => coverage,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn mismatch(result: Result<Collection, CollectError>) -> (RunMismatch, String) {
+    match result {
+        Err(CollectError::Mismatch(mismatch)) => {
+            let message = mismatch.to_string();
+            (*mismatch, message)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+const PROGRAM: &str = "\
+fn read() -> u32 {
+    shared() + 1
+}
+
+fn rename() -> u32 {
+    shared() + 2
+}
+
+fn shared() -> u32 {
+    engine::in_library()
+}
+
+fn main() {
+    let result = match std::env::args().nth(1).as_deref() {
+        Some(\"read\") => read(),
+        _ => rename(),
+    };
+    println!(\"{result}\");
+}
+";
+const MAIN: &str = "app/src/main.rs";
+const CALLS: &str = "app/tests/calls.rs";
+
+/// `app` links the shared library `engine`. Its tests start the `app` executable.
+fn program_workspace() -> Project {
+    let project = Project::new();
+    project.write(
+        "ws/Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"engine\"]\n",
+    );
+    project.write(
+        "ws/engine/Cargo.toml",
+        &package("engine", "[lib]\ncrate-type = [\"dylib\"]\n"),
+    );
+    project.write(
+        "ws/engine/src/lib.rs",
+        "pub fn in_library() -> u32 { 1 }\npub fn unused() -> u32 { 2 }\n",
+    );
+    project.write(
+        "ws/app/Cargo.toml",
+        &package("app", "[dependencies]\nengine = { path = \"../engine\" }\n"),
+    );
+    project.write("ws/app/src/main.rs", PROGRAM);
+    project.write(
+        "ws/app/tests/calls.rs",
+        r#"use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn start(program: impl Into<PathBuf>, action: &str) {
+    assert!(Command::new(program.into()).arg(action).status().unwrap().success());
+}
+
+/// Return once both tests are running.
+fn meet(own: &str, other: &str) {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    std::fs::write(scratch.join(own), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !scratch.join(other).exists() {
+        assert!(Instant::now() < deadline, "the tests did not overlap");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn test_read() {
+    meet("read", "rename");
+    start(env!("CARGO_BIN_EXE_app"), "read");
+}
+
+#[test]
+fn test_rename() {
+    meet("rename", "read");
+    start(env!("CARGO_BIN_EXE_app"), "rename");
+}
+
+#[test]
+fn copied() {
+    let copy = PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("another name");
+    std::fs::copy(env!("CARGO_BIN_EXE_app"), &copy).unwrap();
+    start(copy, "read");
+}
+
+#[test]
+fn library() {
+    assert_eq!(engine::in_library(), 1);
+}
+
+#[test]
+fn retried() {
+    if std::env::var("NEXTEST_ATTEMPT").unwrap() == "1" {
+        start(env!("CARGO_BIN_EXE_app"), "read");
+        panic!("the first attempt fails");
+    }
+    start(env!("CARGO_BIN_EXE_app"), "rename");
+}
+
+#[test]
+fn replaced() {
+    panic!("{}", Command::new("true").exec());
+}
+
+#[test]
+fn child_then_replaced() {
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    replaced();
+}
+
+/// Write a profile next to the ones of this attempt.
+fn add_profile(content: &str) {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::write(pattern.with_file_name("added.profraw"), content).unwrap();
+}
+
+#[test]
+fn empty_profile() {
+    add_profile("");
+}
+
+#[test]
+fn garbled_profile() {
+    add_profile("garbled");
+}
+
+#[test]
+fn outdated_program() {
+    start(PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("outdated"), "read");
+}
+
+macro_rules! define {
+    ($name:ident) => {
+        fn $name() {}
+    };
+}
+define!(generated);
+
+#[test]
+fn environment() {
+    generated();
+    assert_eq!(std::env::var_os("RUSTC_WRAPPER"), std::env::var_os("EXPECTED_WRAPPER"));
+}
+"#,
+    );
+    project
+}
+
+fn app() -> ArtifactId {
+    ArtifactId::Executable {
+        package: PackageName("app".into()),
+        target: "app".into(),
+    }
+}
+
+// @mara verifies REQ-ATTRIBUTION
+// @mara verifies ADR-NEXTEST
+#[test]
+fn an_edit_selects_the_concurrent_test_that_ran_the_changed_item() {
+    let project = program_workspace();
+    let built = project.build(&["--test", "calls"]);
+    let tests = [test("calls", "test_read"), test("calls", "test_rename")];
+    let nextest = built.nextest(&["--test", "calls"]);
+    let collection = built
+        .collect(&nextest, &tests, &["--test-threads", "2"])
+        .unwrap();
+    assert!(collection.status.unwrap().success());
+
+    let coverage: BTreeMap<_, _> = collection
+        .tests
+        .iter()
+        .map(|(test, result)| {
+            assert!(result.passed);
+            assert_eq!(result.attempts.len(), 1);
+            (test.name.as_str(), recorded(&result.attempts[0]))
+        })
+        .collect();
+    for (name, action) in [("test_read", "read"), ("test_rename", "rename")] {
+        let expected = items(&[
+            (CALLS, "meet"),
+            (CALLS, "start"),
+            (CALLS, name),
+            (MAIN, "main"),
+            (MAIN, action),
+            (MAIN, "shared"),
+            ("engine/src/lib.rs", "in_library"),
+        ]);
+        assert_eq!(coverage[name].items, expected);
+        assert_eq!(coverage[name].unmapped, BTreeSet::new());
+        let programs = [app(), ArtifactId::Test(tests[0].binary.clone())];
+        assert_eq!(coverage[name].programs, programs.into());
+    }
+
+    let selected = |old: &str, new: &str| -> Vec<&str> {
+        assert_eq!(PROGRAM.matches(old).count(), 1);
+        let parse = |text: &str| RustSource::parse(SourcePath::new(MAIN).unwrap(), text.as_bytes());
+        let edited = parse(&PROGRAM.replace(old, new));
+        let changes = SourceChanges::between(Some(&parse(PROGRAM)), Some(&edited));
+        assert!(changes.uncertain.is_empty());
+        coverage
+            .iter()
+            .filter(|(_, coverage)| !coverage.items.is_disjoint(&changes.changed))
+            .map(|(name, _)| *name)
+            .collect()
+    };
+    assert_eq!(selected("shared() + 1", "shared() + 10"), ["test_read"]);
+    assert_eq!(selected("shared() + 2", "shared() + 20"), ["test_rename"]);
+    assert_eq!(
+        selected("engine::in_library()", "engine::in_library() + 1"),
+        ["test_read", "test_rename"]
+    );
+    let none: [&str; 0] = [];
+    assert_eq!(selected("fn read()", "// A comment.\nfn read()"), none);
+}
+
+// @mara verifies REQ-ATTRIBUTION
+// @mara verifies ADR-BUILD-IDS
+#[test]
+fn copies_libraries_and_retries_keep_their_own_coverage() {
+    let mut project = program_workspace();
+    let wrapper = project.script("wrapper", "#!/bin/sh\nexec \"$@\"\n");
+    for name in ["RUSTC_WRAPPER", "EXPECTED_WRAPPER"] {
+        project
+            .environment
+            .insert(name.into(), wrapper.clone().into());
+    }
+    // Keep an instrumented executable that the next build replaces.
+    project.write("ws/app/src/main.rs", &PROGRAM.replace("+ 1", "+ 3"));
+    let outdated = project.build(&["--test", "calls"]).output;
+    let program = outdated.artifacts.iter().find(|a| a.id == app()).unwrap();
+    fs::copy(&program.path, project.base.join("outdated")).unwrap();
+    project.write("ws/app/src/main.rs", PROGRAM);
+
+    let built = project.build(&["--test", "calls"]);
+    let names = [
+        "child_then_replaced",
+        "copied",
+        "empty_profile",
+        "environment",
+        "garbled_profile",
+        "library",
+        "outdated_program",
+        "replaced",
+        "retried",
+    ];
+    let tests = names.map(|name| test("calls", name));
+    let nextest = built.nextest(&["--test", "calls"]);
+    let collection = built
+        .collect(&nextest, &tests, &["--retries", "1", "--no-fail-fast"])
+        .unwrap();
+    assert!(collection.status.unwrap().success());
+    assert!(collection.tests.values().all(|result| result.passed));
+    let attempts = |name: &str| &collection.tests[&test("calls", name)].attempts[..];
+    let harness = ArtifactId::Test(tests[0].binary.clone());
+
+    let [copied] = attempts("copied") else {
+        panic!("one attempt")
+    };
+    assert!(recorded(copied).items.contains(&item(MAIN, "read")));
+    assert!(!recorded(copied).items.contains(&item(MAIN, "rename")));
+    assert_eq!(recorded(copied).programs, [app(), harness.clone()].into());
+
+    // The test links the same library as the executable and never starts the executable.
+    let [library] = attempts("library") else {
+        panic!("one attempt")
+    };
+    assert_eq!(
+        recorded(library).items,
+        items(&[(CALLS, "library"), ("engine/src/lib.rs", "in_library")])
+    );
+    assert_eq!(recorded(library).programs, [harness].into());
+
+    let [first, second] = attempts("retried") else {
+        panic!("two attempts")
+    };
+    for (attempt, ran, other) in [(first, "read", "rename"), (second, "rename", "read")] {
+        assert!(recorded(attempt).items.contains(&item(MAIN, ran)));
+        assert!(!recorded(attempt).items.contains(&item(MAIN, other)));
+    }
+
+    // A macro outside every function defined the code that ran.
+    let [environment] = attempts("environment") else {
+        panic!("one attempt")
+    };
+    assert_eq!(
+        recorded(environment).unmapped,
+        [built.root.join(CALLS)].into()
+    );
+
+    assert!(matches!(
+        attempts("garbled_profile"),
+        [AttemptCoverage::Unusable(reason)] if !reason.is_empty()
+    ));
+    for (name, cause) in [
+        ("empty_profile", "empty profile"),
+        ("outdated_program", "outside the instrumented build"),
+    ] {
+        let [AttemptCoverage::Incomplete { known, reason }] = attempts(name) else {
+            panic!("{:?}", attempts(name))
+        };
+        assert!(reason.contains(cause), "{reason}");
+        assert!(known.items.contains(&item(CALLS, name)));
+    }
+
+    // Both passed. One left no profile, and the other left only its child's.
+    assert_eq!(attempts("replaced"), [AttemptCoverage::Missing]);
+    let [AttemptCoverage::Incomplete { known, .. }] = attempts("child_then_replaced") else {
+        panic!("{:?}", attempts("child_then_replaced"))
+    };
+    assert_eq!(known.programs, [app()].into());
+    assert!(known.items.contains(&item(MAIN, "read")));
+
+    let stray = fs::read_dir(built.root.join("app"))
+        .unwrap()
+        .any(|entry| entry.unwrap().path().extension() == Some("profraw".as_ref()));
+    assert!(!stray, "a listing wrote a profile into the source tree");
+}
+
+/// Two test binaries repeat the names `one` and `two`. Only `first` has the failing `broken`.
+fn plain_workspace() -> Project {
+    let project = Project::new();
+    project.write("ws/Cargo.toml", &package("app", ""));
+    project.write("ws/src/lib.rs", "");
+    let cases = "#[test] fn one() {}\n#[test] fn two() {}\n";
+    let broken = "#[test] fn broken() { panic!() }\n";
+    project.write("ws/tests/first.rs", &format!("{cases}{broken}"));
+    project.write("ws/tests/second.rs", cases);
+    project
+}
+
+fn set(tests: &[TestId]) -> BTreeSet<TestId> {
+    tests.iter().cloned().collect()
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+#[test]
+fn a_run_that_differs_from_its_plan_names_every_difference() {
+    let mut project = plain_workspace();
+    // Stands in for a nextest that runs `second` when asked for `first`.
+    let cargo = project.environment[&OsString::from("CARGO")].clone();
+    let swapping = project.script(
+        "cargo-swap",
+        r#"#!/bin/sh
+if [ -e "$SCRATCH/swap" ] && [ "$1 $2" = "nextest run" ]; then
+    for arg; do
+        shift
+        case $arg in binary_id*) arg=$(printf %s "$arg" | sed s/first/second/) ;; esac
+        set -- "$@" "$arg"
+    done
+fi
+exec "$REAL_CARGO" "$@"
+"#,
+    );
+    project.environment.insert("REAL_CARGO".into(), cargo);
+    project.environment.insert("CARGO".into(), swapping.into());
+    let built = project.build(&[]);
+    let nextest = built.nextest(&[]);
+    let [one, two, broken] = ["one", "two", "broken"].map(|name| test("first", name));
+    let other = test("second", "one");
+
+    let plan = [one.clone(), broken.clone()];
+    let failed = built.collect(&nextest, &plan, &["--no-fail-fast"]).unwrap();
+    assert_eq!(failed.status.unwrap().code(), Some(100));
+    assert!(failed.tests[&one].passed);
+    assert!(!failed.tests[&broken].passed);
+    recorded(&failed.tests[&broken].attempts[0]);
+
+    // The failure cancels the rest of the run.
+    let plan = [broken.clone(), one.clone(), two.clone()];
+    let args = ["--test-threads", "1", "--fail-fast"];
+    let (missing, message) = mismatch(built.collect(&nextest, &plan, &args));
+    assert_eq!(missing.missing, set(&[one.clone(), two]));
+    assert!(missing.unexpected.is_empty());
+    assert_eq!(missing.results, BTreeMap::from([(broken, false)]));
+    for line in [
+        "no result: app::first one",
+        "no result: app::first two",
+        "failed: app::first broken",
+    ] {
+        assert!(message.contains(line), "{message}");
+    }
+
+    let plan = [one.clone()];
+    let args = ["-E", "binary_id(=app::second) & test(=one)"];
+    let (extra, message) = mismatch(built.collect(&nextest, &plan, &args));
+    assert!(extra.missing.is_empty());
+    assert_eq!(extra.unexpected, set(std::slice::from_ref(&other)));
+    assert!(
+        message.contains("not planned: app::second one"),
+        "{message}"
+    );
+
+    project.write("swap", "");
+    let (swapped, message) = mismatch(built.collect(&nextest, &plan, &[]));
+    assert!(swapped.status.success());
+    assert_eq!(swapped.results.len(), plan.len());
+    assert_eq!(swapped.missing, set(&plan));
+    assert_eq!(swapped.unexpected, set(&[other]));
+    assert!(message.contains("no result: app::first one"), "{message}");
+    assert!(
+        message.contains("not planned: app::second one"),
+        "{message}"
+    );
+}
+
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies ADR-RUN-EVIDENCE
+#[test]
+fn conflicting_runners_and_bypassing_wrappers_stop_collection() {
+    let project = plain_workspace();
+    let built = project.build(&[]);
+    let one = test("first", "one");
+    let plan = std::slice::from_ref(&one);
+    let secret = "env TOKEN=do-not-print";
+
+    let conflict = |nextest: &Nextest| match built.collect(nextest, plan, &[]) {
+        Err(error @ CollectError::RunnerConflict(_)) => error.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let host = built.nextest(&[]);
+    let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    let variable = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        triple.to_uppercase().replace('-', "_")
+    );
+    let mut with_variable = host.clone();
+    with_variable
+        .environment
+        .insert(variable.clone().into(), Some(secret.into()));
+    let message = conflict(&with_variable);
+    assert!(message.contains(&variable), "{message}");
+    assert!(!message.contains("TOKEN"), "{message}");
+
+    let argument = format!("target.{triple}.runner=\"{secret}\"");
+    let message = conflict(&built.nextest(&["--config", &argument]));
+    assert!(message.contains(&triple), "{message}");
+    assert!(!message.contains("TOKEN"), "{message}");
+
+    let file = |condition: &str| {
+        let setting = format!("[target.'cfg({condition})']\nrunner = \"{secret}\"\n");
+        project.write("ws/.cargo/config.toml", &setting);
+    };
+    file("unix");
+    let message = conflict(&host);
+    assert!(message.contains("cfg(unix)"), "{message}");
+    assert!(!message.contains("TOKEN"), "{message}");
+    // A runner for another platform is no conflict.
+    file("windows");
+    built.collect(&host, plan, &[]).unwrap();
+
+    project.script("wrap", "#!/bin/sh\nexec \"$@\"\n");
+    let wrapper = |target_runner: &str| {
+        let script = project.base.join("wrap");
+        project.write(
+            "ws/.config/nextest.toml",
+            &format!(
+                "experimental = [\"wrapper-scripts\"]\n\
+                 [scripts.wrapper.plain]\ncommand = {{ command-line = [{script:?}] }}\n\
+                 target-runner = \"{target_runner}\"\n\
+                 [[profile.default.scripts]]\nfilter = \"test(=one)\"\nrun-wrapper = \"plain\"\n"
+            ),
+        );
+    };
+    wrapper("ignore");
+    let plan = [one.clone(), test("first", "two")];
+    let (bypassed, message) = mismatch(built.collect(&host, &plan, &[]));
+    assert!(bypassed.status.success());
+    assert!(bypassed.missing.is_empty() && bypassed.unexpected.is_empty());
+    let attempt = AttemptId {
+        test: one,
+        number: 1,
+    };
+    assert_eq!(bypassed.bypassed, [attempt].into());
+    assert!(
+        message.contains("bypassed collection: app::first one"),
+        "{message}"
+    );
+    assert!(message.contains("wrapper script"), "{message}");
+    for position in ["within-wrapper", "around-wrapper"] {
+        wrapper(position);
+        built.collect(&host, &plan, &[]).unwrap();
+    }
+}
+
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies ADR-RUN-EVIDENCE
+#[test]
+fn results_come_only_from_the_report_of_this_run() {
+    let project = plain_workspace();
+    let built = project.build(&[]);
+    let plan = [test("first", "one"), test("second", "one")];
+    // Nextest stops before it runs a test.
+    let invalid = ["--test-threads", "none"];
+    let no_report = |nextest: &Nextest| match built.collect(nextest, &plan, &invalid) {
+        Err(CollectError::NoReport { status, path }) => {
+            assert!(!status.success());
+            path
+        }
+        other => panic!("{other:?}"),
+    };
+    no_report(&built.nextest(&[]));
+
+    let foreign = BuildOutput::default();
+    let nextest = built.nextest(&[]);
+    let suite = nextest.discover().unwrap();
+    let result = collect(
+        &built.config,
+        &foreign,
+        &built.root,
+        &suite.plan(&plan),
+        &[],
+    );
+    let Err(CollectError::OtherBuild(binaries)) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        binaries,
+        plan.each_ref().map(|test| test.binary.clone()).into()
+    );
+    let empty = collect(&built.config, &foreign, &built.root, &suite.plan([]), &[]).unwrap();
+    assert!(empty.status.is_none() && empty.tests.is_empty());
+
+    // `child` inherits its report through `parent`. A setup script adds a suite to it.
+    project.write(
+        "ws/.config/nextest.toml",
+        "experimental = [\"setup-scripts\"]\n\
+         [scripts.setup.prepare]\ncommand = \"true\"\n\
+         [store]\ndir = \"kept\"\n\
+         [profile.parent.junit]\npath = \"mine.xml\"\nreport-skipped = \"all\"\n\
+         [profile.child]\ninherits = \"parent\"\ndefault-filter = \"not test(=two)\"\n\
+         [[profile.child.scripts]]\nfilter = \"all()\"\nsetup = \"prepare\"\n",
+    );
+    for nextest in [built.nextest(&["-P", "child"]), {
+        let mut nextest = built.nextest(&[]);
+        nextest
+            .environment
+            .insert("NEXTEST_PROFILE".into(), Some("child".into()));
+        nextest
+    }] {
+        let report = built.root.join("kept/child/mine.xml");
+        built.collect(&nextest, &plan, &[]).unwrap();
+        let written = fs::read(&report).unwrap();
+        assert!(String::from_utf8_lossy(&written).contains("@setup-script:prepare"));
+        // The report of the earlier run names the same tests.
+        assert_eq!(no_report(&nextest), report);
+        assert_eq!(fs::read(&report).unwrap(), written);
+        built.collect(&nextest, &plan, &[]).unwrap();
+        assert_ne!(fs::read(&report).unwrap(), written);
+    }
+}
