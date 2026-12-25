@@ -56,6 +56,8 @@ enum Command {
         cargo ripple collect --full\n  \
         Refresh only the tests that the changes since then affect:\n    \
         cargo ripple collect --diff\n  \
+        Use a directory that already holds files the tests look for beside a program:\n    \
+        cargo ripple collect --full --build-dir target/coverage\n  \
         Collect a suite with a feature and read the result in a script:\n    \
         cargo ripple collect --full --json -- --features slow | jq -r .result")]
     Collect {
@@ -68,6 +70,10 @@ enum Command {
         /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
         #[arg(long, value_name = "PATH")]
         baseline: Option<PathBuf>,
+        /// Build the instrumented programs in this directory, such as `<PATH>/debug/<program>`
+        /// [default: a directory below target/ripple whose name can change]
+        #[arg(long, value_name = "PATH")]
+        build_dir: Option<PathBuf>,
         /// The options for nextest that choose the suite, such as its features and profile
         #[arg(last = true, value_name = "NEXTEST_ARGS")]
         nextest_args: Vec<OsString>,
@@ -137,11 +143,12 @@ fn main() -> ExitCode {
                 full: _,
                 diff,
                 baseline,
+                build_dir,
                 nextest_args,
             } => match request(nextest_args) {
                 Ok(nextest) => {
                     let mode = if diff { Mode::Diff } else { Mode::Full };
-                    let report = collect(&nextest, baseline.as_deref(), mode);
+                    let report = collect(&nextest, baseline.as_deref(), build_dir.as_deref(), mode);
                     print_collected(&report, cli.json)
                 }
                 Err(usage) => print(&usage, cli.json),

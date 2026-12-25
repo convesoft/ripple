@@ -37,6 +37,7 @@ impl Project {
             manifest_path: None,
             global_args: vec!["--offline".into()],
             ripple: env!("CARGO_BIN_EXE_cargo-ripple").into(),
+            build_dir: None,
         })
         .unwrap();
         let output = config.build(args).unwrap();

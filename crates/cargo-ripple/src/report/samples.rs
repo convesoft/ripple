@@ -326,6 +326,7 @@ fn stopped() -> Vec<Stopped> {
         Stopped::StorageFailed => Stopped::StorageFailed,
         Stopped::DirtyCheckout { .. } => Stopped::DirtyCheckout { paths: paths() },
         Stopped::ConflictingReport => Stopped::ConflictingReport,
+        Stopped::UnusableBuildDir => Stopped::UnusableBuildDir,
         Stopped::NoTests => Stopped::NoTests,
         Stopped::ChangedInputs { .. } => Stopped::ChangedInputs {
             paths: paths(),

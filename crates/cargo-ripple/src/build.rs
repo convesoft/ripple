@@ -1,6 +1,7 @@
 //! An instrumented build kept apart from ordinary ones, and its runnable outputs.
 
 mod config;
+mod directory;
 mod output;
 #[doc(hidden)]
 pub mod wrapper;
@@ -8,6 +9,7 @@ pub mod wrapper;
 use std::path::PathBuf;
 
 pub use config::{BuildConfig, BuildOptions};
+pub(crate) use directory::usable;
 pub use output::BuildOutput;
 
 use crate::PackageName;

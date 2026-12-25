@@ -54,6 +54,11 @@ export interface RunOptions extends Omit<InspectOptions, "output"> {
 export interface CollectOptions extends RunOptions {
   /** `full` replaces the baseline. `diff` refreshes the tests that the changes affect. */
   readonly mode: "full" | "diff";
+  /**
+   * Where the instrumented programs go, such as `<buildDir>/debug/<program>`. The default is a
+   * directory whose name can change.
+   */
+  readonly buildDir?: string;
 }
 
 // @mara implements ADR-NODE-API
@@ -85,7 +90,9 @@ export function run(options: RunOptions = {}): Promise<Result<RunReport>> {
 
 /** Run tests with coverage and store what each one ran as the baseline. */
 export function collect(options: CollectOptions): Promise<Result<CollectReport>> {
-  return execute("collect", [`--${options.mode}`, ...suite(options)], options);
+  const { mode, buildDir } = options;
+  const directory = buildDir === undefined ? [] : [`--build-dir=${buildDir}`];
+  return execute("collect", [`--${mode}`, ...directory, ...suite(options)], options);
 }
 
 function suite({ baseline, nextestArgs = [] }: InspectOptions | RunOptions): string[] {

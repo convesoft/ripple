@@ -343,6 +343,8 @@ Ripple cannot tell any other untracked file there from a build output, even if t
 - Without Git, a source file inside the target directory is an input only if an earlier baseline lists it. A first collection with the target directory pointed at a directory of sources misses them. Keep sources out of the target directory or track them in Git.
 - If a link inside the target directory is retargeted, the change goes unnoticed.
 
+A collection treats the directory of `--build-dir` in the same way, as [ADR-BUILD-DIRECTORY](#01MAQ815HKTCQE1X0KZYVHZ62N) describes.
+
 Ripple marks the directory as a cache if it creates it, as Cargo does. A later request with another target directory then leaves it out too.
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
@@ -381,7 +383,7 @@ Some processes can outlive a collection:
 - In the foreground, a process below a tool, if it ignores Ctrl-C or if the signal went to Ripple alone. A blocked build script can go on after Cargo has ended.
 - Without the foreground, a process below a tool that has left the group of the tool.
 - In both cases, the tests of a nextest that is killed or that does not react to the second signal, and the children of a test that ignore the signal. These processes can write into the private directory after Ripple has removed it, which creates it again.
-- After SIGKILL to Ripple, its tools and `target/ripple/collect-*`.
+- After SIGKILL to Ripple, its tools and `target/ripple/collect-*`, or `ripple/collect-*` in the directory of `--build-dir`.
 
 The previous baseline stays intact in each case.
 
@@ -398,3 +400,70 @@ Rejected alternatives:
 - Passing the foreground of the terminal to each tool would need the job control of a shell.
 - A subreaper or a control group could reach every descendant. That is more machinery than the remaining cases justify.
 - Without a handler, each interrupted collection would leave its profiles on disk and give a caller no result to read.
+
+---
+
+<a id="01MAQ815HJJ2JP15B1WJPGJCJ0"></a>
+
+## Let the caller choose the directory of the instrumented build
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-BUILD-DIRECTORY |
+| Status | Draft |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+
+With `--build-dir <path>`, `collect --full` and `collect --diff` put the instrumented programs where `cargo build --target-dir <path>` would put ordinary ones. For example, `app` lies at `<path>/debug/app`, and a test that looks for `../tool-1.0/tool` from the directory of that program finds `<path>/tool-1.0/tool`. The caller can put such files there before the collection.
+
+A relative path starts from the current directory. Ripple creates a missing directory and leaves the files of the caller as they are. Only a file with the name of a build output is replaced, as Cargo does.
+
+A collection never gives a wrong baseline because another checkout or an ordinary build used the directory before. If the directory cannot be used safely, Ripple refuses before it writes to the directory and says how to go on.
+
+---
+
+<a id="01MAQ815HKTCQE1X0KZYVHZ62N"></a>
+
+## Give Cargo the chosen directory and keep the intermediate files apart
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-BUILD-DIRECTORY |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-BUILD-DIRECTORY](#01MAQ815HJJ2JP15B1WJPGJCJ0) |
+| Justifies | [REQ-INSTRUMENTATION](#01MAN07Q5DCXD142M4D2924AP8) |
+
+The directory of `--build-dir` is the target directory that Ripple gives to Cargo.
+
+| Path | Content |
+| --- | --- |
+| `<path>/<profile>/` | The programs, examples and libraries of the build. `<profile>` is `debug` by default and `release` with `--release`. |
+| `<path>/<triple>/<profile>/` | The same, if the request names a `--target`. |
+| `<path>/ripple/` | Private files of Ripple. Among them are the intermediate files of Cargo and the test binaries. |
+
+A test that looks for a file beside its own test binary, and not beside a program, does not find the files of the caller. The same holds in an ordinary build that sets `build.build-dir`. Without the option, the build stays in `target/ripple/build-<hash>`.
+
+The hash covers the choices of the compiler wrapper: the workspace root, the directories of external packages, which of these packages get coverage, and the wrapper of the user. Cargo sees none of them. It also gives a package of two checkouts the same name and compares only the times of the files, so it would reuse the crates of one checkout for the other. In the chosen directory, the hash names the directory of the intermediate files, `ripple/build-<hash>`. Each checkout and each plan therefore compiles its own crates. Cargo then puts the final artifacts into place again, even if nothing had to be compiled. Crates that an ordinary build left in the directory are never reused.
+
+One collection at a time can use a chosen directory. It holds a lock on `ripple/lock`, and a second one is refused. Otherwise one checkout could replace the programs while the tests of the other run. This refusal comes once Cargo has resolved the dependencies, so a missing `Cargo.lock` can exist afterwards. Every other one comes before anything is written.
+
+These directories are refused with the cause `unusable-build-dir`:
+
+- A path that is or goes through something other than a directory, or that is not UTF-8.
+- The target directory or the build directory of ordinary builds, or a directory that holds one of them. An instrumented program would replace an ordinary one.
+- A directory that holds the workspace or a package of it.
+- A directory that holds the baseline or a file that belongs to it, or that would take the place of one.
+
+Ripple follows symbolic links before it compares the paths. It does not check the links inside the directory, since a caller can link a tool there. It does not recognize the directory of an ordinary build of another workspace, or `target/<triple>` of this one. The result of the collection is correct there too, but the instrumented programs replace the ordinary ones until the next ordinary build.
+
+The directory is no input of the context. The commands `select` and `run` always use the ordinary target directory, so no baseline would ever fit if the directory counted. The place also changes neither what is compiled nor which functions a test runs. What can change a test is the content of the files that the caller puts there. These are the same undeclared files as those in an ordinary target directory. Name them under `runtime`, as [ADR-DECLARED-INPUTS](interface.mara.md#01MAPDTTQA4CX2DQXBVNKK5CDN) describes, so that a new version makes the baseline incompatible.
+
+During the collection, untracked files in the directory are no inputs and do not make a checkout differ from its commit. `status`, `select` and `run` do not know the directory. If it lies in the workspace but outside the target directory, only an ignore rule or a cache mark leaves its files out there. Without either, they count as added, which selects more tests and never fewer. Ripple marks the directory as a cache if it creates it. If the caller creates it, the caller adds an ignore rule. A directory outside the workspace, or below the target directory, needs neither.
+
+Rejected alternatives:
+
+- Reporting the directory in use would come too late, because the same command builds and runs the tests.
+- A fixed directory would still need a rule for two checkouts that share a target directory.
+- One directory for the final and the intermediate files would let Cargo reuse crates of another checkout or of an ordinary build. Ripple would have to refuse the directory after every change of the plan.
+- An environment variable or a configuration key would be a second way to say the same.

@@ -41,6 +41,8 @@ pub struct Workspace {
     ///
     /// [`WorkspaceSnapshot`]: crate::items::workspace::WorkspaceSnapshot
     pub output_directories: Vec<PathBuf>,
+    /// Every directory that ordinary builds of the request write to, even one that holds sources.
+    pub(crate) ordinary_directories: Vec<PathBuf>,
     pub configuration: Configuration,
 }
 
@@ -106,6 +108,7 @@ impl Workspace {
             .filter(|package| metadata.workspace_default_members.contains(&package.id));
         Ok(Self {
             output_directories: metadata.output_directories(nextest)?,
+            ordinary_directories: metadata.ordinary_directories(nextest),
             default_members: default_members
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
@@ -113,6 +116,12 @@ impl Workspace {
             members: metadata.members(),
             root: metadata.workspace_root,
         })
+    }
+
+    /// The workspace root and the directory of each member, as Cargo names them.
+    pub(crate) fn directories(&self) -> impl Iterator<Item = &Path> {
+        let members = self.members.keys().filter_map(|manifest| manifest.parent());
+        std::iter::once(&*self.root).chain(members)
     }
 
     /// Everything that defines local code: the workspace, its members, and the path dependencies
@@ -232,6 +241,15 @@ impl Metadata {
             .filter(|directory| !root.starts_with(directory))
             .filter(|directory| !packages.iter().any(|path| path.starts_with(directory)))
             .collect())
+    }
+
+    /// Cargo does not report the directory that `--target-dir` names.
+    fn ordinary_directories(&self, nextest: &Nextest) -> Vec<PathBuf> {
+        let mut directories = vec![self.target_directory.clone()];
+        directories.extend(self.build_directory.clone());
+        let requested = nextest.option_values("--target-dir").pop();
+        directories.extend(requested.map(|path| nextest.working_directory.join(path)));
+        directories
     }
 
     fn members(&self) -> BTreeMap<PathBuf, Member> {
@@ -581,6 +599,8 @@ struct Metadata {
     workspace_root: PathBuf,
     /// As configured, so it can hold `..`.
     target_directory: PathBuf,
+    /// Absent before Cargo 1.91.
+    build_directory: Option<PathBuf>,
     /// Package IDs.
     workspace_default_members: Vec<String>,
     metadata: Value,

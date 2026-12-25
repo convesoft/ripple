@@ -360,6 +360,7 @@ const collect = object(
           cause: code(
             "dirty-checkout",
             "conflicting-report",
+            "unusable-build-dir",
             "no-tests",
             "changed-inputs",
             "missing-results",

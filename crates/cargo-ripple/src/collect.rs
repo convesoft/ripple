@@ -13,7 +13,7 @@ use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
-use crate::build::{BuildConfig, BuildOptions};
+use crate::build::{BuildConfig, BuildOptions, usable};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
@@ -117,6 +117,8 @@ pub enum Cause {
     },
     /// Nextest would write its report over the baseline or a file that belongs to it.
     ConflictingReport,
+    /// The build cannot go into the directory that the caller chose.
+    UnusableBuildDir,
     /// The requested suite has no eligible test.
     NoTests,
     ChangedInputs {
@@ -165,6 +167,7 @@ impl Cause {
             Self::StorageFailed => ("storage-failed", Error),
             Self::DirtyCheckout { .. } => ("dirty-checkout", Refused),
             Self::ConflictingReport => ("conflicting-report", Refused),
+            Self::UnusableBuildDir => ("unusable-build-dir", Refused),
             Self::NoTests => ("no-tests", Refused),
             Self::ChangedInputs { .. } => ("changed-inputs", Refused),
             Self::MissingResults { .. } => ("missing-results", Refused),
@@ -242,6 +245,8 @@ enum Stop {
     Checkout(SnapshotError),
     Dirty(BTreeSet<PathBuf>),
     Setup(io::Error),
+    /// The reason.
+    BuildDir(String),
     Context(ContextError),
     Build(io::Error),
     Discovery(DiscoveryError),
@@ -325,11 +330,18 @@ impl<'a> Plan<'a> {
 }
 
 /// Collect the suite that `nextest` requests, and replace the baseline at `path` or at its usual
-/// place. Any failure leaves the previous baseline as it was.
+/// place. The instrumented build goes into `build_dir`, or into a directory that Ripple chooses. Any
+/// failure leaves the previous baseline as it was.
 // @mara implements REQ-FULL-COLLECTION
 // @mara implements REQ-DIFF-COLLECTION
 // @mara implements REQ-PUBLISH-BASELINE
-pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Collected> {
+// @mara implements REQ-BUILD-DIRECTORY
+pub fn collect(
+    nextest: &Nextest,
+    path: Option<&Path>,
+    build_dir: Option<&Path>,
+    mode: Mode,
+) -> Report<Collected> {
     let unverified = PreviousBaseline::Unverified;
     // The signals have their usual effect again once this goes out of scope.
     let watch = match Watch::start() {
@@ -342,7 +354,7 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
         stop.report(file, previous, fallback)
     };
     let mut fallback = Fallback::default();
-    let workspace = match Workspace::read(nextest) {
+    let mut workspace = match Workspace::read(nextest) {
         Ok(workspace) => workspace,
         Err(error) => return failed(Stop::Workspace(error), None, unverified, fallback),
     };
@@ -369,8 +381,20 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
         let stop = Stop::NoBaseline(file.clone());
         return failed(stop, Some(&file), state, fallback);
     }
+    let build_dir = build_dir.map(|path| nextest.working_directory.join(path));
+    let build_dir = build_dir.map(|path| usable(&path, &workspace, &file));
+    let build_dir = match build_dir.transpose() {
+        Ok(build_dir) => build_dir,
+        Err(reason) => return failed(Stop::BuildDir(reason), Some(&file), state, fallback),
+    };
+    // @mara implements ADR-BUILD-DIRECTORY
+    workspace.output_directories.extend(build_dir.clone());
+    let place = Destination {
+        file: &file,
+        build_dir,
+    };
     let previous = previous.as_ref();
-    match replace(nextest, &workspace, &file, previous, mode, &mut fallback) {
+    match replace(nextest, &workspace, place, previous, mode, &mut fallback) {
         Ok(result) => Report::success(Collected {
             baseline: file.display().to_string(),
             fallback,
@@ -380,11 +404,19 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
     }
 }
 
+/// Where a collection writes.
+struct Destination<'a> {
+    /// The baseline.
+    file: &'a Path,
+    /// The checked directory that the caller chose for the instrumented build.
+    build_dir: Option<PathBuf>,
+}
+
 /// `fallback` receives why a refresh needs the full suite, even if the collection fails later.
 fn replace(
     nextest: &Nextest,
     workspace: &Workspace,
-    file: &Path,
+    Destination { file, build_dir }: Destination<'_>,
     previous: Option<&Baseline>,
     mode: Mode,
     fallback: &mut Fallback,
@@ -441,8 +473,15 @@ fn replace(
         manifest_path: manifest_path.map(PathBuf::from),
         global_args: parts.global,
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
-    })
-    .map_err(Stop::Setup)?;
+        build_dir: build_dir.clone(),
+    });
+    let config = config.map_err(|error| match (&build_dir, error.kind()) {
+        (Some(directory), io::ErrorKind::WouldBlock) => Stop::BuildDir(format!(
+            "another collection is using {}",
+            directory.display()
+        )),
+        _ => Stop::Setup(error),
+    })?;
     let capture = |known| {
         let root = &workspace.root;
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
@@ -702,6 +741,12 @@ impl Stop {
                 error.to_string(),
                 "Change `junit.path` in the nextest profile, or move away what is at this path, \
                  then collect again",
+            ),
+            Self::BuildDir(reason) => (
+                Cause::UnusableBuildDir,
+                format!("cannot put the instrumented build into the chosen directory: {reason}"),
+                "Name a directory of its own with `--build-dir`, such as `target/coverage`, then \
+                 collect again",
             ),
             Self::Setup(error) => (
                 Cause::SetupFailed,

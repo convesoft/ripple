@@ -298,6 +298,12 @@ pub(crate) fn displaced_by(directory: &Path, path: &Path) -> Result<Option<PathB
     Ok(None)
 }
 
+/// The baseline or the file that belongs to it that lies below `directory`, which has no link in it.
+pub(crate) fn held_by(directory: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
+    let mut own = own_files(path)?.into_iter();
+    Ok(own.find(|own| own.starts_with(directory)))
+}
+
 /// Where the baseline at `path` and the files that belong to it are, or would be.
 fn own_files(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let path = destination(path)?;

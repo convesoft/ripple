@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
@@ -18,6 +18,7 @@ import {
   scratchDirectory,
   withParents,
   Workspace,
+  write,
 } from "./support.ts";
 
 let scratch: string;
@@ -147,6 +148,25 @@ test("agrees with the CLI after a collection", async () => {
   same(ran, cli("run", "--json"), 0);
   assert(ran.kind === "report" && ran.report.outcome === "success");
   assert.equal(ran.report.executed, 0);
+});
+
+// @mara verifies ADR-NODE-API
+// @mara verifies REQ-BUILD-DIRECTORY
+test("collects in the build directory of the caller", async () => {
+  // It starts with a hyphen, but it is no option.
+  const buildDir = "-build";
+  const file = path.join(workspace.directory, buildDir, "tool-1.0/tool");
+  write(path.dirname(file), { tool: "of the caller" });
+  const collected = await ripple.collect({ ...options, mode: "full", buildDir });
+  same(collected, cli("collect", "--full", "--json", `--build-dir=${buildDir}`), 0);
+  assert.equal(readFileSync(file, "utf8"), "of the caller");
+  assert(readdirSync(path.join(workspace.directory, buildDir)).includes("debug"));
+  rmSync(path.join(workspace.directory, buildDir), { recursive: true });
+
+  const refused = await ripple.collect({ ...options, mode: "diff", buildDir: "target" });
+  same(refused, cli("collect", "--diff", "--json", "--build-dir=target"), 2);
+  assert(refused.kind === "report" && refused.report.outcome === "refused");
+  assert.equal(refused.report.cause, "unusable-build-dir");
 });
 
 // @mara verifies ADR-NODE-API

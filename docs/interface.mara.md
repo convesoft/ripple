@@ -334,7 +334,7 @@ With `not-stored`, the field `cause` holds one of these codes. An error before R
 
 | Outcome | Causes |
 | --- | --- |
-| `refused` | `dirty-checkout`, `conflicting-report`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline`, `missing-baseline`, `hidden-tests` |
+| `refused` | `dirty-checkout`, `conflicting-report`, `unusable-build-dir`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline`, `missing-baseline`, `hidden-tests` |
 | `tests-failed` | `tests-failed` |
 | `error` | `invalid-workspace`, `unreadable-checkout`, `setup-failed`, `unknown-inputs`, `build-failed`, `discovery-failed`, `run-failed`, `storage-failed`, `interrupted` |
 
@@ -347,6 +347,8 @@ A `collect --full` that runs no test is refused with `no-tests`, whether a basel
 A baseline that Ripple may not read is `unreadable-baseline` for `collect --diff`, because a refresh starts from it. For `collect --full`, it is `storage-failed`, because Ripple cannot tell what it would replace.
 
 `conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, its temporary file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). It also means that nextest would create a directory in the place of one of them, either on the way to the report or for its store, `<store.dir>/<profile>`. A path such as `<baseline>-wal/../junit.xml` counts, because nextest creates the directory before the `..`. The cause is the same if something other than a regular file, such as a named pipe or a directory, has the place of the report. Ripple does not open it. Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. The path counts as nextest finds it after it has created the missing directories, so `missing/../pipe` leads to `pipe`. Ripple checks before the build, and again right before each start of nextest, since a build script can change the configuration. Before nextest lists tests, the check covers only its store, because a listing writes no report. The check before the run uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
+
+`unusable-build-dir` means that the instrumented build cannot safely go into the directory of `--build-dir`. [ADR-BUILD-DIRECTORY](collection.mara.md#01MAQ815HKTCQE1X0KZYVHZ62N) lists the cases.
 
 `changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
 
@@ -508,6 +510,7 @@ The package checks the name and the version of a report first, then every field.
 | `cwd` | All but `capabilitiesSync` | The directory to start in. The default is that of the Node process. |
 | `env` | All but `capabilitiesSync` | The complete environment. The default is that of the Node process. |
 | `baseline` | All but `capabilitiesSync` | The value of `--baseline`. |
+| `buildDir` | `collect` | The value of `--build-dir`. |
 | `nextestArgs` | All but `capabilitiesSync` | The options after `--`. |
 | `output` | All but `capabilitiesSync` | Where the output of the tools goes: `inherit`, which is the default, or `ignore`. `select`, `run`, and `collect` also accept a function that receives each chunk of bytes. |
 | `signal` | `select`, `run`, and `collect` | An `AbortSignal`. |

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::unix::fs::symlink;
@@ -26,17 +27,25 @@ pub struct BuildOptions {
     pub global_args: Vec<OsString>,
     /// The `cargo-ripple` executable, which also serves as the compiler wrapper.
     pub ripple: PathBuf,
+    /// Cargo's target directory for this build. `None` leaves the choice to Ripple.
+    pub build_dir: Option<PathBuf>,
 }
 
 /// An instrumented build with its own target and build directories.
 #[derive(Debug)]
 pub struct BuildConfig {
     options: BuildOptions,
+    /// Holds the plan and what Cargo builds under it, except for the final artifacts.
     pub(super) root: PathBuf,
+    /// Where Cargo puts the final artifacts.
+    target: PathBuf,
+    /// Keeps other collections out of a directory that the caller chose.
+    _lock: Option<File>,
     pub(super) plan: Plan,
     /// By Cargo package ID.
     pub(super) packages: HashMap<String, Package>,
-    /// Ordinary output directories. The first also contains this build.
+    /// Ordinary output directories, and the one that the caller chose. One of them contains this
+    /// build.
     pub(super) output_dirs: Vec<PathBuf>,
 }
 
@@ -89,8 +98,13 @@ impl BuildConfig {
     /// Read the dependency graph and set up the build directory. Nothing is compiled.
     ///
     /// Each distinct plan gets its own directory. Cargo cannot see a change in the wrapper's
-    /// choices and would otherwise reuse crates built under the previous plan.
+    /// choices and would otherwise reuse crates built under the previous plan. It would also reuse
+    /// those of another checkout if its files are older.
+    ///
+    /// The error has the kind [`io::ErrorKind::WouldBlock`] if another collection uses the directory
+    /// that the caller chose.
     // @mara implements REQ-INSTRUMENTATION
+    // @mara implements ADR-BUILD-DIRECTORY
     pub fn prepare(mut options: BuildOptions) -> io::Result<Self> {
         options.directory = options.directory.canonicalize()?;
         options.ripple = options.ripple.canonicalize()?;
@@ -111,11 +125,15 @@ impl BuildConfig {
         let content = serde_json::to_vec_pretty(&plan)?;
         let mut hasher = DefaultHasher::new();
         content.hash(&mut hasher);
-        let root = metadata
-            .target_directory
-            .join("ripple")
-            .join(format!("build-{:016x}", hasher.finish()));
         create_target(&metadata.target_directory)?;
+        let chosen = options.build_dir.clone();
+        if let Some(directory) = &chosen {
+            create_target(directory)?;
+        }
+        let own = chosen.as_ref().unwrap_or(&metadata.target_directory);
+        let own = own.join("ripple");
+        let lock = chosen.as_ref().map(|_| lock(&own)).transpose()?;
+        let root = own.join(format!("build-{:016x}", hasher.finish()));
         install(&root, &content, &options.ripple)?;
 
         Ok(Self {
@@ -129,10 +147,16 @@ impl BuildConfig {
                     (package.id, Package { name, dir, local })
                 })
                 .collect(),
-            output_dirs: [Some(metadata.target_directory), metadata.build_directory]
-                .into_iter()
-                .flatten()
-                .collect(),
+            target: chosen.clone().unwrap_or_else(|| root.join("target")),
+            output_dirs: [
+                Some(metadata.target_directory),
+                metadata.build_directory,
+                chosen,
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            _lock: lock,
             options,
             root,
             plan,
@@ -150,7 +174,7 @@ impl BuildConfig {
         // would override the configuration of the workspace they build.
         command
             .arg("--target-dir")
-            .arg(self.root.join("target"))
+            .arg(&self.target)
             .arg("--config")
             .arg(path_setting("build.build-dir", &self.root.join("build")))
             .arg("--config")
@@ -359,6 +383,19 @@ fn create_target(directory: &Path) -> io::Result<()> {
          # This file is a cache directory tag created by cargo-ripple.\n\
          # For information about cache directory tags see https://bford.info/cachedir/\n",
     )
+}
+
+/// Take the directory for this process, or fail at once. Two checkouts would otherwise replace each
+/// other's programs while their tests run.
+fn lock(directory: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(directory)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("lock"))?;
+    file.try_lock()?;
+    Ok(file)
 }
 
 fn install(root: &Path, plan: &[u8], ripple: &Path) -> io::Result<()> {
