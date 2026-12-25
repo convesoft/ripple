@@ -171,6 +171,36 @@ pub(crate) fn publish_unless(
     Ok(identity)
 }
 
+/// The names of one baseline and of the files that belong to it. None of them needs to exist yet.
+///
+/// The baseline is the file that a publication writes, so a link at the given path is followed as
+/// the store follows it. Beyond that only the text of a path decides. A link elsewhere that leads
+/// to one of these files can be an input, and so can the link that names the baseline.
+#[derive(Clone, Debug)]
+pub struct BaselineFiles {
+    files: Vec<PathBuf>,
+}
+
+impl BaselineFiles {
+    pub fn of(path: &Path) -> Result<Self, StoreError> {
+        let path = destination(path)?;
+        let mut files = vec![path.clone()];
+        files.extend(SIDE_FILES.map(|suffix| beside(&path, suffix)));
+        files.extend(Partial::path_for(&path));
+        Ok(Self { files })
+    }
+
+    /// Whether this absolute path is that of one of the files.
+    pub(crate) fn contains(&self, file: &Path) -> bool {
+        // A baseline named `Cargo` has its lock at `Cargo.lock`, which Cargo reads.
+        let cargo = |name| CARGO_INPUTS.iter().any(|input| name == *input);
+        !file.file_name().is_some_and(cargo) && self.files.iter().any(|own| own == file)
+    }
+}
+
+/// These files are inputs of every build, whatever the name of the baseline is.
+const CARGO_INPUTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+
 /// The new baseline until the rename. Only the writer that holds the lock may have one.
 struct Partial {
     path: PathBuf,

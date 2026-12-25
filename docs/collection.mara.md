@@ -312,7 +312,9 @@ Rejected alternatives:
 
 A collection reads its inputs once Cargo has resolved the dependencies and before it compiles anything. If there was no `Cargo.lock`, Cargo has just written one. The context and the refresh point then hold the lockfile that the build uses, and `status` reports `usable` right after a first collection.
 
-In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files and cache directories do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
+In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files, cache directories, and the files of the baseline in use do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
+
+The files of the baseline are the file that a publication writes, its lock file, its temporary file, and the files that SQLite names after it. Ripple recognizes them by the text of their paths. If `--baseline` names the file through a link, they are the file that the link names and the files beside that one, and the link itself counts as an input. So does any other symbolic or hard link that leads to the baseline. `Cargo.toml` and `Cargo.lock` always count, even if Ripple also uses `Cargo.lock` as the lock file of a baseline named `Cargo`.
 
 After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it. Ripple reads the revision with each snapshot. A commit during the collection counts as a changed input too, since the baseline would otherwise name one commit for tests that ran the code of another.
 
@@ -322,6 +324,7 @@ Ripple marks the `target` directory as a cache if it creates it, as Cargo does. 
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
 - Leaving the lockfile out of the comparison would hide a change to a dependency.
+- Leaving out what a link leads to, or each link that leads to the baseline, can hide an edit to a file that the build reads.
 
 ---
 

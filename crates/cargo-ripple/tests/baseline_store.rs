@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread};
 
 use cargo_ripple::PackageName;
-use cargo_ripple::baseline::store::{DEFAULT_PATH, StoreError, load, publish, read_header};
+use cargo_ripple::baseline::store::{
+    BaselineFiles, DEFAULT_PATH, StoreError, load, publish, read_header,
+};
 use cargo_ripple::baseline::{
     Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision, TestCoverage,
     TestEvidence, Value,
@@ -354,7 +356,7 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
     ] {
         let (first, second) = (tree(in_git), tree(in_git));
         let workspace = |tree: &TempDir| tree.path().join("tools");
-        let collected = WorkspaceSnapshot::capture(&workspace(&first), None).unwrap();
+        let collected = WorkspaceSnapshot::capture(&workspace(&first), None, None).unwrap();
         assert_eq!(collected.workspace, Path::new(path_base));
         let mut original = baseline('a');
         original.path_base = collected.workspace;
@@ -372,9 +374,10 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
             root: second.path().into(),
             workspace: loaded.path_base,
             inputs: loaded.inputs,
+            baseline_files: BTreeSet::new(),
         };
         let changes = |workspace: &Path| {
-            let current = WorkspaceSnapshot::capture(workspace, None).unwrap();
+            let current = WorkspaceSnapshot::capture(workspace, None, None).unwrap();
             let changes = stored.changes_to(&current)?;
             Ok::<_, PathBaseMismatch>(changes.into_keys().collect::<Vec<_>>())
         };
@@ -387,6 +390,138 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
             assert!(changes(second.path()).is_err());
         }
     }
+}
+
+/// The tree has no ignore rule and no cache marker, so nothing else keeps the files out.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_baseline_inside_the_tree_is_not_an_input() {
+    for (in_git, tracked) in [(false, false), (true, false), (true, true)] {
+        for place in [DEFAULT_PATH, "coverage.sqlite"] {
+            let new_tree = || {
+                let tree = TempDir::new().unwrap();
+                fs::create_dir(tree.path().join("src")).unwrap();
+                fs::write(tree.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+                fs::write(tree.path().join("src/lib.rs"), SOURCE).unwrap();
+                if in_git {
+                    git(tree.path(), &["init", "-q"]);
+                }
+                tree
+            };
+            let (first, second) = (new_tree(), new_tree());
+            let file = first.path().join(place);
+            let files = BaselineFiles::of(&file).unwrap();
+            let collected = WorkspaceSnapshot::capture(first.path(), None, Some(&files)).unwrap();
+            let mut original = baseline('a');
+            original.path_base = collected.workspace;
+            original.inputs = collected.inputs;
+            publish(&file, &original, None).unwrap();
+
+            let root = second.path();
+            let copy = root.join(place);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(&file, &copy).unwrap();
+            let name = copy.file_name().unwrap().to_str().unwrap();
+            let beside = |name: String| copy.with_file_name(name);
+            for suffix in [".lock", "-wal", "-journal", "-shm"] {
+                fs::write(beside(format!("{name}{suffix}")), "").unwrap();
+            }
+            fs::write(beside(format!(".{name}.partial")), "unfinished").unwrap();
+            if tracked {
+                git(root, &["add", "-f", "."]);
+            }
+
+            let loaded = load(&copy).unwrap().unwrap();
+            let mut stored = WorkspaceSnapshot {
+                root: root.into(),
+                workspace: loaded.path_base,
+                inputs: loaded.inputs,
+                baseline_files: BTreeSet::new(),
+            };
+            let changes = |stored: &WorkspaceSnapshot| {
+                let files = BaselineFiles::of(&copy).unwrap();
+                let current = WorkspaceSnapshot::capture(root, Some(stored), Some(&files)).unwrap();
+                let changes = stored.changes_to(&current).unwrap();
+                changes.into_keys().collect::<Vec<_>>()
+            };
+            assert_eq!(changes(&stored), [], "{in_git} {tracked} {place}");
+
+            // An earlier Ripple stored these paths, whether they still exist or not.
+            let gone = format!("{place}.lock");
+            fs::remove_file(root.join(&gone)).unwrap();
+            for own in [place, &gone] {
+                stored.inputs.insert(path(own), Input::Other(hash(9)));
+            }
+            assert_eq!(changes(&stored), [], "{in_git} {tracked} {place}");
+        }
+    }
+}
+
+/// Only the exact paths of the baseline are left out, whatever another path leads to.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_path_that_only_resembles_or_reaches_the_baseline_is_an_input() {
+    let tree = TempDir::new().unwrap();
+    let root = fs::canonicalize(tree.path()).unwrap();
+    let write = |name: &str| fs::write(root.join(name), name).unwrap();
+    let inputs = |baseline: &str| {
+        let files = BaselineFiles::of(&root.join(baseline)).unwrap();
+        let snapshot = WorkspaceSnapshot::capture(&root, None, Some(&files)).unwrap();
+        let names = snapshot.inputs.into_keys();
+        let names = names.map(|path| path.as_path().to_str().unwrap().to_owned());
+        names.collect::<BTreeSet<_>>()
+    };
+    let mut expected = BTreeSet::new();
+    fs::create_dir(root.join("sub")).unwrap();
+    for name in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "settings.txt",
+        "coverage.sqlite.txt",
+        ".coverage.sqlite.partial-settings.txt",
+        ".coverage.sqlite.partial-a1B2c",
+        ".coverage.sqlite.partial-a1B2c3d",
+        ".coverage.sqlite.partial-a1B2c_",
+        ".coverage.sqlite.partial-a1B2c3",
+        ".coverage.sqlite.partial-config",
+        "alias.lock",
+        "sub/coverage.sqlite",
+        "sub/.coverage.sqlite.partial-a1B2c3",
+    ] {
+        write(name);
+        expected.insert(name.to_owned());
+    }
+    write("coverage.sqlite");
+    write(".coverage.sqlite.partial");
+    symlink("settings.txt", root.join("coverage.sqlite-shm")).unwrap();
+    symlink("coverage.sqlite", root.join("link")).unwrap();
+    fs::hard_link(root.join("coverage.sqlite"), root.join("hard")).unwrap();
+    expected.extend(["link", "hard"].map(String::from));
+    for baseline in ["coverage.sqlite", "sub/../coverage.sqlite"] {
+        assert_eq!(inputs(baseline), expected, "{baseline}");
+    }
+    // `..` above the root of the file system leads nowhere else.
+    let above = format!("/..{}/coverage.sqlite", root.display());
+    assert_eq!(inputs(&above), expected);
+
+    // Ripple locks the file that the link names. The names beside the link are inputs.
+    symlink("coverage.sqlite", root.join("alias")).unwrap();
+    expected.insert("alias".into());
+    assert_eq!(inputs("alias"), expected);
+    fs::remove_file(root.join("alias")).unwrap();
+    expected.remove("alias");
+
+    // The lock of this baseline would be the lockfile of Cargo.
+    write("Cargo");
+    let found = inputs("Cargo");
+    assert!(found.contains("Cargo.lock") && !found.contains("Cargo"));
+
+    // Here `..` leads out of the target of the link, not back to the root.
+    let outside = TempDir::new().unwrap();
+    symlink(outside.path(), root.join("away")).unwrap();
+    assert!(inputs("away/../coverage.sqlite").contains("coverage.sqlite"));
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE

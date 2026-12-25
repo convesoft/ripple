@@ -138,12 +138,12 @@ fn both_sides_of_a_rename_select_a_binary_and_named_tests_in_a_nested_workspace(
     let root = dir.path();
     let (configuration, suite) = discover(&dir, &[], &[]);
     let workspace = root.join("rust");
-    let before = WorkspaceSnapshot::capture(&workspace, None).unwrap();
+    let before = WorkspaceSnapshot::capture(&workspace, None, None).unwrap();
 
     fs::create_dir(root.join("assets")).unwrap();
     fs::rename(root.join("web/app.js"), root.join("assets/app.js")).unwrap();
     write(root, "notes.txt", "2\n");
-    let after = WorkspaceSnapshot::capture(&workspace, Some(&before)).unwrap();
+    let after = WorkspaceSnapshot::capture(&workspace, Some(&before), None).unwrap();
     let changes = before.changes_to(&after).unwrap();
 
     let matches = configuration.matches(&suite, changes.keys()).unwrap();
