@@ -1,5 +1,9 @@
 //! Test identities shared by discovery and execution.
 
+mod discovery;
+
+pub use discovery::{DiscoveryError, Nextest, Presence, TestBinary, TestPlan, TestSuite};
+
 use crate::PackageName;
 
 // @mara enforces ADR-SHARED-IDENTITIES
