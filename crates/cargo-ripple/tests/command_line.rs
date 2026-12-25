@@ -57,12 +57,12 @@ fn capabilities_are_one_versioned_result_without_a_baseline() {
             "version": 1,
             "outcome": "success",
             "release": env!("CARGO_PKG_VERSION"),
-            "operations": ["capabilities", "status"],
-            "features": [],
+            "operations": ["capabilities", "collect", "status"],
+            "features": ["child-coverage"],
             "formats": {
                 "database": baseline::FORMAT_VERSION,
                 "exit_status": 1,
-                "reports": { "capabilities": 1, "status": 1, "usage": 1 },
+                "reports": { "capabilities": 1, "collect": 1, "status": 1, "usage": 1 },
             },
         })
     );

@@ -7,8 +7,8 @@ use std::fmt;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{self, Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{self, Component, Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tempfile::NamedTempFile;
@@ -21,6 +21,13 @@ pub const DEFAULT_PATH: &str = "target/ripple/baseline.sqlite";
 
 /// `rppl` in the file header tells a baseline from another program's database.
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"rppl");
+
+/// What follows the name of a baseline in the names of the files that belong to it: the lock, the
+/// two journals of SQLite, and the shared memory of the first journal.
+const SIDE_FILES: [&str; 4] = [LOCK, JOURNALS[0], JOURNALS[1], "-shm"];
+const LOCK: &str = ".lock";
+/// Either can hold changes that the database lacks.
+const JOURNALS: [&str; 2] = ["-wal", "-journal"];
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -49,6 +56,8 @@ pub enum StoreError {
         path: PathBuf,
         reason: String,
     },
+    /// The caller withdrew before anything was written.
+    Cancelled(io::Error),
     /// Another writer published after this one started. `None` stands for no baseline.
     Stale {
         path: PathBuf,
@@ -106,6 +115,17 @@ pub fn publish(
     baseline: &Baseline,
     started_from: Option<Identity>,
 ) -> Result<Identity, StoreError> {
+    publish_unless(path, baseline, started_from, || Ok(()))
+}
+
+/// The same, unless `check` fails. It runs once this writer has the lock and has written nothing.
+// @mara implements ADR-INTERRUPTION
+pub(crate) fn publish_unless(
+    path: &Path,
+    baseline: &Baseline,
+    started_from: Option<Identity>,
+    check: impl FnOnce() -> io::Result<()>,
+) -> Result<Identity, StoreError> {
     let mut path = resolve(path)?;
     // A new directory can complete a path that leads to another link.
     for _ in 0..MAX_LINKS {
@@ -122,7 +142,8 @@ pub fn publish(
     };
 
     // Closing the file releases the lock, so it must live until the rename.
-    let _lock = lock(&path.with_file_name(joined(&[name, OsStr::new(".lock")])))?;
+    let _lock = lock(&beside(path, LOCK))?;
+    check().map_err(StoreError::Cancelled)?;
     // The stored identity alone does not show that the evidence is intact.
     let current = load(path)?.map(|baseline| baseline.identity());
     if current != started_from {
@@ -156,6 +177,55 @@ pub fn publish(
         .persist(path)
         .map_err(|error| io_error(path)(error.error))?;
     Ok(identity)
+}
+
+/// Whether a file that another program writes at `other` would change the baseline at `path` or a
+/// file that belongs to it. None of them needs to exist yet.
+pub(crate) fn overwrites(other: &Path, path: &Path) -> Result<bool, StoreError> {
+    let other = destination(other)?;
+    let path = destination(path)?;
+    let mut own = vec![path.clone()];
+    for suffix in SIDE_FILES {
+        own.push(destination(&beside(&path, suffix))?);
+    }
+    for own in own {
+        if own == other || is_same_file(&own, &other)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether both names lead to one existing file, as hard links do.
+fn is_same_file(one: &Path, other: &Path) -> Result<bool, StoreError> {
+    let number = |path: &Path| match fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(path)(error)),
+    };
+    let one = number(one)?;
+    Ok(one.is_some() && one == number(other)?)
+}
+
+/// The file that a program would write at this path after it creates the directories above it.
+fn destination(path: &Path) -> Result<PathBuf, StoreError> {
+    let target = resolve(&path::absolute(path).map_err(io_error(path))?)?;
+    let mut found = PathBuf::new();
+    for part in target.components() {
+        match part {
+            // `found` has no link in it, so its parent is the directory above it.
+            Component::ParentDir => {
+                found.pop();
+            }
+            part => found = resolve(&found.join(part))?,
+        }
+    }
+    Ok(found)
+}
+
+/// The file whose name continues that of the baseline.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    joined(&[path.as_os_str(), OsStr::new(suffix)]).into()
 }
 
 /// How many times a new directory may reveal another link before publication goes ahead.
@@ -266,8 +336,8 @@ fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
 /// Ripple itself never leaves one. An empty file decides nothing.
 fn refuse_unsettled(path: &Path) -> Result<(), StoreError> {
     let target = resolve(path)?;
-    for suffix in ["-wal", "-journal"] {
-        let beside = PathBuf::from(joined(&[target.as_os_str(), OsStr::new(suffix)]));
+    for suffix in JOURNALS {
+        let beside = beside(&target, suffix);
         match fs::metadata(&beside) {
             Ok(metadata) if metadata.len() > 0 => {
                 let path = path.to_path_buf();
@@ -335,6 +405,7 @@ impl StoreError {
                  collect again"
             }
             Self::Write { .. } => "Fix the cause and collect again",
+            Self::Cancelled(_) => "Collect again",
             Self::Stale { .. } => "Collect again to build on the current file",
         }
     }
@@ -365,6 +436,7 @@ impl StoreError {
                 "cannot store the new baseline at {}: {reason}. Any previous baseline is unchanged",
                 path.display()
             ),
+            Self::Cancelled(error) => format!("the new baseline was not stored: {error}"),
             Self::Stale {
                 path,
                 started_from,
@@ -389,7 +461,7 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::Cancelled(source) => Some(source),
             _ => None,
         }
     }

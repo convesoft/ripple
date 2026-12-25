@@ -8,18 +8,19 @@ use std::io;
 use serde::Serialize;
 
 use crate::baseline::{self, Value};
+use crate::collect::Collected;
 use crate::report::{
     Content, EXIT_STATUS_VERSION, Failure, FailureCode, PreviousBaseline, Report, Usage,
 };
 use crate::status::Status;
 
 /// The commands of this build. A test of the binary compares them with its parser.
-pub const OPERATIONS: &[&str] = &["capabilities", "status"];
+pub const OPERATIONS: &[&str] = &["capabilities", "collect", "status"];
 
 /// Optional behavior that a caller can reach through one of the [`OPERATIONS`].
 ///
-/// `child-coverage` belongs here once `collect` exists.
-pub const FEATURES: &[&str] = &[];
+/// With `child-coverage`, `collect` also records what the child processes of a test ran.
+pub const FEATURES: &[&str] = &["child-coverage"];
 
 // @mara implements ADR-BUILD-IDENTIFIER
 // @mara implements REQ-CAPABILITIES
@@ -60,6 +61,7 @@ pub fn capabilities() -> Report<Capabilities> {
                 exit_status: EXIT_STATUS_VERSION,
                 reports: BTreeMap::from([
                     version_of::<Capabilities>(),
+                    version_of::<Collected>(),
                     version_of::<Status>(),
                     version_of::<Usage>(),
                 ]),

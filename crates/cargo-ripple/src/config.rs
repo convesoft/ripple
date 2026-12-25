@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::items::SourcePath;
 use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, message};
+use crate::process;
 
 mod pattern;
 
@@ -72,7 +73,7 @@ impl Workspace {
     /// Read the workspace that `nextest` tests.
     // @mara implements ADR-CARGO-METADATA
     pub fn read(nextest: &Nextest) -> Result<Self, ConfigError> {
-        let manifest = nextest.option_values("--manifest-path").pop();
+        let manifest = nextest.manifest_path().map_err(ConfigError::Request)?;
         let metadata = Metadata::read(nextest, manifest.as_deref())?;
         let default_members = metadata
             .packages
@@ -140,7 +141,7 @@ impl Metadata {
         for setting in nextest.option_values("--config") {
             command.arg("--config").arg(setting);
         }
-        let output = command.output().map_err(ConfigError::Start)?;
+        let output = process::output(&mut command).map_err(ConfigError::Start)?;
         if !output.status.success() {
             return Err(ConfigError::Failed {
                 status: output.status,
@@ -380,6 +381,8 @@ impl<'a> Table<'a> {
 
 #[derive(Debug)]
 pub enum ConfigError {
+    /// The options for nextest name no single request.
+    Request(io::Error),
     Start(io::Error),
     /// Cargo rejected the workspace.
     Failed {
@@ -405,6 +408,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Request(error) => error.fmt(f),
             Self::Start(error) => write!(f, "could not start cargo metadata: {error}"),
             Self::Failed { status, message } => {
                 write!(f, "cargo metadata failed ({status}): {message}")
@@ -425,7 +429,9 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start(error) | Self::Path { source: error, .. } => Some(error),
+            Self::Request(error) | Self::Start(error) | Self::Path { source: error, .. } => {
+                Some(error)
+            }
             Self::Unreadable(error) => Some(error),
             Self::Failed { .. } | Self::Invalid { .. } => None,
         }

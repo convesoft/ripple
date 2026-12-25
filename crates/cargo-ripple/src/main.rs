@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_ripple::capabilities::capabilities;
+use cargo_ripple::collect::{Collected, collect};
 use cargo_ripple::nextest::Nextest;
 use cargo_ripple::report::{Content, Report, Usage};
 use cargo_ripple::status::status;
@@ -23,6 +24,7 @@ use clap::{Parser, Subcommand};
     after_help = "Examples:\n  \
         cargo ripple capabilities\n  \
         cargo ripple capabilities --json\n  \
+        cargo ripple collect --full\n  \
         cargo ripple status"
 )]
 struct Cli {
@@ -42,6 +44,23 @@ enum Command {
         Read the build identifier in a script:\n    \
         cargo ripple capabilities --json | jq -r .build")]
     Capabilities,
+    /// Run the suite with coverage and store what each test ran as the baseline
+    #[command(after_help = "Examples:\n  \
+        Collect the whole suite:\n    \
+        cargo ripple collect --full\n  \
+        Collect a suite with a feature and read the result in a script:\n    \
+        cargo ripple collect --full --json -- --features slow | jq -r .result")]
+    Collect {
+        /// Run every eligible test and replace the whole baseline
+        #[arg(long, required = true)]
+        full: bool,
+        /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+        /// The options for nextest that choose the suite, such as its features and profile
+        #[arg(last = true, value_name = "NEXTEST_ARGS")]
+        nextest_args: Vec<OsString>,
+    },
     /// Inspect the baseline and whether it fits, without building or running tests
     #[command(after_help = "Examples:\n  \
         Explain why the baseline does not fit:\n    \
@@ -71,13 +90,22 @@ fn main() -> ExitCode {
     let printed = match Cli::try_parse_from(&args) {
         Ok(cli) => match cli.command {
             Command::Capabilities => print(&capabilities(), cli.json),
+            // The parser requires `--full`, the only mode so far.
+            Command::Collect {
+                full: _,
+                baseline,
+                nextest_args,
+            } => match request(nextest_args) {
+                Ok(nextest) => print_collected(&collect(&nextest, baseline.as_deref()), cli.json),
+                Err(usage) => print(&usage, cli.json),
+            },
             Command::Status {
                 baseline,
                 nextest_args,
-            } => print(
-                &status(&request(nextest_args), baseline.as_deref()),
-                cli.json,
-            ),
+            } => match request(nextest_args) {
+                Ok(nextest) => print(&status(&nextest, baseline.as_deref()), cli.json),
+                Err(usage) => print(&usage, cli.json),
+            },
         },
         // Help and the version are not errors.
         Err(message) if !message.use_stderr() => {
@@ -104,21 +132,29 @@ fn arguments(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
-/// The suite that nextest would run here with these arguments.
-fn request(mut args: Vec<OsString>) -> Nextest {
+/// The suite that nextest would run here with these arguments. Nothing reads a workspace before
+/// they are checked.
+fn request(mut args: Vec<OsString>) -> Result<Nextest, Report<Usage>> {
     let filters = args
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
     let filter_args = args.split_off(filters);
     let cargo = std::env::var_os("CARGO").map(|cargo| ("CARGO".into(), Some(cargo)));
-    Nextest {
+    let nextest = Nextest {
         // Relative paths in the arguments then keep their meaning.
         working_directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
         // Cargo names itself when it starts a subcommand.
         environment: cargo.into_iter().collect(),
         common_args: args,
         filter_args,
+    };
+    match nextest.check() {
+        Ok(()) => Ok(nextest),
+        Err(error) => Err(Usage::invalid(
+            error.to_string(),
+            "Give each option for nextest as `cargo nextest run --help` describes it.".into(),
+        )),
     }
 }
 
@@ -142,6 +178,20 @@ fn usage(error: &clap::Error) -> Report<Usage> {
         reason.to_owned(),
         "Run `cargo ripple --help` for the commands and options.".into(),
     )
+}
+
+/// Print the report of a collection. If that fails, the error tells whether the baseline is new.
+// @mara implements ADR-COLLECT-REPORT
+fn print_collected(report: &Report<Collected>, json: bool) -> io::Result<ExitCode> {
+    print(report, json).map_err(|error| {
+        match report.content().and_then(Collected::published) {
+            Some(file) => io::Error::new(
+                error.kind(),
+                format!("{error}. The collection succeeded, and the new baseline was published at {file}"),
+            ),
+            None => error,
+        }
+    })
 }
 
 /// Print a report and return its exit status.

@@ -94,12 +94,47 @@ const REUSED_BUILD: [Known; 10] = [
     ("--workspace-remap", true),
 ];
 
-const SHORT: [(u8, &str); 10] = [
+/// Cargo reads these. The context records them as they are given, without reading them by name.
+const CARGO: [Known; 12] = [
+    ("--lib", false),
+    ("--bin", true),
+    ("--bins", false),
+    ("--example", true),
+    ("--examples", false),
+    ("--test", true),
+    ("--tests", false),
+    ("--bench", true),
+    ("--benches", false),
+    ("--all-targets", false),
+    ("--ignore-rust-version", false),
+    ("-Z", true),
+];
+
+/// Nextest takes the last value of these, or all of them. It accepts any other value only once.
+const REPEATED: [&str; 14] = [
+    "--package",
+    "--exclude",
+    "--features",
+    "--config",
+    "--tool-config-file",
+    "--filterset",
+    "--filter-expr",
+    "--cargo-message-format",
+    "--message-format",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "-Z",
+];
+
+const SHORT: [(u8, &str); 11] = [
     (b'E', "--filterset"),
     (b'F', "--features"),
     (b'P', "--profile"),
     (b'R', "--rerun"),
     (b'T', "--message-format"),
+    (b'Z', "-Z"),
     (b'h', "--help"),
     (b'j', "--test-threads"),
     (b'p', "--package"),
@@ -111,10 +146,30 @@ const SHORT: [(u8, &str); 10] = [
 pub(super) struct Options {
     /// Each option of the lists under its long name, in order.
     known: Vec<(&'static str, Option<OsString>)>,
+    /// Each option that decides an input without being read by name.
     pub other: Vec<Other>,
+    /// The filters by test name.
+    words: Vec<OsString>,
+    /// What is wrong with the first option that nextest would reject.
+    problem: Option<String>,
 }
 
-/// An option that Ripple does not know.
+/// The options of one request, sorted by the command that takes them.
+#[derive(Debug, Default)]
+pub(crate) struct Parts {
+    /// Every Cargo command accepts these.
+    pub global: Vec<OsString>,
+    /// For `cargo test`.
+    pub build: Vec<OsString>,
+    /// For every nextest command, without the options above.
+    pub suite: Vec<OsString>,
+    /// Which of the built tests are eligible.
+    pub filters: Vec<OsString>,
+    /// Only for `cargo nextest run`.
+    pub run: Vec<OsString>,
+}
+
+/// An option that the context cannot read by name.
 #[derive(Debug)]
 pub(crate) struct Other {
     pub name: OsString,
@@ -138,6 +193,7 @@ impl Options {
             };
             // Any other word is a test name filter.
             if !bytes.starts_with(b"-") {
+                options.words.push(arg.clone());
                 continue;
             }
             if bytes.starts_with(b"--") {
@@ -155,7 +211,7 @@ impl Options {
                     None if takes_value => next(),
                     None => None,
                 };
-                options.known.push((name, value));
+                options.add((name, takes_value), value);
                 continue;
             }
             // Options without a value can share one argument with a last one that takes a value.
@@ -179,7 +235,7 @@ impl Options {
                     [] => next(),
                     _ => Some(os_string(rest.strip_prefix(b"=").unwrap_or(rest))),
                 };
-                options.known.push((name, value));
+                options.add((name, takes_value), value);
                 if takes_value || rest.is_empty() {
                     break;
                 }
@@ -187,6 +243,111 @@ impl Options {
             }
         }
         options
+    }
+
+    fn add(&mut self, (name, takes_value): Known, value: Option<OsString>) {
+        if takes_value {
+            // Cargo rejects an empty path as well.
+            let missing = value
+                .as_ref()
+                .is_none_or(|value| name == "--manifest-path" && value.is_empty());
+            let known = self.known.iter().any(|(option, _)| *option == name);
+            if missing {
+                let problem = || format!("the option `{name}` needs a value");
+                self.problem.get_or_insert_with(problem);
+            } else if known && !REPEATED.contains(&name) {
+                let problem = || format!("the option `{name}` is given more than once");
+                self.problem.get_or_insert_with(problem);
+            }
+        }
+        if CARGO.iter().any(|(option, _)| *option == name) {
+            self.other.push(Other {
+                name: name.into(),
+                values: value.into_iter().collect(),
+            });
+        } else {
+            self.known.push((name, value));
+        }
+    }
+
+    /// Sort the options for a build, a listing, and a run. The error names an option that has no
+    /// place in any of them.
+    pub fn parts(self) -> Result<Parts, OsString> {
+        let mut parts = Parts {
+            filters: self.words,
+            ..Parts::default()
+        };
+        for Other { name, values } in self.other {
+            let known = CARGO.iter().find(|(option, _)| name == *option);
+            let Some((option, _)) = known else {
+                return Err(name);
+            };
+            let arg = joined(option, values.first());
+            if *option == "-Z" {
+                parts.global.push(arg);
+            } else {
+                parts.build.push(arg.clone());
+                parts.suite.push(arg);
+            }
+        }
+        for (name, value) in self.known {
+            let arg = joined(name, value.as_ref());
+            match name {
+                "--config" | "--frozen" | "--locked" | "--offline" => parts.global.push(arg),
+                // [`Nextest::manifest_path`](super::Nextest::manifest_path) gives it to every part.
+                "--manifest-path" => {}
+                "--package"
+                | "--exclude"
+                | "--workspace"
+                | "--all"
+                | "--features"
+                | "--all-features"
+                | "--no-default-features"
+                | "--release"
+                | "--target" => {
+                    parts.build.push(arg.clone());
+                    parts.suite.push(arg);
+                }
+                // Nextest gave its own meaning to the names that Cargo uses.
+                "--cargo-profile" => {
+                    parts.build.push(joined("--profile", value.as_ref()));
+                    parts.suite.push(arg);
+                }
+                "--build-jobs" => {
+                    parts.build.push(joined("--jobs", value.as_ref()));
+                    parts.suite.push(arg);
+                }
+                "--profile"
+                | "--config-file"
+                | "--tool-config-file"
+                | "--platform-filter"
+                | "--override-version-check" => parts.suite.push(arg),
+                "--filterset"
+                | "--filter-expr"
+                | "--ignore-default-filter"
+                | "--partition"
+                | "--run-ignored" => parts.filters.push(arg),
+                // The instrumented build has its own directory, and its output is not a result.
+                "--target-dir"
+                | "--timings"
+                | "--future-incompat-report"
+                | "--cargo-message-format"
+                | "--cargo-quiet"
+                | "--cargo-verbose"
+                | "--list-type"
+                | "--message-format"
+                | "--message-format-version" => {}
+                // A listing cannot tell which tests a rerun selects.
+                "--rerun" | "--help" => return Err(name.into()),
+                _ if is_reused_build(name) => return Err(name.into()),
+                _ => parts.run.push(arg),
+            }
+        }
+        Ok(parts)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.problem.clone().map_or(Ok(()), Err)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -203,12 +364,28 @@ impl Options {
 
     pub fn reused_build(&self) -> Option<&'static str> {
         let mut names = self.known.iter().map(|(name, _)| *name);
-        names.find(|name| REUSED_BUILD.iter().any(|(reused, _)| reused == name))
+        names.find(|name| is_reused_build(name))
     }
 }
 
+fn is_reused_build(name: &str) -> bool {
+    REUSED_BUILD.iter().any(|(reused, _)| *reused == name)
+}
+
+/// One argument, so that a value cannot look like an option.
+fn joined(name: &str, value: Option<&OsString>) -> OsString {
+    let mut arg = OsString::from(name);
+    if let Some(value) = value {
+        if name.starts_with("--") {
+            arg.push("=");
+        }
+        arg.push(value);
+    }
+    arg
+}
+
 fn known(name: &[u8]) -> Option<Known> {
-    let lists = [&READ[..], &WITHOUT_EFFECT, &REUSED_BUILD];
+    let lists = [&READ[..], &WITHOUT_EFFECT, &REUSED_BUILD, &CARGO];
     let mut options = lists.into_iter().flatten();
     options
         .find(|(option, _)| option.as_bytes() == name)

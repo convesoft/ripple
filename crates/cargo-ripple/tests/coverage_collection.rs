@@ -18,41 +18,11 @@ use cargo_ripple::items::workspace::WorkspaceSnapshot;
 use cargo_ripple::items::{ItemId, SourcePath};
 use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
 
-struct Project {
-    _scratch: tempfile::TempDir,
-    base: PathBuf,
-    environment: BTreeMap<OsString, OsString>,
-}
+#[path = "common/project.rs"]
+mod project;
+use project::Project;
 
 impl Project {
-    fn new() -> Self {
-        let scratch = tempfile::tempdir().unwrap();
-        let base = scratch.path().canonicalize().unwrap();
-        // Drop what the outer Cargo and nextest set, except the choice of toolchain.
-        let mut environment: BTreeMap<_, _> = std::env::vars_os()
-            .filter(|(name, _)| {
-                let name = name.to_string_lossy();
-                name == "CARGO"
-                    || !["CARGO", "NEXTEST", "RUSTC", "RUSTFLAGS", "LLVM_", "GIT_"]
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix))
-            })
-            .collect();
-        environment.insert("CARGO_HOME".into(), base.join("cargo-home").into());
-        environment.insert("SCRATCH".into(), base.clone().into());
-        Self {
-            _scratch: scratch,
-            base,
-            environment,
-        }
-    }
-
-    fn write(&self, path: &str, content: &str) {
-        let path = self.base.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     fn script(&self, path: &str, content: &str) -> PathBuf {
         self.write(path, content);
         let path = self.base.join(path);

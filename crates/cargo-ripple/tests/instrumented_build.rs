@@ -2,7 +2,7 @@
 //! network or the developer's Cargo home.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -715,6 +715,37 @@ pub fn noisy(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             nextest_id: "tiny".into(),
         })]
     );
+}
+
+/// Cargo fails if it cannot write its messages, which would hide the invalid one.
+#[test]
+fn an_invalid_message_is_an_error_after_the_stream_ends() {
+    let project = Project::new();
+    project.write("ws/Cargo.toml", &package("tiny", ""));
+    project.write("ws/src/lib.rs", "");
+    let cargo = project.environment.get(OsStr::new("CARGO"));
+    let cargo = cargo.map_or("cargo".into(), |cargo| cargo.to_string_lossy());
+    // The rest is longer than a pipe holds.
+    let script = format!(
+        r#"#!/bin/sh
+case " $* " in
+*" --no-run "*)
+    echo '{{"reason":"compiler-artifact"}}'
+    head -c 300000 /dev/zero && touch '{}' ;;
+*) exec '{cargo}' "$@" ;;
+esac
+"#,
+        project.base.join("ended").display()
+    );
+    project.write("bin/cargo", &script);
+    let program = project.base.join("bin/cargo");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = project.options();
+    options.environment.insert("CARGO".into(), program.into());
+    let config = BuildConfig::prepare(options).unwrap();
+    let error = config.build([""; 0]).unwrap_err().to_string();
+    assert!(error.contains("missing field"), "{error}");
+    assert!(project.base.join("ended").exists());
 }
 
 #[test]

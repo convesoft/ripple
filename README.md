@@ -2,7 +2,7 @@
 
 Ripple will run only the tests a change affects in Rust workspaces that use [cargo-nextest](https://nexte.st). It will replace cargo-affected in convesoft projects.
 
-The Rust library defines shared types for source items, tests, and build artifacts. `cargo ripple capabilities --json` reports the running build and what it supports. `cargo ripple status` inspects a baseline and explains why it does not fit the current build. The other commands do not exist yet, and the `cargo-ripple` crate on crates.io is still a placeholder.
+The Rust library defines shared types for source items, tests, and build artifacts. `cargo ripple capabilities --json` reports the running build and what it supports. `cargo ripple collect --full` runs the suite with coverage and stores what each test ran as the baseline. `cargo ripple status` inspects a baseline and explains why it does not fit the current build. The other commands do not exist yet, and the `cargo-ripple` crate on crates.io is still a placeholder.
 
 - [docs/index.mara.md](docs/index.mara.md) is the entry to the documentation, kept with [Mara](https://github.com/convesoft/mara).
 - [AGENTS.md](AGENTS.md) holds the commands and the rules for contributors and coding agents.

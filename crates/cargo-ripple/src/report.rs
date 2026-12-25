@@ -175,6 +175,17 @@ impl<C: Content> Report<C> {
     }
 }
 
+/// A few names for people. The JSON result holds all of them.
+pub(crate) fn listed(names: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    const SHOWN: usize = 10;
+    let names: Vec<_> = names.into_iter().map(|name| name.to_string()).collect();
+    let mut text = names[..names.len().min(SHOWN)].join(", ");
+    if names.len() > SHOWN {
+        text += &format!(" and {} more", names.len() - SHOWN);
+    }
+    text
+}
+
 /// The report for a request that Ripple cannot parse. It has no fields of its own.
 #[derive(Clone, Debug, Serialize)]
 pub struct Usage {}

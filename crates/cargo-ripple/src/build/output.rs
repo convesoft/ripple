@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use super::config::Package;
 use super::{ArtifactId, BuildArtifact, BuildConfig};
 use crate::nextest::TestBinaryId;
+use crate::process;
 
 #[derive(Clone, Debug, Default)]
 pub struct BuildOutput {
@@ -63,16 +64,15 @@ impl BuildConfig {
             "--no-run",
             "--message-format=json-render-diagnostics",
         ]);
-        let mut child = command.args(args).stdout(Stdio::piped()).spawn()?;
-        let stdout = child.stdout.take().expect("standard output is piped");
-        let artifacts = read_artifacts(BufReader::new(stdout));
-        let status = child.wait()?;
-        if !status.success() {
+        let command = command.args(args).stdout(Stdio::piped());
+        let output = process::run(command, process::GRACE)?;
+        if !output.status.success() {
             return Err(io::Error::other(format!(
-                "the instrumented build failed ({status})"
+                "the instrumented build failed ({})",
+                output.status
             )));
         }
-        self.output(artifacts?)
+        self.output(read_artifacts(&output.stdout)?)
     }
 
     fn output(&self, artifacts: Vec<Artifact>) -> io::Result<BuildOutput> {
@@ -141,23 +141,18 @@ impl BuildConfig {
     }
 }
 
-/// Read to the end even after an invalid artifact. Cargo fails if the pipe closes early.
-fn read_artifacts(messages: impl BufRead) -> io::Result<Vec<Artifact>> {
-    let mut artifacts = Ok(Vec::new());
-    for line in messages.split(b'\n') {
-        let line = line?;
+fn read_artifacts(messages: &[u8]) -> io::Result<Vec<Artifact>> {
+    let mut artifacts = Vec::new();
+    for line in messages.split(|byte| *byte == b'\n') {
         // Procedural macros can print anything to the same stream, including other JSON.
         let is_artifact = line.starts_with(b"{")
-            && serde_json::from_slice::<Message>(&line)
+            && serde_json::from_slice::<Message>(line)
                 .is_ok_and(|message| message.reason == "compiler-artifact");
-        if is_artifact && let Ok(found) = &mut artifacts {
-            match serde_json::from_slice(&line) {
-                Ok(artifact) => found.push(artifact),
-                Err(error) => artifacts = Err(error.into()),
-            }
+        if is_artifact {
+            artifacts.push(serde_json::from_slice(line)?);
         }
     }
-    artifacts
+    Ok(artifacts)
 }
 
 fn artifact_id(artifact: &Artifact, package: &Package) -> ArtifactId {
@@ -221,10 +216,8 @@ mod tests {
     use super::read_artifacts;
 
     #[test]
-    fn an_invalid_artifact_is_an_error_after_the_stream_ends() {
-        let mut messages: &[u8] =
-            b"{}\n{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\"}\n";
-        assert!(read_artifacts(&mut messages).is_err());
-        assert!(messages.is_empty());
+    fn an_invalid_artifact_is_an_error() {
+        assert!(read_artifacts(b"{}\n{\"reason\":\"build-finished\"}\n").is_ok());
+        assert!(read_artifacts(b"{\"reason\":\"compiler-artifact\"}\n").is_err());
     }
 }

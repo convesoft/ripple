@@ -296,3 +296,41 @@ The field `state` of the `status` report holds one of these codes. An inspection
 If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The same holds if Git cannot read the current commit of a damaged repository. A repository without a commit is no error. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
 
 - A failing exit status for a missing or incompatible baseline would look the same as a broken tool.
+
+---
+
+<a id="01MAPJPR6F1278MJTGXGQ6CYDT"></a>
+
+## Name what stopped a collection
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-COLLECT-REPORT |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-REFRESH-OUTCOME](baseline.mara.md#01MAN08938BTGV3SSKN55W4D4B) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+| Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
+
+The field `result` of the `collect` report is `new-coverage`, `unchanged-coverage`, or `not-stored`. The first two mean that the baseline was replaced. They come with the fields that `status` reports about a baseline, the number of tests, and the reason for each loss of coverage. Coverage is unchanged if the same tests have the same hits and gaps as in the previous baseline. The refresh point advances either way.
+
+With `not-stored`, the field `cause` holds one of these codes. An error before Ripple knows the place of the baseline has no `result`.
+
+| Outcome | Causes |
+| --- | --- |
+| `refused` | `dirty-checkout`, `conflicting-report`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline` |
+| `tests-failed` | `tests-failed` |
+| `error` | `invalid-workspace`, `unreadable-checkout`, `setup-failed`, `unknown-inputs`, `build-failed`, `discovery-failed`, `run-failed`, `storage-failed`, `interrupted` |
+
+A run with a failed test is `tests-failed` even if other tests have no result, because nextest cancels the rest after a failure by default. It stores nothing.
+
+A collection that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. The nextest option `--no-tests` has no effect.
+
+`conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. It checks before the build, and again right before nextest starts, since a build script can change the configuration. The second check uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
+
+`changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
+
+If Ripple cannot write the result of a successful collection, it exits with 1 and says on standard error that the new baseline was published and where. This is the one error after which the baseline is new.
+
+The options after `--` are those of `cargo nextest run`. Ripple passes each to the build, the listing, or the run that takes it. An option that it does not know is an error, because the build could differ from the one that the user asked for. An option without its value, or a second value for an option that takes one, is an invalid request for `collect` and `status`. Ripple checks this before it reads a workspace.

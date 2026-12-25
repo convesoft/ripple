@@ -11,7 +11,8 @@ use std::process::{Command, Output};
 
 use serde::de::DeserializeOwned;
 
-use super::options::{Options, Other};
+use super::options::{Options, Other, Parts};
+use crate::process;
 
 /// How to call nextest for one requested suite.
 #[derive(Clone, Debug)]
@@ -83,6 +84,19 @@ impl Nextest {
         variables
     }
 
+    /// Reject options that nextest would reject for a missing or repeated value. Two readers of
+    /// such a request could take it for two different suites.
+    pub fn check(&self) -> io::Result<()> {
+        let options = Options::parse(&self.common_args);
+        options.check().map_err(io::Error::other)
+    }
+
+    /// The manifest that the request names. Everything that needs it asks here.
+    pub(crate) fn manifest_path(&self) -> io::Result<Option<OsString>> {
+        self.check()?;
+        Ok(self.option_values("--manifest-path").pop())
+    }
+
     /// Whether `common_args` holds an option. Give the long name.
     pub(crate) fn has_flag(&self, name: &str) -> bool {
         Options::parse(&self.common_args).has(name)
@@ -96,6 +110,22 @@ impl Nextest {
     /// Every option in `common_args` that Ripple does not know, in order.
     pub(crate) fn other_options(&self) -> Vec<Other> {
         Options::parse(&self.common_args).other
+    }
+
+    /// The options sorted by the command that takes them. An option that Ripple does not know is an
+    /// error, since the build would leave it out in silence.
+    pub(crate) fn parts(&self) -> io::Result<Parts> {
+        self.check()?;
+        self.require_own_build()?;
+        let parts = Options::parse(&self.common_args).parts();
+        let mut parts = parts.map_err(|option| {
+            io::Error::other(format!(
+                "a collection does not support the option `{}`",
+                option.display()
+            ))
+        })?;
+        parts.filters.extend(self.filter_args.iter().cloned());
+        Ok(parts)
     }
 
     /// Reject a request for tests that an earlier build made. Nothing here describes that build.
@@ -184,8 +214,7 @@ pub(crate) fn origin_base(line: &str, working_directory: &Path) -> Option<PathBu
 
 /// Run a tool and return its output. The error names the tool and holds its [`message`].
 pub(crate) fn run(name: &str, mut command: Command) -> io::Result<Output> {
-    let output = command
-        .output()
+    let output = process::output(&mut command)
         .map_err(|error| io::Error::new(error.kind(), format!("cannot start {name}: {error}")))?;
     if output.status.success() {
         return Ok(output);

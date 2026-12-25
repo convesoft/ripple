@@ -294,3 +294,80 @@ Rejected alternatives:
 
 - `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
 - Links that lead LLVM to the profiles in the attempt directory save the copy. LLVM then opens each file by name after Ripple's checks, and a surviving process can replace or empty it in between.
+
+---
+
+<a id="01MAPJPR6FAN3BGACPRKVES06T"></a>
+
+## Describe the inputs that the build and the tests read
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-COLLECTION-INPUTS |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-FULL-COLLECTION](#01MAN07Q509VCBRS0M3FMN8QZW) |
+| Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+A collection reads its inputs once Cargo has resolved the dependencies and before it compiles anything. If there was no `Cargo.lock`, Cargo has just written one. The context and the refresh point then hold the lockfile that the build uses, and `status` reports `usable` right after a first collection.
+
+In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files and cache directories do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
+
+After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it. Ripple reads the revision with each snapshot. A commit during the collection counts as a changed input too, since the baseline would otherwise name one commit for tests that ran the code of another.
+
+Collection assumes that nobody edits the workspace while it runs. It detects what two snapshots and the revision can show. A change that is undone before the second snapshot goes unnoticed. So does a change to a file outside the snapshot, such as an ignored file or one outside the root that `include!` reads.
+
+Ripple marks the `target` directory as a cache if it creates it, as Cargo does. Otherwise a workspace without ignore rules would take the build output for inputs.
+
+- Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
+- Leaving the lockfile out of the comparison would hide a change to a dependency.
+
+---
+
+<a id="01MAPJPR6FYP7797QTKGQPR4YT"></a>
+
+## End an interrupted collection in order
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-INTERRUPTION |
+| Status | Draft |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PUBLISH-BASELINE](baseline.mara.md#01MAN0892KPWN3XDEGWBFGMW79) |
+
+On SIGINT or SIGTERM, Ripple stops the tool that it runs, waits for it to end, removes its private directory, and reports the outcome `error`. This covers every tool that a collection starts itself: Cargo, nextest, Git, and the LLVM tools. What it can do about the processes that these start depends on the terminal. Ripple decides once, when the collection starts.
+
+**In the foreground of a terminal**, the tools stay in Ripple's process group. They can write to the terminal, and Cargo, Git, or a build script can ask for a password there. Ctrl-C reaches Ripple, the tools, and their children at once. Ripple recognizes that the terminal sent the signal and does not repeat it at first. Ctrl-Z stops the whole job. If another process signals Ripple alone, Ripple passes the signal to the tool that it started, and to nothing below it.
+
+**Otherwise**, as in CI, under a script without a terminal, or in a background job, each tool leads a process group of its own. Ripple passes the signal to the whole group. So it also reaches a build script, or a test binary that lists its tests.
+
+In both cases, a tool that does not end within 2 seconds gets the signal again. After 2 more seconds, Ripple sends SIGKILL. In a group of its own, the processes that the tool left behind get 2 seconds after its end and then SIGKILL. Ripple waits for the tool only after the last signal, so neither its number nor that of its group can pass to a stranger before.
+
+Nextest gives each running test another process group, which only nextest can signal. It passes the signal on, and kills a test that has not ended after 10 seconds. A second signal makes it kill the tests at once. Ripple therefore gives nextest 12 seconds before it repeats the signal.
+
+An interruption cancels the collection until Ripple has the lock on the baseline. A collection that waits for the lock of another writer does not react to the signal until it gets the lock, and then writes nothing. If that writer never ends, only SIGKILL ends the collection. Once Ripple has checked for a signal under the lock, publication finishes and the collection succeeds. The signals have their usual effect again once the collection has ended.
+
+Some processes can outlive a collection:
+
+- In the foreground, a process below a tool, if it ignores Ctrl-C or if the signal went to Ripple alone. A blocked build script can go on after Cargo has ended.
+- Without the foreground, a process below a tool that has left the group of the tool.
+- In both cases, the tests of a nextest that is killed or that does not react to the second signal, and the children of a test that ignore the signal. These processes can write into the private directory after Ripple has removed it, which creates it again.
+- After SIGKILL to Ripple, its tools and `target/ripple/collect-*`.
+
+The previous baseline stays intact in each case.
+
+The choice has limits:
+
+- It does not follow a job that moves between background and foreground. The tools of a collection that started in the background cannot use the terminal later, and can stop and wait forever if they try.
+- If another process signals Ripple's whole foreground group, the tools get the signal from it and from Ripple. Nextest then kills the tests at once.
+- Ripple closes the standard input of the tools, so nextest takes no keys. A test runs in its own group and cannot read the terminal.
+
+Rejected alternatives:
+
+- A process group for each tool in every case makes them background jobs of a terminal. The terminal stops a tool that asks for a password, and with `stty tostop` one that only prints. Ripple then waits forever.
+- Ripple's own group in every case leaves build scripts running after `kill`, which reaches Ripple alone.
+- Passing the foreground of the terminal to each tool would need the job control of a shell.
+- A subreaper or a control group could reach every descendant. That is more machinery than the remaining cases justify.
+- Without a handler, each interrupted collection would leave its profiles on disk and give a caller no result to read.
