@@ -56,6 +56,14 @@ impl Place {
         })
     }
 
+    /// A place that the caller found in this workspace.
+    pub fn known(file: PathBuf, workspace: Workspace) -> Self {
+        Self {
+            file,
+            workspace: Some(workspace),
+        }
+    }
+
     /// Compare the path base and the context of the baseline found here with the current ones.
     // @mara implements REQ-PATH-BASE
     // @mara implements REQ-CONTEXT

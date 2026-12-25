@@ -90,7 +90,7 @@ pub struct RuleMatch {
     pub rule: usize,
     /// The changed paths that the rule names.
     pub paths: BTreeSet<SourcePath>,
-    /// The eligible tests that satisfy the filterset. Empty if the requested suite has none.
+    /// Those of the given tests that satisfy the filterset. It can be empty.
     pub tests: BTreeSet<TestId>,
 }
 
@@ -333,7 +333,8 @@ impl Configuration {
         changed.into_iter().filter(named).cloned().collect()
     }
 
-    /// The rules that name at least one of the changed paths, with the tests they add. Take the
+    /// The rules that name at least one of the changed paths, with those of `tests` that they add.
+    /// `suite` must have listed the tests, and can exclude some of them from the request. Take the
     /// paths from [`WorkspaceSnapshot::changes_to`], which reports both sides of a rename.
     ///
     /// Nextest lists the tests once for each of these rules. It does not see the others, so an
@@ -345,6 +346,7 @@ impl Configuration {
     pub fn matches<'a>(
         &self,
         suite: &TestSuite,
+        tests: &BTreeSet<TestId>,
         changed: impl IntoIterator<Item = &'a SourcePath>,
     ) -> Result<Vec<RuleMatch>, RuleError> {
         let mut paths = vec![BTreeSet::new(); self.rules.len()];
@@ -361,7 +363,7 @@ impl Configuration {
                 continue;
             }
             let tests = suite
-                .matching(&rule.filterset)
+                .matching(&rule.filterset, tests)
                 .map_err(|source| RuleError {
                     field: format!("{}.filterset", rule.field),
                     filterset: rule.filterset.clone(),

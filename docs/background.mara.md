@@ -154,3 +154,5 @@ The workaround used names alone because cargo-affected at `c21ef98` also applies
 The opposite failure appears in `nxr-3ws27v`. After the fixture removed `tests/data.rs`, cargo-affected 0.4.1 still selected tests in `app::data`. Nextest rejected the stale binary ID with status 94. Every grouped task failed, including those for other crates. The same stale ID also blocked incremental collection.
 
 In a local check with nextest 0.9.152, a filtered binary appeared as `skipped` with an empty case list. Renaming its file removed the old binary ID from the full inventory. Using that ID alongside a valid one failed with `operator didn't match any binary IDs`. Using the current IDs ran both intended cases.
+
+A wider listing cannot confirm a removal either, because package versions, `test = false`, and feature unification can each hide a live test from it.

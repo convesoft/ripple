@@ -856,7 +856,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             packages: &current.packages,
         };
         let list = || {
-            let rules = configuration.matches(&suite, changes.keys())?;
+            let rules = configuration.matches(&suite, suite.eligible(), changes.keys())?;
             let eligible = suite.eligible().clone();
             Ok::<_, cargo_ripple::config::RuleError>(Listing { eligible, rules })
         };

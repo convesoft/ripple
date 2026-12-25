@@ -1,16 +1,17 @@
 //! Finds the baseline, compares the workspace with it, and decides which tests to run. `select`
-//! reports the decision, and `run` carries it out. Nothing here writes to the baseline or prints.
+//! reports the decision, `run` carries it out, and `collect --diff` refreshes what it names. Nothing
+//! here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::baseline::fit::{Differences, Fit, FitError, Place};
 use crate::baseline::store::{BaselineFiles, StoreError, load};
-use crate::baseline::{Baseline, Identity};
+use crate::baseline::{Baseline, Context, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
-use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
 /// The answer, with everything that was found out before it.
@@ -103,14 +104,16 @@ pub fn decide<T>(
     let identity = Some(baseline.identity());
     let compared = match Compared::of(nextest, place, &baseline) {
         Ok(Ok(compared)) => compared,
-        Ok(Err(differences)) => {
-            let answer = Ok(Answer::FullSuite(Fallback::Incompatible(differences)));
+        Ok(Err(unfit)) => {
+            let answer = Ok(Answer::FullSuite(Fallback::Incompatible(unfit.differences)));
             return Ok(then(without_changes(file, identity, answer)));
         }
         Err(stop) => return Ok(then(without_changes(file, identity, Err(stop)))),
     };
     let mut suite = None;
-    let (effects, answer) = compared.select(nextest, &baseline, &mut suite);
+    let (effects, answer) = compared.select(&baseline, Judged::Eligible, &mut suite, || {
+        list(nextest).map_err(Stop::Discovery)
+    });
     let effects = effects.into_iter();
     let changes = effects.map(|(path, effect)| (path, (&compared.changes[path], effect)));
     Ok(then(Decision {
@@ -129,8 +132,22 @@ pub(crate) fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
     request.discover()
 }
 
+/// The tests that a decision gives a verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Judged {
+    Eligible,
+    /// Also the stored tests that the request excludes.
+    Stored,
+}
+
+/// A baseline that does not fit, with the current context.
+pub(crate) struct Unfit {
+    pub differences: Differences,
+    pub context: Context,
+}
+
 /// The workspace compared with a baseline that fits.
-struct Compared {
+pub(crate) struct Compared {
     fit: Fit,
     now: WorkspaceSnapshot,
     changes: BTreeMap<SourcePath, InputChange>,
@@ -139,16 +156,19 @@ struct Compared {
 
 impl Compared {
     /// The inner error says why the baseline does not fit.
-    fn of(
+    pub fn of(
         nextest: &Nextest,
         place: Place,
         baseline: &Baseline,
-    ) -> Result<Result<Self, Differences>, Stop> {
+    ) -> Result<Result<Self, Unfit>, Stop> {
         let own = BaselineFiles::of(&place.file).map_err(Stop::Unreadable)?;
         let fit = place.check(nextest, &baseline.path_base, &baseline.context);
         let mut fit = fit.map_err(Stop::Unknown)?;
         if let Some(differences) = fit.differences.take() {
-            return Ok(Err(differences));
+            return Ok(Err(Unfit {
+                differences,
+                context: fit.inputs.context,
+            }));
         }
         let before = WorkspaceSnapshot {
             root: fit.base.root.clone(),
@@ -169,15 +189,21 @@ impl Compared {
         }))
     }
 
-    /// Leaves the suite in `listed` if this lists the tests.
-    fn select<'a>(
+    /// The inputs and the context that the comparison used.
+    pub fn into_current(self) -> (WorkspaceSnapshot, Context) {
+        (self.now, self.fit.inputs.context)
+    }
+
+    /// Calls `list` only for a bounded set of changes, and leaves the suite in `listed`.
+    pub fn select<'a, E: From<Stop>>(
         &'a self,
-        nextest: &Nextest,
         baseline: &'a Baseline,
+        judged: Judged,
         listed: &mut Option<TestSuite>,
+        list: impl FnOnce() -> Result<TestSuite, E>,
     ) -> (
         BTreeMap<&'a SourcePath, PathEffect<'a>>,
-        Result<Answer<'a>, Stop>,
+        Result<Answer<'a>, E>,
     ) {
         let configuration = &self.fit.workspace.configuration;
         let comparison = Comparison {
@@ -188,15 +214,22 @@ impl Compared {
             explained: &self.explained,
             packages: &self.fit.inputs.packages,
         };
-        let list_eligible = || {
-            let suite = listed.insert(list(nextest).map_err(Stop::Discovery)?);
-            let rules = configuration.matches(suite, self.changes.keys());
+        let list = || {
+            let suite = &*listed.insert(list()?);
+            let mut eligible = suite.eligible().clone();
+            // A rule must reach an excluded test too.
+            if judged == Judged::Stored {
+                let stored = baseline.tests.keys();
+                let excluded = stored.filter(|test| suite.presence(test) == Presence::Excluded);
+                eligible.extend(excluded.cloned());
+            }
+            let rules = configuration.matches(suite, &eligible, self.changes.keys());
             Ok(Listing {
-                eligible: suite.eligible().clone(),
+                eligible,
                 rules: rules.map_err(Stop::Rule)?,
             })
         };
-        match select(comparison, list_eligible) {
+        match select(comparison, list) {
             Ok(selection) => {
                 let answer = match selection.answer {
                     selection::Answer::FullSuite => Answer::FullSuite(Fallback::UnboundedChange),

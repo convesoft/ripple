@@ -70,9 +70,11 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 
 For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests.
 
-Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal.
+Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal. Absence confirms removal only if the baseline is compatible, because an equal context proves that the request builds the same packages, targets, and features. The complete inventory of that request must then lack the test. In every other case, the test can still exist outside the request, so never remove it.
 
-If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. Respect the user's exclusions in both cases.
+If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. An incompatible baseline requires one too, and the report then names the inputs that differ. Respect the user's exclusions in both cases. Every stored test needs a refresh in a full collection, so refuse it if the request excludes one of them, or if the baseline is incompatible and the build lacks one.
+
+If no test needs a refresh, run none and advance the comparison point.
 
 Advance the comparison point for the whole baseline only after every affected test has a result and all checks pass. If the baseline is missing, unreadable, or in an unsupported format, refuse the update. Preserve existing data and explain how to collect in full.
 
@@ -187,7 +189,7 @@ Check the identities that ran against the plan, even when both sets have the sam
 
 Ask nextest for two inventories. The complete one omits the user's filters and ignores the profile's default filter. The eligible one applies both. Compare them to tell an excluded test from one that is no longer built. A filtered inventory alone lists no cases for a binary it skips.
 
-Both inventories cover the packages, targets, and features the caller requests. A test outside that build is absent, even if it still exists in the workspace. Before removing stored tests as deleted, list the whole workspace with the same features.
+Both inventories cover the packages, targets, and features the caller requests. A test outside that build is absent, even if it still exists in the workspace. Remove a stored test as deleted only if the baseline is compatible and the complete inventory of the same request lacks the test.
 
 At execution, replace the user's filters with the planned identities and include ignored tests. Discovery has already applied the profile and filters, and applying a partition again would drop planned tests. Keep the profile for its other settings.
 

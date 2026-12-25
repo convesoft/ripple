@@ -320,9 +320,11 @@ impl Options {
                 "--profile"
                 | "--config-file"
                 | "--tool-config-file"
-                | "--platform-filter"
                 | "--override-version-check" => parts.suite.push(arg),
-                "--filterset"
+                // Nextest leaves the binaries of the other platform out of a listing without
+                // saying so. Among the common options, it would make them look deleted.
+                "--platform-filter"
+                | "--filterset"
                 | "--filter-expr"
                 | "--ignore-default-filter"
                 | "--partition"

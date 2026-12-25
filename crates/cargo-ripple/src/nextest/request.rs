@@ -21,11 +21,10 @@ pub struct Nextest {
     /// Changes to the inherited environment. `None` removes a variable.
     pub environment: BTreeMap<OsString, Option<OsString>>,
     /// Options for every call. They choose packages, targets, features, the Cargo profile, the
-    /// nextest profile, and configuration files. Include the deprecated `--platform-filter`
-    /// here because it removes whole binaries. Keep case filters in `filter_args`.
+    /// nextest profile, and configuration files.
     pub common_args: Vec<OsString>,
     /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
-    /// and the test binary arguments starting with `--`.
+    /// `--platform-filter`, and the test binary arguments starting with `--`.
     pub filter_args: Vec<OsString>,
 }
 

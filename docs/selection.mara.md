@@ -204,7 +204,7 @@ The second step needs the eligible tests, so Ripple builds and lists them only i
 | `new-test` | The baseline has no evidence for the test. |
 | `coverage-gap` | The test's coverage is incomplete or missing. |
 
-Only eligible tests are judged, so the plan holds no test that the build lacks or the request excludes. A stored test that is absent or excluded now gets no verdict and stays in the baseline.
+Only eligible tests are judged, so the plan holds no test that the build lacks or the request excludes. A stored test that is absent or excluded now gets no verdict and stays in the baseline. This holds for `select` and `run`. `collect --diff` also judges excluded stored tests, and removes an absent one if the baseline is compatible.
 
 The package of a path is the local package whose directory is nearest above it. This misses a file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
 

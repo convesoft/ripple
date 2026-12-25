@@ -1,4 +1,5 @@
-//! Collects the requested suite and publishes a baseline, or reports why it stored nothing.
+//! Collects the requested suite, or the part of it that a change affects, and publishes a baseline.
+//! Otherwise it reports why it stored nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -8,17 +9,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
 
+use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
-use crate::config::{ConfigError, Workspace};
+use crate::config::{ConfigError, RuleError, Workspace};
+use crate::decision::{self, Answer, Compared, Judged};
+use crate::items::SourcePath;
 use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
-use crate::nextest::{DiscoveryError, Nextest, TestId};
+use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
-use crate::status::Evidence;
+use crate::status::{Evidence, Reason, Reasons};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// Run every eligible test and replace the whole baseline.
+    Full,
+    /// Run the affected tests and keep the evidence of the others.
+    Diff,
+}
 
 /// Only [`collect`] makes one and puts it into a report, so the outcome always fits the result.
 // @mara implements REQ-REFRESH-OUTCOME
@@ -28,7 +40,20 @@ pub struct Collected {
     /// The file that holds the baseline.
     pub baseline: String,
     #[serde(flatten)]
+    pub fallback: Fallback,
+    #[serde(flatten)]
     pub result: CollectionResult,
+}
+
+/// Why a refresh had to run the full eligible suite. At most one list holds something.
+// @mara implements ADR-COLLECT-REPORT
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Fallback {
+    /// The changed paths that can affect any test.
+    #[serde(rename = "fallback_paths")]
+    pub paths: Vec<String>,
+    /// Why the baseline does not fit, as `status` reports it.
+    pub reasons: Vec<Reason>,
 }
 
 // @mara implements ADR-COLLECT-REPORT
@@ -44,8 +69,14 @@ pub enum CollectionResult {
 /// The published baseline, as `status` reports it.
 #[derive(Debug, Serialize)]
 pub struct Stored {
-    /// How many tests ran.
+    /// How many tests the baseline holds.
     pub tests: usize,
+    /// How many tests ran now.
+    pub ran: usize,
+    /// How many tests kept their earlier evidence.
+    pub retained: usize,
+    /// The stored tests that no longer exist.
+    pub removed: Vec<TestName>,
     /// Why coverage was lost. This can name local files, so the baseline does not hold it.
     pub losses: Vec<Loss>,
     #[serde(flatten)]
@@ -105,6 +136,12 @@ pub enum Cause {
     NoUsableCoverage,
     ReplacedBaseline,
     UnreadableBaseline,
+    /// There is nothing to refresh.
+    MissingBaseline,
+    HiddenTests {
+        /// The stored tests that need a refresh but that the request excludes or does not build.
+        hidden: Vec<TestName>,
+    },
     TestsFailed {
         /// Nextest can also fail a run without naming a test.
         failed: Vec<TestName>,
@@ -134,6 +171,8 @@ impl Cause {
             Self::NoUsableCoverage => ("no-usable-coverage", Refused),
             Self::ReplacedBaseline => ("replaced-baseline", Refused),
             Self::UnreadableBaseline => ("unreadable-baseline", Refused),
+            Self::MissingBaseline => ("missing-baseline", Refused),
+            Self::HiddenTests { .. } => ("hidden-tests", Refused),
             Self::TestsFailed { .. } => ("tests-failed", TestsFailed),
         }
     }
@@ -152,6 +191,7 @@ impl Serialize for Cause {
             missing: &'a [TestName],
             unexpected: &'a [TestName],
             unaccounted: &'a [TestName],
+            hidden: &'a [TestName],
         }
         let mut fields = Fields {
             cause: self.contract().0,
@@ -171,6 +211,7 @@ impl Serialize for Cause {
                 fields.unaccounted = unaccounted;
             }
             Self::TestsFailed { failed } => fields.failed = failed,
+            Self::HiddenTests { hidden } => fields.hidden = hidden,
             _ => {}
         }
         fields.serialize(serializer)
@@ -213,27 +254,93 @@ enum Stop {
     },
     NoUsableCoverage(Vec<Loss>),
     Store(StoreError),
+    /// A refresh cannot start from this baseline.
+    Unreadable(StoreError),
+    NoBaseline(PathBuf),
+    Rule(RuleError),
+    Hidden(BTreeSet<TestId>),
 }
 
-/// Run every eligible test of the suite that `nextest` requests, and replace the baseline at
-/// `path` or at its usual place. Any failure leaves the previous baseline as it was.
+impl From<decision::Stop> for Stop {
+    fn from(stop: decision::Stop) -> Self {
+        match stop {
+            decision::Stop::Unreadable(error) => Self::Store(error),
+            decision::Stop::Unknown(FitError::Workspace(error)) => Self::Workspace(error),
+            decision::Stop::Unknown(FitError::Checkout(error)) => Self::Checkout(error),
+            decision::Stop::Unknown(FitError::Context(error)) => Self::Context(error),
+            decision::Stop::Moved(moved) => Self::Changed {
+                paths: BTreeSet::from([moved.after.join("Cargo.toml")]),
+                inputs: Vec::new(),
+            },
+            decision::Stop::Discovery(error) => Self::Discovery(error),
+            decision::Stop::Rule(error) => Self::Rule(error),
+        }
+    }
+}
+
+/// What a collection does with every eligible test and every stored one. Each is in one set.
+// @mara implements ADR-REFRESH-POINT
+#[derive(Default)]
+struct Plan<'a> {
+    rerun: BTreeSet<&'a TestId>,
+    /// These keep their evidence and its origin.
+    retained: BTreeSet<&'a TestId>,
+    /// These no longer exist.
+    removed: BTreeSet<&'a TestId>,
+    /// These need to run, but the request excludes them or does not build them. One is enough to
+    /// refuse the collection.
+    hidden: BTreeSet<&'a TestId>,
+}
+
+impl<'a> Plan<'a> {
+    /// `affected` is `None` if every test needs to run. `same_build` tells whether the request builds
+    /// what the baseline describes. Without that, a test that the build lacks can still exist.
+    // @mara implements REQ-DIFF-COLLECTION
+    // @mara implements ADR-TWO-INVENTORIES
+    fn new(
+        suite: &'a TestSuite,
+        stored: &'a BTreeMap<TestId, TestEvidence>,
+        affected: Option<&BTreeSet<TestId>>,
+        same_build: bool,
+    ) -> Self {
+        let mut plan = Self::default();
+        let eligible = suite.eligible();
+        let others = stored.keys().filter(|test| !eligible.contains(*test));
+        for test in eligible.iter().chain(others) {
+            let affected = affected.is_none_or(|affected| affected.contains(test));
+            let tests = match suite.presence(test) {
+                Presence::Absent if same_build => &mut plan.removed,
+                Presence::Eligible if affected => &mut plan.rerun,
+                Presence::Excluded | Presence::Absent if affected => &mut plan.hidden,
+                _ => &mut plan.retained,
+            };
+            tests.insert(test);
+        }
+        plan
+    }
+}
+
+/// Collect the suite that `nextest` requests, and replace the baseline at `path` or at its usual
+/// place. Any failure leaves the previous baseline as it was.
 // @mara implements REQ-FULL-COLLECTION
+// @mara implements REQ-DIFF-COLLECTION
 // @mara implements REQ-PUBLISH-BASELINE
-pub fn collect(nextest: &Nextest, path: Option<&Path>) -> Report<Collected> {
+pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Collected> {
     let unverified = PreviousBaseline::Unverified;
     // The signals have their usual effect again once this goes out of scope.
     let watch = match Watch::start() {
         Ok(watch) => watch,
-        Err(error) => return Stop::Setup(error).report(None, unverified),
+        Err(error) => return Stop::Setup(error).report(None, unverified, Fallback::default()),
     };
     // A signal also makes the tools fail, and that is not the cause.
-    let failed = |stop, file, previous| {
+    let failed = |stop, file, previous, fallback| {
         let stop = watch.received().map_or(stop, Stop::Interrupted);
-        stop.report(file, previous)
+        stop.report(file, previous, fallback)
     };
+    let mut fallback = Fallback::default();
     let workspace = match Workspace::read(nextest) {
         Ok(workspace) => workspace,
-        Err(error) => return failed(Stop::Workspace(error), None, unverified),
+        Err(error) => return failed(Stop::Workspace(error), None, unverified, fallback),
     };
     let file = match path {
         Some(path) => nextest.working_directory.join(path),
@@ -242,27 +349,45 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>) -> Report<Collected> {
     // The run can take long, so find a file that nothing may replace before it starts.
     let previous = match load(&file) {
         Ok(previous) => previous,
-        Err(error) => return failed(Stop::Store(error), Some(&file), unverified),
+        Err(error) => {
+            let stop = match mode {
+                Mode::Full => Stop::Store(error),
+                Mode::Diff => Stop::Unreadable(error),
+            };
+            return failed(stop, Some(&file), unverified, fallback);
+        }
     };
     let state = match &previous {
         Some(_) => PreviousBaseline::Intact,
         None => PreviousBaseline::Absent,
     };
-    match replace(nextest, &workspace, &file, previous.as_ref()) {
+    if mode == Mode::Diff && previous.is_none() {
+        let stop = Stop::NoBaseline(file.clone());
+        return failed(stop, Some(&file), state, fallback);
+    }
+    let previous = previous.as_ref();
+    match replace(nextest, &workspace, &file, previous, mode, &mut fallback) {
         Ok(result) => Report::success(Collected {
             baseline: file.display().to_string(),
+            fallback,
             result,
         }),
-        Err(stop) => failed(stop, Some(&file), state),
+        Err(stop) => failed(stop, Some(&file), state, fallback),
     }
 }
 
+/// `fallback` receives why a refresh needs the full suite, even if the collection fails later.
 fn replace(
     nextest: &Nextest,
     workspace: &Workspace,
     file: &Path,
     previous: Option<&Baseline>,
+    mode: Mode,
+    fallback: &mut Fallback,
 ) -> Result<CollectionResult, Stop> {
+    // What this collection builds on. A full one compares its result with the previous baseline,
+    // but takes nothing from it.
+    let basis = previous.filter(|_| mode == Mode::Diff);
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
     let own = BaselineFiles::of(file).map_err(Stop::Store)?;
@@ -291,7 +416,7 @@ fn replace(
     // @mara implements ADR-COLLECTION-INPUTS
     let has_moved = || {
         let now = Checkout::open(&base).map_err(Stop::Checkout)?;
-        Ok(now.and_then(|checkout| checkout.head) != revision)
+        Ok::<_, Stop>(now.and_then(|checkout| checkout.head) != revision)
     };
 
     let parts = nextest.parts().map_err(Stop::Setup)?;
@@ -319,22 +444,82 @@ fn replace(
         snapshot.map_err(Stop::Checkout)
     };
     let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);
-    let snapshot = capture(None)?;
-    // An edit since the first look would otherwise count as part of the commit.
-    require_clean((!had_lockfile).then_some(&lockfile))?;
-    if has_moved()? {
-        return Err(Stop::Changed {
-            paths: BTreeSet::new(),
-            inputs: vec![REVISION.into()],
-        });
-    }
-    let context = current()?;
+    // Call this once the inputs are read. An edit since the first look would otherwise count as
+    // part of the commit.
+    let require_unmoved = || {
+        require_clean((!had_lockfile).then_some(&lockfile))?;
+        match has_moved()? {
+            true => Err(Stop::Changed {
+                paths: BTreeSet::new(),
+                inputs: vec![REVISION.into()],
+            }),
+            false => Ok(()),
+        }
+    };
+    let mut output = None;
+    let mut list = || {
+        output = Some(config.build(&parts.build).map_err(Stop::Build)?);
+        let suite = config.nextest(&parts.suite, &parts.filters).discover();
+        suite.map_err(Stop::Discovery)
+    };
 
-    let output = config.build(&parts.build).map_err(Stop::Build)?;
-    let suite = config.nextest(&parts.suite, &parts.filters).discover();
-    let suite = suite.map_err(Stop::Discovery)?;
-    let plan = suite.plan(suite.eligible());
-    if plan.tests().is_empty() {
+    let compare = |basis| {
+        let place = Place::known(file.into(), workspace.clone());
+        Compared::of(nextest, place, basis)
+    };
+    // `None` stands for every test.
+    let mut affected = None;
+    let mut suite = None;
+    // The context holds the package, target, and feature options, and the manifests and the lockfile
+    // that give them their meaning. Only an equal one proves that this request builds the same.
+    let mut same_build = false;
+    let (snapshot, context) = match basis.map(|basis| (basis, compare(basis))) {
+        Some((basis, compared)) => match compared? {
+            Ok(compared) => {
+                same_build = true;
+                require_unmoved()?;
+                let (changes, answer) =
+                    compared.select(basis, Judged::Stored, &mut suite, &mut list);
+                match answer? {
+                    Answer::Tests { tests, .. } => {
+                        affected = Some(tests.into_keys().collect::<BTreeSet<_>>());
+                    }
+                    Answer::FullSuite(_) => {
+                        let changes = changes.iter();
+                        let unbounded = changes.filter(|(_, change)| change.is_unbounded());
+                        fallback.paths = unbounded.map(|(path, _)| text(path)).collect();
+                    }
+                }
+                compared.into_current()
+            }
+            Err(unfit) => {
+                fallback.reasons = Reasons::of(&unfit.differences).as_slice().to_vec();
+                let snapshot = capture(None)?;
+                require_unmoved()?;
+                (snapshot, unfit.context)
+            }
+        },
+        None => {
+            let snapshot = capture(None)?;
+            require_unmoved()?;
+            (snapshot, current()?)
+        }
+    };
+    let suite = match suite {
+        Some(suite) => suite,
+        None => list()?,
+    };
+    let output = output.expect("a listing builds the suite first");
+
+    let nothing = BTreeMap::new();
+    let stored = basis.map_or(&nothing, |basis| &basis.tests);
+    let verdicts = Plan::new(&suite, stored, affected.as_ref(), same_build);
+    if !verdicts.hidden.is_empty() {
+        let hidden = verdicts.hidden.into_iter().cloned();
+        return Err(Stop::Hidden(hidden.collect()));
+    }
+    let plan = suite.plan(verdicts.rerun.iter().copied());
+    if basis.is_none() && plan.tests().is_empty() {
         return Err(Stop::NoTests);
     }
     let (root, run) = (&snapshot.root, &parts.run);
@@ -358,7 +543,12 @@ fn replace(
         return Err(Stop::Changed { paths, inputs });
     }
 
-    let (mut tests, mut losses) = (BTreeMap::new(), Vec::new());
+    let kept = stored.iter();
+    let kept = kept.filter(|(test, _)| verdicts.retained.contains(test));
+    let mut tests: BTreeMap<_, _> = kept
+        .map(|(test, evidence)| (test.clone(), evidence.clone()))
+        .collect();
+    let mut losses = Vec::new();
     for (test, collected) in &collection.tests {
         let (coverage, lost) = TestCoverage::with_losses(&collected.attempts, &snapshot);
         losses.extend(lost.into_iter().map(|loss| Loss {
@@ -369,12 +559,13 @@ fn replace(
         let origin = revision.clone();
         tests.insert(test.clone(), TestEvidence { coverage, origin });
     }
+    let unchanged = covers_the_same(previous.map(|previous| &previous.tests), &tests);
     let mut coverage = tests.values().map(|evidence| &evidence.coverage);
     // @mara implements REQ-COLLECTION-RESULTS
-    if coverage.all(|found| matches!(found, TestCoverage::Missing { .. })) {
+    let unusable = coverage.all(|found| matches!(found, TestCoverage::Missing { .. }));
+    if unusable && !tests.is_empty() && !unchanged {
         return Err(Stop::NoUsableCoverage(losses));
     }
-    let unchanged = covers_the_same(previous.map(|previous| &previous.tests), &tests);
 
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
     let baseline = Baseline {
@@ -390,6 +581,9 @@ fn replace(
     // This runs Git, which an interruption stops, so it comes before the publication.
     let stored = Box::new(Stored {
         tests: baseline.tests.len(),
+        ran: plan.tests().len(),
+        retained: verdicts.retained.len(),
+        removed: names(verdicts.removed),
         losses,
         evidence: Evidence::of(&baseline.header(), checkout.as_ref()),
     });
@@ -399,6 +593,14 @@ fn replace(
         true => CollectionResult::UnchangedCoverage(stored),
         false => CollectionResult::NewCoverage(stored),
     })
+}
+
+fn text(path: &SourcePath) -> String {
+    path.as_path().display().to_string()
+}
+
+fn names<'a>(tests: impl IntoIterator<Item = &'a TestId>) -> Vec<TestName> {
+    tests.into_iter().map(TestName::of).collect()
 }
 
 /// Nextest can fail a run in which each test passed at last, for example if a flaky test counts as
@@ -451,7 +653,6 @@ impl Stop {
             let paths = paths.iter().map(|path| path.display().to_string());
             paths.collect()
         };
-        let names = |tests: &BTreeSet<TestId>| tests.iter().map(TestName::of).collect::<Vec<_>>();
         let (cause, reason, recovery) = match self {
             Self::Interrupted(signal) => (
                 Cause::Interrupted,
@@ -514,12 +715,12 @@ impl Stop {
                     ..
                 } = &*mismatch;
                 let attempts = bypassed.union(unreported);
-                let unaccounted = attempts.map(|attempt| attempt.test.clone()).collect();
+                let unaccounted: BTreeSet<_> = attempts.map(|attempt| &attempt.test).collect();
                 (
                     Cause::MissingResults {
                         missing: names(missing),
                         unexpected: names(unexpected),
-                        unaccounted: names(&unaccounted),
+                        unaccounted: names(unaccounted),
                     },
                     mismatch.to_string(),
                     "Make every planned test finish under the collection, then collect again",
@@ -569,7 +770,9 @@ impl Stop {
                     "Let the tests keep LLVM_PROFILE_FILE and end normally, then collect again",
                 )
             }
+            Self::Unreadable(error) => return Self::unreadable(&error),
             Self::Store(error) => {
+                let (reason, recovery) = (error.reason(), error.recovery());
                 let cause = match error {
                     StoreError::Stale { .. } => Cause::ReplacedBaseline,
                     StoreError::Cancelled(_) => Cause::Interrupted,
@@ -577,15 +780,50 @@ impl Stop {
                     StoreError::NotABaseline(_)
                     | StoreError::Version { .. }
                     | StoreError::Damaged { .. }
-                    | StoreError::Unsettled { .. } => Cause::UnreadableBaseline,
+                    | StoreError::Unsettled { .. } => return Self::unreadable(&error),
                 };
-                (cause, error.reason(), error.recovery())
+                (cause, reason, recovery)
             }
+            Self::NoBaseline(file) => (
+                Cause::MissingBaseline,
+                format!("there is no baseline at {} to refresh", file.display()),
+                "Collect one with `cargo ripple collect --full`",
+            ),
+            Self::Rule(error) => (
+                Cause::DiscoveryFailed,
+                error.to_string(),
+                "Correct the filterset of the rule, then collect again",
+            ),
+            Self::Hidden(tests) => (
+                Cause::HiddenTests {
+                    hidden: names(&tests),
+                },
+                format!(
+                    "the request excludes or does not build stored tests that need a refresh: {}",
+                    listed(&tests)
+                ),
+                "Refresh again without a filter that excludes them, and with the options of the \
+                 baseline for the profile, packages, targets, and features. If that does not help, \
+                 or to store only the requested tests, use `cargo ripple collect --full`",
+            ),
         };
         (cause, reason, format!("{recovery}."))
     }
 
-    fn report(self, file: Option<&Path>, previous: PreviousBaseline) -> Report<Collected> {
+    fn unreadable(error: &StoreError) -> (Cause, String, String) {
+        let recovery = format!(
+            "{}. Without a baseline, start with `cargo ripple collect --full`.",
+            error.recovery()
+        );
+        (Cause::UnreadableBaseline, error.reason(), recovery)
+    }
+
+    fn report(
+        self,
+        file: Option<&Path>,
+        previous: PreviousBaseline,
+        fallback: Fallback,
+    ) -> Report<Collected> {
         let previous_baseline = match &self {
             Self::Store(StoreError::Stale { current, .. }) => match current {
                 Some(_) => PreviousBaseline::Intact,
@@ -602,6 +840,7 @@ impl Stop {
         let (_, code) = cause.contract();
         let content = file.map(|file| Collected {
             baseline: file.display().to_string(),
+            fallback,
             result: CollectionResult::NotStored(cause),
         });
         let failure = Failure {
@@ -626,7 +865,14 @@ impl TestName {
 
 impl fmt::Display for Collected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "baseline: {}\nresult: ", self.baseline)?;
+        writeln!(f, "baseline: {}", self.baseline)?;
+        for path in &self.fallback.paths {
+            writeln!(f, "full suite needed: {path} can affect any test")?;
+        }
+        for reason in &self.fallback.reasons {
+            writeln!(f, "full suite needed: {}", reason.explanation)?;
+        }
+        f.write_str("result: ")?;
         let stored = match &self.result {
             // The failure on standard error says why.
             CollectionResult::NotStored(cause) => {
@@ -641,12 +887,24 @@ impl fmt::Display for Collected {
                 stored
             }
         };
-        write!(f, "\ntests: {}\n{}", stored.tests, stored.evidence)?;
+        let Stored {
+            tests,
+            ran,
+            retained,
+            removed,
+            losses,
+            evidence,
+        } = &**stored;
+        write!(f, "\ntests: {tests} ({ran} ran, {retained} retained)")?;
+        for TestName { binary, test, .. } in removed {
+            write!(f, "\nremoved: {binary} {test}")?;
+        }
+        write!(f, "\n{evidence}")?;
         for Loss {
             test,
             attempt,
             reason,
-        } in &stored.losses
+        } in losses
         {
             let TestName { binary, test, .. } = test;
             write!(
