@@ -47,7 +47,7 @@ Give each format its own version, starting at 1. This includes configuration, th
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-CAPABILITIES |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Report the release version, a build identifier that distinguishes different builds of that release, supported format versions, and supported features. A caller can discover support for child coverage without a baseline, even when a version manager launches Ripple.
@@ -209,3 +209,32 @@ filterset = "binary(host)"
 Mara keeps its cargo-affected rules in the same place, so moving them means renaming one table. An edit to a path rule leaves the collection context as it was. Declaring an input adds a name to the context, so the next comparison reports it.
 
 - A separate `ripple.toml` would add a file to find in a nested workspace and a second place to look for test settings.
+
+---
+
+<a id="01MAPBKCSPSV2VRJE4QWBCCMC0"></a>
+
+## Identify a build by the hash of its executable
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-BUILD-IDENTIFIER |
+| Status | Accepted |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-CAPABILITIES](#01MAN08Z9AX0DGZ4P0G3DTJ22Q) |
+
+`capabilities` reports the SHA-256 of the running executable as `build`. Ripple reads the file through `/proc/self/exe`, so a version manager, a link, or a replaced file cannot make it describe another build.
+
+| Field | Content |
+| --- | --- |
+| `release` | The Cargo package version. |
+| `build` | `sha256:` and 64 hexadecimal digits. |
+| `operations` | The commands this build can run. |
+| `features` | Optional behavior of those commands. A caller treats a missing name as unsupported. |
+| `formats` | The versions of `database`, `exit_status`, and each report under `reports`. |
+
+List an operation or feature only when a command provides it. `child-coverage` joins the features together with `collect`.
+
+- A Git revision would give two builds of an edited checkout the same identifier. It is also missing from a crates.io package.
+- The linker's build ID depends on linker options, so some builds have none.
+- Stripping an executable changes its hash. Such a copy counts as another build, which costs a full collection at most.

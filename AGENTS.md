@@ -2,7 +2,7 @@
 
 ## Project
 
-Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) has shared Rust types and a placeholder command.
+Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) has shared Rust types and the `capabilities` command.
 
 Use `$increment` for each issue, from grounding through merge. This file takes precedence. Start with the [docs index](docs/index.mara.md). The [background](docs/background.mara.md) explains why Mara and nx-rust need a replacement for cargo-affected.
 
