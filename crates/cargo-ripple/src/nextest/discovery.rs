@@ -198,27 +198,21 @@ impl TestSuite {
         }
     }
 
-    /// The eligible tests that satisfy `filterset`. Nextest evaluates it against the requested build
+    /// Those of `tests` that satisfy `filterset`. Nextest evaluates it against the requested build
     /// without the user's filters, since a second `-E` would widen them.
     // @mara implements REQ-TEST-SCOPE
-    pub fn matching(&self, filterset: &str) -> Result<BTreeSet<TestId>, DiscoveryError> {
+    pub fn matching(
+        &self,
+        filterset: &str,
+        tests: &BTreeSet<TestId>,
+    ) -> Result<BTreeSet<TestId>, DiscoveryError> {
         let scope = ["--ignore-default-filter", "--run-ignored", "all"];
         let (filtered, _) = self
             .nextest
             .list(&scope, &["-E".into(), filterset.into()])?;
-        let mut tests = matching_cases(&self.binaries, filtered, false)?;
-        tests.retain(|test| self.eligible.contains(test));
-        Ok(tests)
-    }
-
-    /// The same suite as if the request did not exclude these tests. Absent tests stay absent.
-    // @mara implements ADR-TWO-INVENTORIES
-    pub(crate) fn including<'a>(&self, tests: impl IntoIterator<Item = &'a TestId>) -> Self {
-        let mut suite = self.clone();
-        let tests = tests.into_iter();
-        let excluded = tests.filter(|test| self.presence(test) == Presence::Excluded);
-        suite.eligible.extend(excluded.cloned());
-        suite
+        let mut matching = matching_cases(&self.binaries, filtered, false)?;
+        matching.retain(|test| tests.contains(test));
+        Ok(matching)
     }
 
     /// Keep the selected tests that are eligible. Drop excluded and stale identities.

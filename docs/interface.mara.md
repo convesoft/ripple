@@ -322,11 +322,11 @@ The report adds these fields. A list that does not apply is empty.
 | `tests` | Stored | The number of tests in the baseline. |
 | `ran` | Stored | The number of tests that ran in this collection. |
 | `retained` | Stored | The number of tests that kept their earlier evidence. |
-| `removed` | Stored | The stored tests that no longer exist. Their evidence is gone from the baseline. |
+| `removed` | Stored | The stored tests that the build of a compatible baseline no longer has. Their evidence is gone from the baseline. |
 | `losses` | Stored | The reason for each loss of coverage in a test that ran. |
 | `fallback_paths` | All | The changed paths with the effect `unbounded`. They made `collect --diff` run the full eligible suite. |
 | `reasons` | All | Why the baseline does not fit, as `select` reports it. This too made `collect --diff` run the full eligible suite. |
-| `hidden` | `not-stored` | The stored tests that need a refresh but that the request excludes. |
+| `hidden` | `not-stored` | The stored tests that need a refresh but that the request excludes or does not build. |
 
 `fallback_paths` and `reasons` are also there if the full collection fails or is refused. They are empty for `collect --full` and if the collection stops before Ripple has compared the workspace with the baseline.
 
@@ -342,7 +342,9 @@ A run with a failed test is `tests-failed` even if other tests have no result, b
 
 A `collect --full` that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. `collect --diff` needs no such refusal, because a filter cannot remove a stored test. The nextest option `--no-tests` has no effect.
 
-`missing-baseline` and `hidden-tests` come only from `collect --diff`. Without a baseline there is nothing to refresh, so the recovery is `cargo ripple collect --full`.
+`missing-baseline` and `hidden-tests` come only from `collect --diff`. Without a baseline there is nothing to refresh, so the recovery is `cargo ripple collect --full`. The recovery from `hidden-tests` is to refresh with the options of the baseline or to collect in full. An incompatible baseline cannot confirm that a test is gone, so a deleted test counts as hidden there.
+
+A baseline that Ripple may not read is `unreadable-baseline` for `collect --diff`, because a refresh starts from it. For `collect --full`, it is `storage-failed`, because Ripple cannot tell what it would replace.
 
 `conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, its temporary file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. It checks before the build, and again right before nextest starts, since a build script can change the configuration. The second check uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
 

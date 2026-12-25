@@ -146,7 +146,9 @@ fn both_sides_of_a_rename_select_a_binary_and_named_tests_in_a_nested_workspace(
     let after = WorkspaceSnapshot::capture(&workspace, Some(&before), None, &[]).unwrap();
     let changes = before.changes_to(&after).unwrap();
 
-    let matches = configuration.matches(&suite, changes.keys()).unwrap();
+    let matches = configuration
+        .matches(&suite, suite.eligible(), changes.keys())
+        .unwrap();
     let [old, new, both] = &matches[..] else {
         panic!("{matches:?}")
     };
@@ -178,7 +180,9 @@ fn rules_match_paths_from_the_repository_root() {
     let dir = repository(RULES);
     let (configuration, suite) = discover(&dir, &[], &[]);
     let matching = |path: &str| -> Vec<usize> {
-        let matches = configuration.matches(&suite, &paths(&[path])).unwrap();
+        let matches = configuration
+            .matches(&suite, suite.eligible(), &paths(&[path]))
+            .unwrap();
         matches.iter().map(|found| found.rule).collect()
     };
     assert_eq!(matching("scripts/build-wasm.sh"), [0]);
@@ -248,7 +252,9 @@ fn a_rule_matches_exactly_what_its_patterns_say() {
         .flat_map(|(_, matching, others)| matching.iter().chain(*others))
         .map(|bytes| path(bytes))
         .collect();
-    let matches = configuration.matches(&suite, &changed).unwrap();
+    let matches = configuration
+        .matches(&suite, suite.eligible(), &changed)
+        .unwrap();
     assert_eq!(matches.len(), cases.len(), "{matches:?}");
     for (found, (pattern, matching, others)) in matches.iter().zip(cases) {
         for bytes in matching {
@@ -344,7 +350,9 @@ fn a_rule_stays_within_the_requested_suite() {
     ];
     for (common, filters, expected) in requests {
         let (configuration, suite) = discover(&dir, common, filters);
-        let matches = configuration.matches(&suite, &changed).unwrap();
+        let matches = configuration
+            .matches(&suite, suite.eligible(), &changed)
+            .unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(names(&matches[0]), expected, "{common:?} {filters:?}");
     }
@@ -357,7 +365,7 @@ fn a_filterset_that_nextest_rejects_is_an_error() {
     let (configuration, suite) = discover(&dir, &[], &[]);
 
     let error = configuration
-        .matches(&suite, &paths(&["web/app.js"]))
+        .matches(&suite, suite.eligible(), &paths(&["web/app.js"]))
         .unwrap_err();
     assert_eq!(error.field, "workspace.metadata.ripple.rule[0].filterset");
     assert!(matches!(error.source, DiscoveryError::Failed { .. }));
@@ -366,7 +374,7 @@ fn a_filterset_that_nextest_rejects_is_an_error() {
         assert!(message.contains(part), "{message}");
     }
 
-    let other = configuration.matches(&suite, &paths(&["rust/cli/src/lib.rs"]));
+    let other = configuration.matches(&suite, suite.eligible(), &paths(&["rust/cli/src/lib.rs"]));
     assert_eq!(names(&other.unwrap()[0]), INTERRUPTS);
 }
 

@@ -12,9 +12,7 @@ use serde::{Serialize, Serializer};
 use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
-use crate::baseline::{
-    Baseline, Context, ContextError, InputName, Refresh, TestCoverage, TestEvidence,
-};
+use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
@@ -141,7 +139,7 @@ pub enum Cause {
     /// There is nothing to refresh.
     MissingBaseline,
     HiddenTests {
-        /// The stored tests that need a refresh but that the request excludes.
+        /// The stored tests that need a refresh but that the request excludes or does not build.
         hidden: Vec<TestName>,
     },
     TestsFailed {
@@ -256,6 +254,8 @@ enum Stop {
     },
     NoUsableCoverage(Vec<Loss>),
     Store(StoreError),
+    /// A refresh cannot start from this baseline.
+    Unreadable(StoreError),
     NoBaseline(PathBuf),
     Rule(RuleError),
     Hidden(BTreeSet<TestId>),
@@ -278,51 +278,45 @@ impl From<decision::Stop> for Stop {
     }
 }
 
-/// What a collection does with one test.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Verdict {
-    Rerun,
-    /// Keep the evidence and its origin.
-    Retain,
-    /// The test no longer exists.
-    Remove,
-    /// The test needs to run, but the request excludes it. This refuses the whole collection.
-    Hidden,
+/// What a collection does with every eligible test and every stored one. Each is in one set.
+// @mara implements ADR-REFRESH-POINT
+#[derive(Default)]
+struct Plan<'a> {
+    rerun: BTreeSet<&'a TestId>,
+    /// These keep their evidence and its origin.
+    retained: BTreeSet<&'a TestId>,
+    /// These no longer exist.
+    removed: BTreeSet<&'a TestId>,
+    /// These need to run, but the request excludes them or does not build them. One is enough to
+    /// refuse the collection.
+    hidden: BTreeSet<&'a TestId>,
 }
 
-/// One verdict for every eligible test and every stored one.
-// @mara implements ADR-REFRESH-POINT
-struct Plan(BTreeMap<TestId, Verdict>);
-
-impl Plan {
-    /// `affected` is `None` if every test needs to run. `whole` is the workspace beyond the
-    /// request, if the request can build less than the baseline covers.
+impl<'a> Plan<'a> {
+    /// `affected` is `None` if every test needs to run. `same_build` tells whether the request builds
+    /// what the baseline describes. Without that, a test that the build lacks can still exist.
     // @mara implements REQ-DIFF-COLLECTION
     // @mara implements ADR-TWO-INVENTORIES
     fn new(
-        suite: &TestSuite,
-        whole: Option<&TestSuite>,
-        stored: &BTreeMap<TestId, TestEvidence>,
+        suite: &'a TestSuite,
+        stored: &'a BTreeMap<TestId, TestEvidence>,
         affected: Option<&BTreeSet<TestId>>,
+        same_build: bool,
     ) -> Self {
-        let exists =
-            |test: &TestId| whole.is_some_and(|whole| whole.presence(test) != Presence::Absent);
-        let verdict = |test: &TestId| {
+        let mut plan = Self::default();
+        let eligible = suite.eligible();
+        let others = stored.keys().filter(|test| !eligible.contains(*test));
+        for test in eligible.iter().chain(others) {
             let affected = affected.is_none_or(|affected| affected.contains(test));
-            match suite.presence(test) {
-                Presence::Absent if !exists(test) => Verdict::Remove,
-                Presence::Eligible if affected => Verdict::Rerun,
-                Presence::Excluded | Presence::Absent if affected => Verdict::Hidden,
-                _ => Verdict::Retain,
-            }
-        };
-        let tests = suite.eligible().iter().chain(stored.keys());
-        Self(tests.map(|test| (test.clone(), verdict(test))).collect())
-    }
-
-    fn with(&self, verdict: Verdict) -> BTreeSet<TestId> {
-        let tests = self.0.iter().filter(|(_, found)| **found == verdict);
-        tests.map(|(test, _)| test.clone()).collect()
+            let tests = match suite.presence(test) {
+                Presence::Absent if same_build => &mut plan.removed,
+                Presence::Eligible if affected => &mut plan.rerun,
+                Presence::Excluded | Presence::Absent if affected => &mut plan.hidden,
+                _ => &mut plan.retained,
+            };
+            tests.insert(test);
+        }
+        plan
     }
 }
 
@@ -355,7 +349,13 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
     // The run can take long, so find a file that nothing may replace before it starts.
     let previous = match load(&file) {
         Ok(previous) => previous,
-        Err(error) => return failed(Stop::Store(error), Some(&file), unverified, fallback),
+        Err(error) => {
+            let stop = match mode {
+                Mode::Full => Stop::Store(error),
+                Mode::Diff => Stop::Unreadable(error),
+            };
+            return failed(stop, Some(&file), unverified, fallback);
+        }
     };
     let state = match &previous {
         Some(_) => PreviousBaseline::Intact,
@@ -470,11 +470,13 @@ fn replace(
     // `None` stands for every test.
     let mut affected = None;
     let mut suite = None;
-    // Whether the baseline can hold tests of packages or targets that this request does not build.
-    let mut other_scope = false;
+    // The context holds the package, target, and feature options, and the manifests and the lockfile
+    // that give them their meaning. Only an equal one proves that this request builds the same.
+    let mut same_build = false;
     let (snapshot, context) = match basis.map(|basis| (basis, compare(basis))) {
         Some((basis, compared)) => match compared? {
             Ok(compared) => {
+                same_build = true;
                 require_unmoved()?;
                 let (changes, answer) =
                     compared.select(basis, Judged::Stored, &mut suite, &mut list);
@@ -492,9 +494,6 @@ fn replace(
             }
             Err(unfit) => {
                 fallback.reasons = Reasons::of(&unfit.differences).as_slice().to_vec();
-                let mut inputs = unfit.differences.inputs.iter().map(|found| &found.input);
-                other_scope =
-                    inputs.any(|input| matches!(input, InputName::Packages | InputName::Options));
                 let snapshot = capture(None)?;
                 require_unmoved()?;
                 (snapshot, unfit.context)
@@ -510,34 +509,19 @@ fn replace(
         Some(suite) => suite,
         None => list()?,
     };
+    let output = output.expect("a listing builds the suite first");
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);
-    let is_absent = |test| suite.presence(test) == Presence::Absent;
-    // @mara implements ADR-TWO-INVENTORIES
-    let whole = match other_scope && stored.keys().any(is_absent) {
-        true => {
-            let whole = config.nextest(&parts.whole, &[]).discover();
-            // That build can replace a program that the tests start by one with other features. Its
-            // hits would then match no known build ID, so build the requested one again.
-            output = None;
-            Some(whole.map_err(Stop::Discovery)?)
-        }
-        false => None,
-    };
-    let verdicts = Plan::new(&suite, whole.as_ref(), stored, affected.as_ref());
-    let hidden = verdicts.with(Verdict::Hidden);
-    if !hidden.is_empty() {
-        return Err(Stop::Hidden(hidden));
+    let verdicts = Plan::new(&suite, stored, affected.as_ref(), same_build);
+    if !verdicts.hidden.is_empty() {
+        let hidden = verdicts.hidden.into_iter().cloned();
+        return Err(Stop::Hidden(hidden.collect()));
     }
-    let plan = suite.plan(&verdicts.with(Verdict::Rerun));
+    let plan = suite.plan(verdicts.rerun.iter().copied());
     if basis.is_none() && plan.tests().is_empty() {
         return Err(Stop::NoTests);
     }
-    let output = match output {
-        Some(output) => output,
-        None => config.build(&parts.build).map_err(Stop::Build)?,
-    };
     let (root, run) = (&snapshot.root, &parts.run);
     let collection = collection::collect_for(&config, &output, root, &plan, run, Some(file));
     let collection = collection.map_err(Stop::of_run)?;
@@ -559,8 +543,8 @@ fn replace(
         return Err(Stop::Changed { paths, inputs });
     }
 
-    let retained = verdicts.with(Verdict::Retain);
-    let kept = stored.iter().filter(|(test, _)| retained.contains(*test));
+    let kept = stored.iter();
+    let kept = kept.filter(|(test, _)| verdicts.retained.contains(test));
     let mut tests: BTreeMap<_, _> = kept
         .map(|(test, evidence)| (test.clone(), evidence.clone()))
         .collect();
@@ -598,8 +582,8 @@ fn replace(
     let stored = Box::new(Stored {
         tests: baseline.tests.len(),
         ran: plan.tests().len(),
-        retained: retained.len(),
-        removed: names(&verdicts.with(Verdict::Remove)),
+        retained: verdicts.retained.len(),
+        removed: names(verdicts.removed),
         losses,
         evidence: Evidence::of(&baseline.header(), checkout.as_ref()),
     });
@@ -615,8 +599,8 @@ fn text(path: &SourcePath) -> String {
     path.as_path().display().to_string()
 }
 
-fn names(tests: &BTreeSet<TestId>) -> Vec<TestName> {
-    tests.iter().map(TestName::of).collect()
+fn names<'a>(tests: impl IntoIterator<Item = &'a TestId>) -> Vec<TestName> {
+    tests.into_iter().map(TestName::of).collect()
 }
 
 /// Nextest can fail a run in which each test passed at last, for example if a flaky test counts as
@@ -731,12 +715,12 @@ impl Stop {
                     ..
                 } = &*mismatch;
                 let attempts = bypassed.union(unreported);
-                let unaccounted = attempts.map(|attempt| attempt.test.clone()).collect();
+                let unaccounted: BTreeSet<_> = attempts.map(|attempt| &attempt.test).collect();
                 (
                     Cause::MissingResults {
                         missing: names(missing),
                         unexpected: names(unexpected),
-                        unaccounted: names(&unaccounted),
+                        unaccounted: names(unaccounted),
                     },
                     mismatch.to_string(),
                     "Make every planned test finish under the collection, then collect again",
@@ -786,6 +770,7 @@ impl Stop {
                     "Let the tests keep LLVM_PROFILE_FILE and end normally, then collect again",
                 )
             }
+            Self::Unreadable(error) => return Self::unreadable(&error),
             Self::Store(error) => {
                 let (reason, recovery) = (error.reason(), error.recovery());
                 let cause = match error {
@@ -795,13 +780,7 @@ impl Stop {
                     StoreError::NotABaseline(_)
                     | StoreError::Version { .. }
                     | StoreError::Damaged { .. }
-                    | StoreError::Unsettled { .. } => {
-                        let recovery = format!(
-                            "{recovery}. Without a baseline, start with `cargo ripple collect \
-                             --full`."
-                        );
-                        return (Cause::UnreadableBaseline, reason, recovery);
-                    }
+                    | StoreError::Unsettled { .. } => return Self::unreadable(&error),
                 };
                 (cause, reason, recovery)
             }
@@ -820,15 +799,23 @@ impl Stop {
                     hidden: names(&tests),
                 },
                 format!(
-                    "the request excludes stored tests that need a refresh: {}",
+                    "the request excludes or does not build stored tests that need a refresh: {}",
                     listed(&tests)
                 ),
-                "Drop the filter, the profile, or the package and target options that exclude \
-                 them, then collect again. To replace the baseline with one for only the requested \
-                 tests, use `cargo ripple collect --full`",
+                "Refresh again without a filter that excludes them, and with the options of the \
+                 baseline for the profile, packages, targets, and features. If that does not help, \
+                 or to store only the requested tests, use `cargo ripple collect --full`",
             ),
         };
         (cause, reason, format!("{recovery}."))
+    }
+
+    fn unreadable(error: &StoreError) -> (Cause, String, String) {
+        let recovery = format!(
+            "{}. Without a baseline, start with `cargo ripple collect --full`.",
+            error.recovery()
+        );
+        (Cause::UnreadableBaseline, error.reason(), recovery)
     }
 
     fn report(

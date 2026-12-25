@@ -106,6 +106,13 @@ const EVERY: [&str; 6] = [
     "store::other writes",
     "store::perf reads",
 ];
+const EVERY_BUT_DATA: [&str; 5] = [
+    "app::cli reads",
+    "app::cli writes",
+    "store::other reads",
+    "store::other writes",
+    "store::perf reads",
+];
 /// They run `store::read`.
 const READERS: [&str; 4] = [
     "app::cli reads",
@@ -446,6 +453,18 @@ fn an_incompatible_baseline_collects_in_full_and_names_the_inputs() {
     assert_eq!(names(&report["hidden"]), ["store::perf reads"]);
     assert_eq!(report["reasons"], selected["reasons"]);
 
+    // Nothing proves that the build still has the same tests, so a deleted one is not removed.
+    let data = project.root().join(DATA);
+    let text = fs::read(&data).unwrap();
+    fs::remove_file(&data).unwrap();
+    project.commit();
+    let report = project.refused(&[], "hidden-tests");
+    assert_eq!(names(&report["hidden"]), ["store::data reads"]);
+    assert!(recovery(&report).contains("--full"), "{report}");
+    assert_eq!(project.ran(), [""; 0]);
+    fs::write(data, text).unwrap();
+    project.commit();
+
     let report = project.refreshed(&[], &EVERY, &[]);
     assert_eq!(report["reasons"], selected["reasons"]);
     assert_eq!(report["reasons"][0]["input"], "env:DECLARED");
@@ -639,86 +658,108 @@ fn only_a_confirmed_removal_loses_stored_coverage() {
 /// The build of such a request lacks tests that still exist.
 // @mara verifies REQ-DIFF-COLLECTION
 // @mara verifies ADR-TWO-INVENTORIES
+// @mara verifies ADR-COLLECT-REPORT
 #[test]
-fn a_request_for_fewer_packages_or_targets_removes_nothing() {
+fn a_request_for_other_packages_or_targets_removes_nothing() {
     let project = collected(true, &["--workspace"]);
     let report = project.refused(&["--package", "app"], "hidden-tests");
     assert_eq!(names(&report["hidden"]), EVERY[2..]);
     assert_eq!(report["reasons"][0]["input"], "packages");
     assert!(recovery(&report).contains("package"), "{report}");
+    assert!(
+        recovery(&report).contains("options of the baseline"),
+        "{report}"
+    );
     let report = project.refused(&["--workspace", "--test", "cli"], "hidden-tests");
     assert_eq!(names(&report["hidden"]), EVERY[2..]);
     assert_eq!(project.ran(), [""; 0]);
 
-    // The same request can still confirm that a test is gone from the whole workspace.
+    // Other options cannot confirm a removal, even if they name the same packages.
     fs::remove_file(project.root().join(DATA)).unwrap();
     project.commit();
     let packages = ["--package", "app", "--package", "store"];
-    let left: Vec<_> = EVERY
-        .into_iter()
-        .filter(|name| !name.contains("data"))
-        .collect();
-    let report = project.refreshed(&packages, &left, &["store::data reads"]);
-    assert_eq!(report["reasons"][0]["input"], "packages");
+    let report = project.refused(&packages, "hidden-tests");
+    assert_eq!(names(&report["hidden"]), ["store::data reads"]);
+    assert_eq!(project.ran(), [""; 0]);
+    project.refreshed(&["--workspace"], &EVERY_BUT_DATA, &["store::data reads"]);
+}
 
-    // Without any test left, there is nothing to run and nothing to keep. Nextest rejects a
-    // profile that names a binary without a match.
-    project.edit(".config/nextest.toml", "not binary(perf)", "all()");
+/// The options stay the same, but they leave out the package once its version changes.
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_package_that_a_new_version_excludes_keeps_its_coverage() {
+    let project = workspace(true);
+    let request = ["--workspace", "--exclude", "app@0.2.0"];
+    let full = project.run(&[&["collect", "--full", "--"][..], &request].concat());
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    assert_eq!(project.ran(), EVERY);
+    project.edit("crates/app/Cargo.toml", "0.1.0", "0.2.0");
+    let report = project.refused(&request, "hidden-tests");
+    assert_eq!(names(&report["hidden"]), EVERY[..2]);
+}
+
+/// Cargo builds such a target only if a request names it.
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_target_that_cargo_does_not_test_by_default_keeps_its_coverage() {
+    let project = workspace(true);
+    let manifest = "[[test]]\nname = \"perf\"\ntest = false\n\n[dependencies]";
+    project.edit("crates/store/Cargo.toml", "[dependencies]", manifest);
+    let full = project.run(&["collect", "--full", "--", "--test", "perf"]);
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    assert_eq!(project.ran(), EVERY[5..]);
+    let report = project.refused(&["--lib"], "hidden-tests");
+    assert_eq!(names(&report["hidden"]), EVERY[5..]);
+}
+
+/// Cargo unifies the features of the packages that it builds together, so a build of more packages
+/// can lack a test.
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_test_that_a_feature_of_another_package_disables_keeps_its_coverage() {
+    let project = workspace(true);
+    let features = "[features]\nloud = []\n\n[dependencies]";
+    project.edit("crates/store/Cargo.toml", "[dependencies]", features);
+    project.edit(DATA, "#[test]", "#[cfg(not(feature = \"loud\"))] #[test]");
+    let root = project.root();
+    let manifest = "[package]\nname = \"loud\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                    [dependencies]\nstore = { path = \"../store\", features = [\"loud\"] }\n";
+    write(&root, "crates/loud/Cargo.toml", manifest);
+    write(&root, "crates/loud/src/lib.rs", "#[test] fn is_loud() {}\n");
+    project.commit();
+    let store = ["--package", "store"];
+    let full = project.run(&[&["collect", "--full", "--"][..], &store].concat());
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    assert_eq!(project.ran(), EVERY[2..]);
+
+    let both = ["--package", "store", "--package", "loud"];
+    let report = project.refused(&both, "hidden-tests");
+    assert_eq!(names(&report["hidden"]), ["store::data reads"]);
+    let report = project.refused(&["--package", "loud"], "hidden-tests");
+    assert_eq!(names(&report["hidden"]), EVERY[2..]);
+}
+
+/// A refresh can leave no test to run and none to keep.
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_refresh_can_remove_the_last_test() {
+    let project = workspace(false);
+    // Nextest rejects a profile that names a binary without a match.
+    write(&project.root(), ".config/nextest.toml", "");
+    let full = project.run(&["collect", "--full"]);
+    assert_eq!(full.status.code(), Some(0), "{full:?}");
+    project.ran();
     for package in ["store", "app"] {
         fs::remove_dir_all(project.root().join(format!("crates/{package}/tests"))).unwrap();
     }
-    project.commit();
-    let report = project.refreshed(&packages, &[], &left);
+    // The change can affect any test, but the request still builds the same packages.
+    project.edit("notes.txt", "1", "2");
+    let report = project.refreshed(&[], &[], &EVERY);
+    assert_eq!(report["fallback_paths"], json!(["notes.txt"]));
     assert_eq!(
         (&report["tests"], &report["result"]),
         (&json!(0), &json!("new-coverage"))
     );
-}
-
-/// Looking for a test in the whole workspace builds `app` with a feature that the request lacks. The
-/// hits of that program would match no build ID of the requested one.
-// @mara verifies REQ-DIFF-COLLECTION
-// @mara verifies ADR-TWO-INVENTORIES
-#[test]
-fn a_search_of_the_whole_workspace_leaves_the_requested_build_in_place() {
-    let project = workspace(false);
-    let root = project.root();
-    project.edit(
-        "crates/store/Cargo.toml",
-        "[dependencies]",
-        "[features]\nloud = []\n[dependencies]",
-    );
-    project.edit(
-        LIBRARY,
-        "{ 1 }",
-        "{ if cfg!(feature = \"loud\") { 100 } else { 1 } }",
-    );
-    write(
-        &root,
-        "crates/loud/Cargo.toml",
-        "[package]\nname = \"loud\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-         [dependencies]\nstore = { path = \"../store\", features = [\"loud\"] }\n",
-    );
-    write(&root, "crates/loud/src/lib.rs", "");
-    project.edit("crates/app/tests/cli.rs", "run(&[]);", "run(&[]); quiet();");
-    let quiet = "fn quiet() {\n    \
-                 let output = std::process::Command::new(env!(\"CARGO_BIN_EXE_app\")).output();\n    \
-                 assert_eq!(output.unwrap().stdout, b\"1\\n\");\n}\n";
-    project.edit(
-        "crates/app/tests/cli.rs",
-        "fn run(",
-        &format!("{quiet}fn run("),
-    );
-    let old = "#[test] fn old() {}\n";
-    write(&root, "crates/app/tests/old.rs", old);
-    let full = project.run(&["collect", "--full", "--", "--package", "app"]);
-    assert_eq!(full.status.code(), Some(0), "{full:?}");
-    project.ran();
-
-    fs::remove_file(root.join("crates/app/tests/old.rs")).unwrap();
-    let request = ["--package", "app", "--tests"];
-    let report = project.refreshed(&request, &EVERY[..2], &["app::old old"]);
-    assert_eq!(report["gaps"], json!([]));
 }
 
 // @mara verifies REQ-DIFF-COLLECTION
@@ -773,8 +814,20 @@ fn a_rule_that_nextest_rejects_refuses_the_refresh() {
 // @mara verifies ADR-COLLECT-REPORT
 #[test]
 fn a_refresh_needs_a_readable_baseline() {
-    let project = workspace(false);
+    let mut project = workspace(false);
+    // Each line holds the arguments of one call.
+    project.wrap_cargo("echo \"$*\" >> \"$SCRATCH/calls\"");
+    let calls = project.base.join("calls");
+    let builds = || {
+        let calls = fs::read_to_string(&calls).unwrap_or_default();
+        let builds = calls.lines().filter(|call| {
+            let mut words = call.split(' ');
+            words.any(|word| ["test", "build", "nextest"].contains(&word))
+        });
+        builds.count()
+    };
     let refused = |cause, previous| {
+        let before = builds();
         let report = project.refused(&[], cause);
         assert_eq!(report["failure"]["previous_baseline"], previous);
         let recovery = recovery(&report);
@@ -782,15 +835,14 @@ fn a_refresh_needs_a_readable_baseline() {
             recovery.contains("cargo ripple collect --full"),
             "{recovery}"
         );
-        assert!(!project.root().join("target/ripple/build").exists());
-        assert_eq!(project.ran(), [""; 0]);
+        assert_eq!(builds(), before);
     };
     refused("missing-baseline", "absent");
     assert!(!project.root().join("target").exists());
 
     let full = project.run(&["collect", "--full"]);
     assert_eq!(full.status.code(), Some(0), "{full:?}");
-    project.ran();
+    assert!(builds() > 0);
     let bytes = fs::read(project.file()).unwrap();
     let connection = Connection::open(project.file()).unwrap();
     connection.pragma_update(None, "user_version", 99).unwrap();
@@ -800,6 +852,29 @@ fn a_refresh_needs_a_readable_baseline() {
     refused("unreadable-baseline", "unverified");
     fs::write(project.file(), "text").unwrap();
     refused("unreadable-baseline", "unverified");
+}
+
+// @mara verifies REQ-DIFF-COLLECTION
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_refresh_refuses_a_baseline_without_read_permission() {
+    let project = collected(false, &[]);
+    let mode = |mode| fs::set_permissions(project.file(), Permissions::from_mode(mode)).unwrap();
+    let bytes = fs::read(project.file()).unwrap();
+    mode(0o000);
+    let (report, output) = project.diff(&[]);
+    mode(0o600);
+    assert_eq!(report["cause"], "unreadable-baseline", "{report}");
+    assert_eq!(report["outcome"], "refused");
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(report["failure"]["previous_baseline"], "unverified");
+    let recovery = recovery(&report);
+    assert!(
+        recovery.contains("cargo ripple collect --full"),
+        "{recovery}"
+    );
+    assert_eq!(fs::read(project.file()).unwrap(), bytes);
+    assert_eq!(project.ran(), [""; 0]);
 }
 
 // @mara verifies REQ-JSON

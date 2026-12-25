@@ -11,7 +11,7 @@ use crate::baseline::{Baseline, Context, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
-use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
 /// The answer, with everything that was found out before it.
@@ -216,18 +216,16 @@ impl Compared {
         };
         let list = || {
             let suite = &*listed.insert(list()?);
-            let widened;
+            let mut eligible = suite.eligible().clone();
             // A rule must reach an excluded test too.
-            let suite = match judged {
-                Judged::Eligible => suite,
-                Judged::Stored => {
-                    widened = suite.including(baseline.tests.keys());
-                    &widened
-                }
-            };
-            let rules = configuration.matches(suite, self.changes.keys());
+            if judged == Judged::Stored {
+                let stored = baseline.tests.keys();
+                let excluded = stored.filter(|test| suite.presence(test) == Presence::Excluded);
+                eligible.extend(excluded.cloned());
+            }
+            let rules = configuration.matches(suite, &eligible, self.changes.keys());
             Ok(Listing {
-                eligible: suite.eligible().clone(),
+                eligible,
                 rules: rules.map_err(Stop::Rule)?,
             })
         };

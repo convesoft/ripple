@@ -70,9 +70,9 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 
 For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests.
 
-Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal. Neither can a request that builds other packages or targets than the baseline. Ripple then looks for the test in the whole workspace.
+Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal. Absence confirms removal only if the baseline is compatible, because an equal context proves that the request builds the same packages, targets, and features. The complete inventory of that request must then lack the test. In every other case, the test can still exist outside the request, so never remove it.
 
-If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. An incompatible baseline requires one too, and the report then names the inputs that differ. Respect the user's exclusions in both cases. Every stored test needs a refresh in a full collection, so refuse it if the request excludes one of them.
+If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. An incompatible baseline requires one too, and the report then names the inputs that differ. Respect the user's exclusions in both cases. Every stored test needs a refresh in a full collection, so refuse it if the request excludes one of them, or if the baseline is incompatible and the build lacks one.
 
 If no test needs a refresh, run none and advance the comparison point.
 
