@@ -27,7 +27,8 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 ## Verification
 
-- Use Mara's `affected-tests` view to find linked tests. Check the JUnit report for the cases that ran.
+- Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the JUnit report to confirm which cases ran.
+- Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with a [compatible Mara build](#mara).
 - Run `pnpm run checks` before hand-in. It combines the three registered commands.
@@ -47,9 +48,11 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Before editing, run `mara query view file-grounding --input path=<repo-relative-path>`. If empty, try the parent directory and `mara search <term>`. For a known ID, use `mara query view grounding --id <ID>`. Read each item with `mara get <ID>`.
 - Keep goals, requirements, decisions, and risks in `docs/**/*.mara.md`. List every page in the index. Link to the docs from the README, this guide, and issues.
 - Track open questions as bullets under `## Open questions` on the topic page. Remove each bullet when settled.
-- Record new or changed goals, requirements, and decisions before writing production code. Keep new requirements and decisions with `Enforcement` in Draft until their checks pass.
+- Before writing production code, record new or changed goals, requirements, and decisions. Mark agreed goals and decisions without `Enforcement` as Accepted.
+- Start every new requirement in Draft. Do the same for decisions with `Enforcement`. Once the checks pass, mark the item Accepted before validation. Preserve Accepted status when editing an item with maintainer approval.
 - Preserve `@mara` markers. Only comments in `crates/**/*.rs` count. Use `@mara implements <ID>` for production code, `@mara enforces <ID>` for structural checks, and `@mara verifies <ID>` for tests.
-- Each accepted requirement and each accepted decision with `Enforcement` needs an `enforces` or `verifies` marker. Report missing proof to the maintainer. Never lower acceptance or invent a waiver.
+- For each Accepted requirement and each Accepted decision with `Enforcement`, provide `@mara enforces` or `@mara verifies`. Structural enforcement requires `@mara enforces`. An `@mara implements` marker alone provides no proof.
+- Report missing proof to the maintainer. Never lower acceptance or invent a waiver. A [waiver](.mara/rules/invariants.dl) requires maintainer approval, an Accepted risk with `Kind: verification-gap` that threatens the item, and a separate Accepted decision that accepts the risk.
 - Keep the schema, rules, and configuration in `.mara/` aligned with the shipped lean template except for the indexed code languages.
 
 ## Git & hand-in
@@ -71,7 +74,19 @@ For approved work, you may push the issue branch, open a PR, and enable auto-mer
 
 ## Delegation
 
-Follow `$increment` defaults unless the user specifies a model or reasoning level. Worktree delegates start at the parent's committed `HEAD`. Merge shared prerequisites and fast-forward the parent to `origin/main` before dispatch.
+Use these defaults unless the user specifies a model or reasoning level. Check the names and levels against `orchestrator_capabilities`.
+
+| Child | Provider and model | Reasoning level |
+| --- | --- | --- |
+| Worker | Claude `claude-opus-5-6` | `medium` |
+| Reviewer | Codex `gpt-6.3-astra` | `high` |
+| Explorer (read-only) | Claude `claude-sonnet-5-6` | `low` |
+| Second opinion or judge | Antigravity `gemini-4-neon` | `high` |
+| Fallback | Claude `claude-fable-5-2` | `medium` |
+
+For second opinions and judges, try the second opinion row, then the reviewer, then the fallback. Follow `$increment` for eligibility. Keep those three models distinct and use different vendors for the second opinion and reviewer.
+
+Worktree delegates start at the parent's committed `HEAD`. Merge shared prerequisites and fast-forward the parent to `origin/main` before dispatch.
 
 Give each parallel agent a distinct issue and a dedicated worktree. Each agent opens its own PR and returns the URL, commit, and check status. The lead coordinates review and follows each PR through merge. Keep dependent work in order.
 
