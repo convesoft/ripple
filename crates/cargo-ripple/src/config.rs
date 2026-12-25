@@ -46,8 +46,9 @@ struct Member {
     name: PackageName,
     /// The directories of its path dependencies of every kind.
     dependencies: BTreeSet<PathBuf>,
-    /// Whether it also has a dependency from a registry or a Git repository.
-    has_remote: bool,
+    proc_macro: bool,
+    /// The source files of its build scripts and procedural macros.
+    compile_time: BTreeSet<PathBuf>,
 }
 
 /// The manifests and packages that define local code. Every path is canonical.
@@ -111,7 +112,7 @@ impl Workspace {
 
     /// Everything that defines local code: the workspace, its members, and the path dependencies
     /// outside it with the workspaces they inherit from. `replacements` names the directories of
-    /// local packages that Cargo uses in place of remote ones.
+    /// local packages that Cargo uses in place of others.
     ///
     /// Cargo removes `..` from a path without looking at symbolic links. So keep the paths as Cargo
     /// writes them until the search is complete.
@@ -154,18 +155,16 @@ impl Workspace {
             let (Some(member), Some(directory)) = (known.get(manifest), manifest.parent()) else {
                 continue;
             };
-            // A remote dependency can lead to a replacement through other remote packages, which
-            // nothing here lists.
-            let replaced = member.has_remote.then_some(&replacements);
-            let dependencies = member
-                .dependencies
-                .iter()
-                .chain(replaced.into_iter().flatten());
+            // A replacement can stand for a path dependency, or for a remote one that only other
+            // remote packages name. Nothing here lists those.
+            let dependencies = member.dependencies.iter().chain(&replacements);
             let package = LocalPackage {
                 name: member.name.clone(),
                 dependencies: dependencies
                     .map(|path| canonical(path))
                     .collect::<Result<_, _>>()?,
+                proc_macro: member.proc_macro,
+                compile_time: member.compile_time.clone(),
             };
             packages.insert(canonical(directory)?, package);
         }
@@ -203,13 +202,19 @@ impl Metadata {
         let packages = self.packages.iter().map(|package| {
             let dependencies = package.dependencies.iter();
             let paths = dependencies.filter_map(|found| found.path.clone());
+            let is = |target: &Target, kind: &str| target.kind.iter().any(|found| found == kind);
+            let compile_time = package
+                .targets
+                .iter()
+                .filter(|target| is(target, "custom-build") || is(target, "proc-macro"));
             let member = Member {
                 name: PackageName(package.name.clone()),
                 dependencies: paths.collect(),
-                has_remote: package
-                    .dependencies
+                proc_macro: package
+                    .targets
                     .iter()
-                    .any(|found| found.path.is_none()),
+                    .any(|target| is(target, "proc-macro")),
+                compile_time: compile_time.map(|target| target.src_path.clone()).collect(),
             };
             (package.manifest_path.clone(), member)
         });
@@ -551,6 +556,13 @@ struct Package {
     manifest_path: PathBuf,
     metadata: Value,
     dependencies: Vec<Dependency>,
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
 }
 
 #[derive(Deserialize)]

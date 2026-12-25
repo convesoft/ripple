@@ -65,6 +65,7 @@ fn snapshot(files: &BTreeMap<&str, &str>) -> WorkspaceSnapshot {
         root: "/project".into(),
         workspace: PathBuf::new(),
         inputs: files.iter().map(input).collect(),
+        baseline_files: BTreeSet::new(),
     }
 }
 
@@ -130,6 +131,8 @@ impl World {
             let package = LocalPackage {
                 name: PackageName(name.into()),
                 dependencies: dependencies.iter().map(Into::into).collect(),
+                proc_macro: false,
+                compile_time: BTreeSet::new(),
             };
             (PathBuf::from("crates").join(name), package)
         };
@@ -413,6 +416,90 @@ fn a_change_that_no_hit_can_bound_selects_the_package_and_its_dependents() {
 }
 
 // @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn unchanged_code_that_observes_its_position_and_can_reach_further_selects_the_package() {
+    let write = "pub fn write() -> u8 { 2 }\n";
+    let rules = "macro_rules! println { () => {} }\n";
+    let line = "pub const fn read() -> u32 { line!() }\n";
+    let print = "pub const fn read() { println!() }\n";
+    let rewritten = "#[other::rewrite] pub fn read() -> u32 { 1 }\n";
+    let cases = [
+        ([line, write, ""], ["\n", line, write], "CompileTime"),
+        ([print, rules, write], [rules, print, write], "CompileTime"),
+        (
+            [rewritten, write, ""],
+            ["\n", rewritten, write],
+            "AttributeMacro",
+        ),
+    ];
+    for (source, edited, cause) in cases {
+        let world = World::edit(&source.concat(), &edited.concat());
+        let selection = world.select();
+        let expected = format!("packages app core: {cause}");
+        assert_eq!(effect(&selection, LIB), expected);
+        let expected = [
+            format!("app idles: {cause}"),
+            format!("core includes: {cause}"),
+            format!("core reads: item read, {cause}"),
+            format!("core writes: {cause}"),
+            format!("tool starts: {cause}"),
+        ];
+        assert_eq!(selected(&selection), expected);
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn an_edit_to_code_that_runs_at_compile_time_selects_the_package() {
+    let edited = SOURCE.replace("{ 1 }", "{ 3 }");
+    let mut world = World::edit(SOURCE, &edited);
+    let core = PathBuf::from("crates/core");
+    let every = [
+        "app idles: CompileTime",
+        "core includes: CompileTime",
+        "core reads: item read, CompileTime",
+        "core writes: CompileTime",
+        "tool starts: CompileTime",
+    ];
+    // Any file of a package with a procedural macro.
+    world.packages.0.get_mut(&core).unwrap().proc_macro = true;
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "packages app core: CompileTime");
+    assert_eq!(selected(&selection), every);
+
+    // The source of a build script.
+    let package = world.packages.0.get_mut(&core).unwrap();
+    package.proc_macro = false;
+    package.compile_time.insert(LIB.into());
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "packages app core: CompileTime");
+    assert_eq!(selected(&selection), every);
+
+    // The build script of another package.
+    let package = world.packages.0.get_mut(&core).unwrap();
+    package.compile_time.clear();
+    let tool = world.packages.0.get_mut(&PathBuf::from("crates/tool"));
+    tool.unwrap().compile_time.insert(LIB.into());
+    let expected = "packages app core tool: CompileTime";
+    assert_eq!(effect(&world.select(), LIB), expected);
+
+    // Outside every local package.
+    world.packages.0.remove(&core);
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "unbounded: CompileTime");
+    assert!(matches!(selection.answer, Answer::FullSuite));
+
+    // A comment is still harmless.
+    let mut world = World::edit(SOURCE, &format!("// Why.\n{SOURCE}"));
+    let package = world.packages.0.get_mut(&core).unwrap();
+    package.proc_macro = true;
+    package.compile_time.insert(LIB.into());
+    assert_eq!(effect(&world.select(), LIB), "harmless");
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
 #[test]
 fn a_file_with_hits_outside_every_function_selects_the_tests_that_have_them() {
     let name = "crates/core/template.inc";
@@ -422,15 +509,24 @@ fn a_file_with_hits_outside_every_function_selects_the_tests_that_have_them() {
     let expected = [format!("core includes: file {name}")];
     assert_eq!(selected(&selection), expected);
 
-    // Such a hit does not tell what it depends on, so even a comment counts.
+    // The compiled code is the same after an edit to a comment, so such a hit does not count.
     let mut world = World::edit(SOURCE, &format!("// Why.\n{SOURCE}"));
     let includes = world.baseline.tests.get_mut(&test_id("core includes"));
     let mut hits = Hits::default();
     hits.files.insert(path(LIB));
     includes.unwrap().coverage = TestCoverage::Complete(hits);
     let selection = world.select();
-    assert_eq!(effect(&selection, LIB), "tests");
-    let expected = [format!("core includes: file {LIB}")];
+    assert_eq!(effect(&selection, LIB), "harmless");
+    assert_eq!(selected(&selection), [""; 0]);
+
+    // Any other edit does.
+    let mut other = World::edit(SOURCE, &SOURCE.replace("{ 1 }", "{ 3 }"));
+    other.baseline.tests = world.baseline.tests.clone();
+    let selection = other.select();
+    let expected = [
+        format!("core includes: file {LIB}"),
+        "core reads: item read".into(),
+    ];
     assert_eq!(selected(&selection), expected);
 }
 
@@ -477,6 +573,8 @@ fn an_unexplained_path_selects_its_package_or_the_whole_suite() {
         let root = LocalPackage {
             name: PackageName("root".into()),
             dependencies: BTreeSet::new(),
+            proc_macro: false,
+            compile_time: BTreeSet::new(),
         };
         world.packages.0.insert(PathBuf::new(), root);
         assert!(effect(&world.select(), name).starts_with("packages root:"));
@@ -647,7 +745,9 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
     let write = |path: &str, text: &str| project.write(&format!("ws/{path}"), text);
     let rule = "[workspace.metadata.ripple]\nversion = 1\nruntime = [\"tools/schema\"]\n\
                 [[workspace.metadata.ripple.rule]]\npaths = [\"notes/**\"]\n\
-                filterset = \"none()\"\n";
+                filterset = \"none()\"\n\
+                [[workspace.metadata.ripple.rule]]\npaths = [\"a/Cargo.toml\"]\n\
+                filterset = \"package(a)\"\n";
     let members = "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n";
     write("Cargo.toml", &format!("{members}{rule}"));
     for (name, dependencies) in [
@@ -691,6 +791,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             root: root.clone(),
             workspace: PathBuf::new(),
             inputs,
+            baseline_files: BTreeSet::new(),
         }
     };
     let names = ["Cargo.toml", ".cargo/config.toml", "notes/a.txt"];
@@ -707,9 +808,11 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
         "d/Cargo.toml",
         "e/Cargo.toml",
         "extra.toml",
-        "tools/schema",
+        // `tools/schema` is missing, because its digest does not cover its executable bit.
     ];
     assert_eq!(first.files, paths(&expected));
+    let d = &first.packages.0[&PathBuf::from("d")];
+    assert_eq!(d.compile_time, ["d/build.rs".into()].into());
     let before = capture(&names);
     let evidence = TestEvidence {
         coverage: TestCoverage::of(&[AttemptCoverage::Recorded(Coverage::default())], &before),
@@ -763,6 +866,15 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
     assert_eq!(effects, ["harmless", "harmless", "tests"]);
     assert_eq!(tests, [""; 0]);
 
+    // The context leaves out the `metadata` tables, so a rule must name a manifest whose tables a
+    // build script reads.
+    baseline.inputs = capture(&["a/Cargo.toml"]).inputs;
+    let metadata = "[package.metadata.schema]\nlevel = 2\n";
+    write("a/Cargo.toml", &(manifest("a", "") + metadata));
+    let (effects, tests) = selected_after(&baseline, &capture(&["a/Cargo.toml"]));
+    assert_eq!(effects, ["harmless"]);
+    assert_eq!(tests, ["a runs: rule 1"]);
+
     baseline.inputs = capture(&["a/data.txt"]).inputs;
     write("a/data.txt", "2");
     let (effects, tests) = selected_after(&baseline, &capture(&["a/data.txt"]));
@@ -773,32 +885,103 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
     );
 }
 
-// @mara verifies ADR-CHANGE-EFFECTS
-#[test]
-fn a_replaced_remote_package_reaches_every_package_with_a_remote_dependency() {
+/// A workspace `ws` of the packages `a` and `b`, without dependencies, and what `add` writes there.
+fn current_inputs(members: &str, add: impl Fn(&Project)) -> (Project, CurrentInputs) {
     let project = Project::new();
-    let root = project.base.join("ws");
-    let write = |path: &str, text: &str| project.write(&format!("ws/{path}"), text);
-    write(
-        "Cargo.toml",
-        "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\nexclude = [\"vendor\"]\n\
-         [patch.crates-io]\nfound = { path = \"vendor/found\" }\n",
-    );
-    write(
-        "a/Cargo.toml",
-        &manifest("a", "[dependencies]\nfound = \"0.1\""),
-    );
-    write("b/Cargo.toml", &manifest("b", ""));
-    write("vendor/found/Cargo.toml", &manifest("found", ""));
-    for name in ["a", "b", "vendor/found"] {
-        write(&format!("{name}/src/lib.rs"), "");
+    project.write("ws/Cargo.toml", members);
+    for name in ["a", "b"] {
+        project.write(&format!("ws/{name}/Cargo.toml"), &manifest(name, ""));
+        project.write(&format!("ws/{name}/src/lib.rs"), "");
     }
+    add(&project);
     let nextest = request(&project);
     let workspace = Workspace::read(&nextest).unwrap();
+    let root = project.base.join("ws");
     let current = CurrentInputs::read(&nextest, &workspace, &root).unwrap();
-    let changed = path("vendor/found/data.txt");
-    let directory = current.packages.directory_of(&changed).unwrap();
-    let names = current.packages.with_dependents(directory);
-    let names: Vec<_> = names.into_iter().map(|name| name.0.as_str()).collect();
-    assert_eq!(names, ["a", "found"]);
+    (project, current)
+}
+
+const MEMBERS: &str =
+    "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\nexclude = [\"vendor\"]\n";
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_package_that_replaces_another_reaches_every_local_package() {
+    let patch = "[patch.crates-io]\nfound = { path = \"vendor/found\" }\n";
+    let found = |project: &Project| {
+        project.write("ws/vendor/found/Cargo.toml", &manifest("found", ""));
+        project.write("ws/vendor/found/src/lib.rs", "");
+    };
+    let patched = current_inputs(&format!("{MEMBERS}{patch}"), found);
+    let overridden = current_inputs(MEMBERS, |project| {
+        found(project);
+        project.write("ws/.cargo/config.toml", "paths = [\"vendor/found\"]\n");
+    });
+    for (_project, current) in [patched, overridden] {
+        let changed = path("vendor/found/data.txt");
+        let directory = current.packages.directory_of(&changed).unwrap();
+        let names = current.packages.with_dependents(directory);
+        let names: Vec<_> = names.into_iter().map(|name| name.0.as_str()).collect();
+        assert_eq!(names, ["a", "b", "found"]);
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn cargo_names_the_code_that_runs_at_compile_time() {
+    let (_project, current) = current_inputs(MEMBERS, |project| {
+        let library = manifest("a", "[lib]\nproc-macro = true\npath = \"macros.rs\"");
+        project.write("ws/a/Cargo.toml", &library);
+        project.write("ws/a/macros.rs", "");
+        let script = manifest("b", "").replace("edition", "build = \"../gen.rs\"\nedition");
+        project.write("ws/b/Cargo.toml", &script);
+        project.write("ws/gen.rs", "fn main() {}\n");
+    });
+    let package = |name: &str| &current.packages.0[&PathBuf::from(name)];
+    assert!(package("a").proc_macro);
+    assert_eq!(package("a").compile_time, ["a/macros.rs".into()].into());
+    assert!(!package("b").proc_macro);
+    assert_eq!(package("b").compile_time, ["gen.rs".into()].into());
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn the_context_reads_a_cargo_configuration_that_sets_nothing() {
+    let (_project, current) = current_inputs(MEMBERS, |project| {
+        project.write("ws/.cargo/config.toml", "# Nothing yet.\n");
+        project.write("ws/a/.cargo/config.toml", "# Not read from `ws`.\n");
+        project.write(".cargo/config.toml", "# Outside the root.\n");
+    });
+    let read = |name| current.files.contains(&path(name));
+    assert!(read(".cargo/config.toml"));
+    assert!(!read(".cargo/config"));
+    assert!(!read("a/.cargo/config.toml"));
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn the_executable_bit_of_a_declared_file_counts() {
+    let declared = "[workspace.metadata.ripple]\nversion = 1\nruntime = [\"tools/schema\"]\n";
+    let (project, current) = current_inputs(&format!("{MEMBERS}{declared}"), |project| {
+        project.write("ws/tools/schema", "1");
+    });
+    let root = project.base.join("ws");
+    let before = WorkspaceSnapshot::capture(&root, None, None).unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(root.join("tools/schema"), executable).unwrap();
+    let after = WorkspaceSnapshot::capture(&root, None, None).unwrap();
+
+    let nextest = request(&project);
+    let workspace = Workspace::read(&nextest).unwrap();
+    let context = Context::current(&nextest, &workspace, &root).unwrap();
+    assert_eq!(context, current.context);
+    let mut world = World::new(SOURCE, &[]);
+    world.changes = before.changes_to(&after).unwrap();
+    world.baseline.inputs = before.inputs;
+    world.after.inputs = after.inputs;
+    world.context_files = current.files;
+    world.packages = current.packages;
+    let selection = world.select();
+    assert_eq!(effect(&selection, "tools/schema"), "unbounded: Unexplained");
+    assert!(matches!(selection.answer, Answer::FullSuite));
 }

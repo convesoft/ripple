@@ -37,7 +37,8 @@ pub struct ContextError(io::Error);
 pub struct CurrentInputs {
     pub context: Context,
     /// Every file below the reported root that the context read, or found absent. An equal context
-    /// accounts for any change to one of them.
+    /// accounts for any change to one of them. It does not for a declared `runtime` file, whose
+    /// digest leaves out the executable bit, so none is here.
     pub files: BTreeSet<SourcePath>,
     pub packages: LocalPackages,
 }
@@ -90,6 +91,7 @@ impl CurrentInputs {
         };
         let configuration = std::mem::take(&mut request.settings.files);
         request.files.borrow_mut().extend(configuration);
+        request.note_configuration();
         let (toolchain, hosts) = request.toolchain()?;
         let mut version = nextest.cargo();
         version.args(["nextest", "--version"]);
@@ -141,6 +143,21 @@ impl CurrentInputs {
 impl Request<'_> {
     fn note(&self, path: &Path) {
         self.files.borrow_mut().insert(path.into());
+    }
+
+    /// Cargo names only the configuration files that set something. It also reads the others in the
+    /// requested directory and above.
+    fn note_configuration(&self) {
+        let directory = real(&self.nextest.working_directory);
+        let inside = directory
+            .ancestors()
+            .take_while(|directory| directory.starts_with(self.root));
+        let files = inside.flat_map(|directory| {
+            [".cargo/config.toml", ".cargo/config"].map(|name| directory.join(name))
+        });
+        files
+            .filter(|path| path.exists())
+            .for_each(|path| self.note(&path));
     }
 
     /// The digest of a file, or `missing`.
@@ -300,8 +317,13 @@ impl Request<'_> {
         manifests.insert("configuration".into(), settings);
         let packages = local.packages.into_iter().map(|(directory, package)| {
             let dependencies = package.dependencies.iter();
+            let compile_time = package.compile_time.iter();
             let package = LocalPackage {
                 dependencies: dependencies.map(|path| relative(self.root, path)).collect(),
+                compile_time: compile_time
+                    .flat_map(|path| below(self.root, path))
+                    .map(|path| path.as_path().to_owned())
+                    .collect(),
                 ..package
             };
             (relative(self.root, &directory), package)
@@ -484,11 +506,12 @@ impl Request<'_> {
         digest_of(self.portable(json!([given, entry])))
     }
 
-    /// The content of a declared program or file.
+    /// The content of a declared program or file. This does not note the file, since a change of
+    /// its executable bit alone leaves the digest equal.
     // @mara implements ADR-DECLARED-INPUTS
     fn runtime(&self, name: &str) -> Result<Value, ContextError> {
         if name.contains('/') {
-            return self.file(&self.root.join(name));
+            return file(&self.root.join(name));
         }
         let given = self.program_on(&self.nextest.variable("PATH").unwrap_or_default(), name)?;
         let Some((path, entry)) = self.settings.variable("PATH") else {
@@ -515,7 +538,7 @@ impl Request<'_> {
             }
             let candidate = directory.join(name);
             if is_program(&candidate) {
-                return self.file(&candidate);
+                return file(&candidate);
             }
         }
         Ok(missing())

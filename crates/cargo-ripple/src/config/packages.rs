@@ -16,8 +16,13 @@ pub struct LocalPackages(pub BTreeMap<PathBuf, LocalPackage>);
 pub struct LocalPackage {
     pub name: PackageName,
     /// The directories of the local packages that this one names as normal, development, or build
-    /// dependencies.
+    /// dependencies, and of those that replace a package.
     pub dependencies: BTreeSet<PathBuf>,
+    /// Whether it has a `proc-macro` target.
+    pub proc_macro: bool,
+    /// The source files of its build scripts and procedural macros, from the reported root. They
+    /// can lie outside the directory of the package.
+    pub compile_time: BTreeSet<PathBuf>,
 }
 
 impl LocalPackages {
@@ -26,6 +31,17 @@ impl LocalPackages {
     pub fn directory_of(&self, path: &SourcePath) -> Option<&Path> {
         let mut above = path.as_path().ancestors().skip(1);
         above.find_map(|directory| Some(self.0.get_key_value(directory)?.0.as_path()))
+    }
+
+    /// The directories of the packages that can run code of this Rust file during compilation.
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub fn compiling_with(&self, path: &SourcePath) -> impl Iterator<Item = &Path> {
+        let nearest = self.directory_of(path);
+        let packages = self.0.iter().filter(move |(directory, package)| {
+            package.compile_time.contains(path.as_path())
+                || package.proc_macro && nearest == Some(directory.as_path())
+        });
+        packages.map(|(directory, _)| directory.as_path())
     }
 
     /// The package in `directory` and every package that depends on it, directly or not.

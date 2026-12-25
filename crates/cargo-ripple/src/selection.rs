@@ -104,11 +104,11 @@ pub enum Cause {
     AddedFunction,
     /// What decides whether a call resolves to a function differs.
     Resolution,
-    /// A function that differs can run during compilation.
+    /// Code that differs, or that moved and can observe it, can run during compilation.
     CompileTime,
-    /// An attribute macro receives a function that differs.
+    /// An attribute macro receives such a function.
     AttributeMacro,
-    /// The body of a function that differs holds an `impl`, a macro, or an `extern` block.
+    /// The body of such a function holds an `impl`, a macro, or an `extern` block.
     LocalDeclaration,
     /// Code outside every function moved and can observe its position.
     Position,
@@ -140,7 +140,8 @@ pub enum Reason<'a> {
         path: &'a SourcePath,
         items: BTreeSet<&'a ItemId>,
     },
-    /// The test has hits in this changed file that name no function.
+    /// The test has hits in this changed file that name no function, and more than comments or
+    /// formatting differs.
     ChangedFile {
         path: &'a SourcePath,
     },
@@ -226,8 +227,6 @@ impl<'a> Effects<'a> {
 
         let mut covered = BTreeMap::<_, (BTreeSet<_>, BTreeSet<_>)>::new();
         let mut differing = Differing::new();
-        // The paths with something that differs for a test that recorded it.
-        let mut affected = BTreeSet::new();
         for (test, evidence) in &baseline.tests {
             let Some(hits) = evidence.coverage.known() else {
                 continue;
@@ -239,7 +238,6 @@ impl<'a> Effects<'a> {
                 tests.insert(test);
                 programs.extend(&hits.programs);
             }
-            affected.extend(&hits.files);
             let differs = |(id, recorded): &(&ItemId, &BTreeSet<ItemHash>)| {
                 let same = now
                     .get(id)
@@ -253,17 +251,24 @@ impl<'a> Effects<'a> {
                 .map(|(id, _)| id)
                 .collect();
             if !items.is_empty() {
-                affected.extend(items.iter().map(|id| &id.source));
                 differing.insert(test, items);
             }
         }
 
         let paths = changes.iter().map(|(path, change)| {
             let mut causes = causes.remove(path).unwrap_or_default();
+            let mut compiling = BTreeSet::new();
             let bounded = match change.rust() {
-                _ if affected.contains(path) => Effect::Tests,
-                Some(rust) if !rust.is_empty() => Effect::Tests,
-                Some(_) => Effect::Harmless,
+                Some(rust) if rust.is_empty() => Effect::Harmless,
+                Some(_) => {
+                    // Such code leaves no hit in any test.
+                    compiling.extend(comparison.packages.compiling_with(path));
+                    if !compiling.is_empty() {
+                        causes.insert(Cause::CompileTime);
+                    }
+                    Effect::Tests
+                }
+                None if covered.contains_key(path) => Effect::Tests,
                 None if comparison.context_files.contains(path) => Effect::Harmless,
                 None => {
                     if !comparison.explained.contains(path) {
@@ -274,10 +279,16 @@ impl<'a> Effects<'a> {
             };
             let effect = match comparison.packages.directory_of(path) {
                 _ if causes.is_empty() => bounded,
-                Some(directory) => Effect::Packages {
-                    causes,
-                    packages: comparison.packages.with_dependents(directory),
-                },
+                Some(directory) => {
+                    compiling.insert(directory);
+                    let packages = compiling.into_iter();
+                    let packages = packages
+                        .flat_map(|directory| comparison.packages.with_dependents(directory));
+                    Effect::Packages {
+                        causes,
+                        packages: packages.collect(),
+                    }
+                }
                 None => Effect::Unbounded { causes },
             };
             let (covering, programs) = covered.remove(path).unwrap_or_default();
@@ -364,7 +375,8 @@ fn reasons<'a>(
 
     let hits = coverage.and_then(TestCoverage::known);
     let files = hits.into_iter().flat_map(|hits| &hits.files);
-    let changed = files.filter(|path| paths.contains_key(path));
+    let differs = |change: &PathEffect| change.effect != Effect::Harmless;
+    let changed = files.filter(|path| paths.get(path).is_some_and(differs));
     reasons.extend(changed.map(|path| Reason::ChangedFile { path }));
 
     for (path, change) in paths {

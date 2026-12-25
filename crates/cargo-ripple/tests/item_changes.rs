@@ -375,7 +375,16 @@ fn a_line_shift_is_uncertain_only_where_code_can_observe_it() {
             "#[cfg_attr(unix, derive(Custom))]\nstruct S;",
             position(None, UnknownMacro),
         ),
-        ("#[custom]\nfn f() {}", position(Some("f"), UnknownMacro)),
+        (
+            "#[custom]\nfn f() {}",
+            uncertain([
+                Uncertainty::Position {
+                    item: Some(id("f")),
+                    evidence: UnknownMacro,
+                },
+                Uncertainty::Reach(id("f"), Reach::AttributeMacro),
+            ]),
+        ),
     ] {
         assert_eq!(
             diff(text, &format!("// A comment.\n{text}")),

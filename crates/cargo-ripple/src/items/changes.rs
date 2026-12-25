@@ -30,7 +30,8 @@ pub enum Uncertainty {
     /// This function's visibility, receiver, or conditions differ, so unchanged code that called
     /// something else can now resolve to it.
     Resolution(ItemId),
-    /// This function differs and can affect code that never executes it.
+    /// This function can affect code that never executes it. It differs, or it moved past a macro
+    /// definition or in a way that it can observe.
     Reach(ItemId, Reach),
     /// This unchanged function moved past a macro definition.
     MacroScope(ItemId),
@@ -87,10 +88,14 @@ impl SourceChanges {
                 for (old, new) in old.iter().zip(new) {
                     changes.positions(Some(id), &old.positions, &new.positions);
                     // An edit outside the functions already covers a new or removed macro.
-                    if same_outside && old.macro_scope != new.macro_scope {
+                    let rescoped = same_outside && old.macro_scope != new.macro_scope;
+                    if rescoped {
                         changes
                             .uncertain
                             .insert(Uncertainty::MacroScope((*id).clone()));
+                    }
+                    if rescoped || old.positions != new.positions {
+                        changes.reach(id, &[old, new]);
                     }
                 }
             } else {
@@ -108,14 +113,8 @@ impl SourceChanges {
             _ => &mut self.ambiguous,
         };
         set.insert(id.clone());
-        for function in old.iter().chain(new) {
-            self.uncertain.extend(
-                function
-                    .reach
-                    .iter()
-                    .map(|reach| Uncertainty::Reach(id.clone(), *reach)),
-            );
-        }
+        self.reach(id, old);
+        self.reach(id, new);
         if new.len() > old.len() {
             self.uncertain
                 .insert(Uncertainty::AddedFunction(id.clone()));
@@ -125,6 +124,12 @@ impl SourceChanges {
         {
             self.uncertain.insert(Uncertainty::Resolution(id.clone()));
         }
+    }
+
+    fn reach(&mut self, id: &ItemId, versions: &[&Function]) {
+        let reach = versions.iter().flat_map(|function| &function.reach);
+        self.uncertain
+            .extend(reach.map(|reach| Uncertainty::Reach(id.clone(), *reach)));
     }
 
     fn positions(&mut self, item: Option<&ItemId>, old: &Positions, new: &Positions) {

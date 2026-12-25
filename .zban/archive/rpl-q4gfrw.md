@@ -32,9 +32,15 @@ How the decision was read where it leaves room:
 - A path that only a rule accounts for has the effect `tests`, without covering tests. A rule does not narrow a change to Rust code.
 - For `packages`, tests with hits in the file are selected too, whatever their package. Their reason is `uncertain-change`.
 - Functions are compared with what each test recorded, so evidence older than the refresh point selects its test even if the file has not changed since.
-- A comment in a file with hits outside every function selects the tests with those hits, since the widest effect applies.
+- An edit to only comments or formatting is `harmless`, even in a file with hits outside every function.
 
 Ruled out:
 
-- Resolving the whole dependency graph. It can need the network and a lockfile that does not exist yet. Instead, a local package that replaces a remote one counts as a dependency of every local package with a remote dependency.
+- Resolving the whole dependency graph. It can need the network and a lockfile that does not exist yet. Instead, a local package that enters through `paths`, `[patch]` or `[replace]` counts as a dependency of every local package.
 - Comparing only the sets of hashes. Two bodies that trade places between `impl` blocks under opposite `cfg`s leave the set as it was.
+
+After review:
+
+- An edit to a build script or to a Rust file of a procedural macro package reaches the package and its dependents, since that code leaves no hit.
+- So does an unchanged function that moved, can observe it, and can run or generate code during compilation.
+- A Cargo configuration file that sets nothing counts as read by the context. A declared `runtime` file does not.
