@@ -13,7 +13,7 @@ closed_at: 2026-12-25T09:17:06Z
 
 Mara tests start the same executable with different arguments. Ripple needs the code each test exercised, including code in a copied executable.
 
-See [ADR-NEXTEST, ADR-EXACT-EXECUTION, REQ-ATTRIBUTION, REQ-COLLECTION-RESULTS, REQ-EXECUTED-SET, RISK-LOST-CHILD](../docs/collection.mara.md).
+See [ADR-NEXTEST, ADR-EXACT-EXECUTION, REQ-ATTRIBUTION, REQ-COLLECTION-RESULTS, REQ-EXECUTED-SET, RISK-LOST-CHILD](../../docs/collection.mara.md).
 
 - [x] Use the collection runner to isolate profile files for concurrent attempts and retries. Pass discovery calls through.
 - [x] Map hits from the test and its descendants to Rust items. Show that two commands in the same executable yield distinct coverage. Check a copied executable and a shared library.
