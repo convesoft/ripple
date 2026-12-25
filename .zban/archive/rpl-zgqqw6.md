@@ -58,3 +58,17 @@ Ruled out:
 - `open_file` alone does not solve the pipe. Ripple would go on, and nextest would then wait for a reader.
 - Refusing the tool name `ripple` is not needed, because nextest accepts any other free name.
 - Overriding `store.dir` in Ripple's tool configuration does not work, because the user's file has priority.
+
+## Follow-up: two cases from the review of PR 35
+
+- `junit.path = "missing/../pipe"` with `missing` absent still hung `run` and `collect`, because the check for a regular file looked through the missing directory. It now looks at the path that nextest reaches after it has created the directories, with the same resolution as the comparison with the baseline.
+- A build script could set `store.dir` to a side file of the baseline during the first listing, and the second listing then created the directory. Every listing now goes through one function that checks the store right before nextest starts. This includes the listings for path rules. `collect` reports `conflicting-report`, and `run` and `select` report an `error`.
+
+Proof: `pnpm run checks` passed, 273 of 273 tests. With the sources of 2a999da, the pipe hung `run` and `collect --full`, and a directory in its place gave `run-failed` in `collect --full`. The changed `store.dir` left a directory beside the baseline in `select`, `run`, and `collect --full`. These tests fail there and pass with the fix:
+
+- `a_run_looks_for_a_pipe_where_nextest_will_write_the_report`
+- `a_collection_never_waits_for_a_pipe_in_the_place_of_the_report`
+- `a_build_cannot_lead_the_store_of_nextest_to_the_baseline`
+- `a_build_cannot_lead_the_report_of_nextest_to_the_baseline`
+
+Remaining limit: a configuration, link, or file that changes between the check and the moment nextest reads or writes it.
