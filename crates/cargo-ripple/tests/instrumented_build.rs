@@ -566,7 +566,11 @@ fn each_way_to_configure_a_compiler_wrapper_still_works() {
 #[test]
 fn cargo_started_by_a_test_uses_the_wrapper_it_would_use_without_ripple() {
     let mut project = Project::new();
-    project.write("ws/Cargo.toml", &package("outer", ""));
+    // Cargo invokes rustc in the dependency's directory, outside both workspaces.
+    let dependency = "[dependencies]\nhelper = { path = '../helper' }\n";
+    project.write("helper/Cargo.toml", &package("helper", ""));
+    project.write("helper/src/lib.rs", "");
+    project.write("ws/Cargo.toml", &package("outer", dependency));
     project.write("ws/src/lib.rs", "");
     project.write(
         "ws/tests/nested.rs",
@@ -581,7 +585,7 @@ fn builds_another_workspace() {
 }
 "#,
     );
-    project.write("nested/Cargo.toml", &package("inner", ""));
+    project.write("nested/Cargo.toml", &package("inner", dependency));
     project.write("nested/src/lib.rs", "");
     project.write(
         "nested/.cargo/config.toml",
@@ -591,43 +595,56 @@ fn builds_another_workspace() {
     project.wrapper("ws/tools/config", "config");
     project.wrapper("ws/tools/variable", "variable");
 
-    let check = |project: &Project, expected: &str| {
+    let check = |project: &Project, wrapper: &str| {
         let nested_target = project.base.join("nested/target");
+        let expected = BTreeSet::from([
+            format!("{wrapper} inner plain"),
+            format!("{wrapper} helper plain"),
+        ]);
         project.cargo(&["nextest", "run", "--offline"]);
-        assert!(project.compiled().contains(expected));
+        assert!(expected.is_subset(&project.compiled()));
         std::fs::remove_dir_all(&nested_target).unwrap();
 
         let config = project.prepare();
         config.build([""; 0]).unwrap();
         project.compiled();
         succeed(config.command(["nextest", "run"]));
-        assert_eq!(project.compiled(), lines(&[expected]));
+        assert_eq!(project.compiled(), expected);
 
         // A target runner can undo every change.
         let mut restored = environment(&config.command(["nextest", "run"]));
-        assert_ne!(restored, project.environment);
+        // Keep environment values out of the failure report.
+        assert!(restored != project.environment);
         for (name, value) in config.replaced_variables() {
             match value {
                 Some(value) => restored.insert(name, value),
                 None => restored.remove(&name),
             };
         }
-        assert_eq!(restored, project.environment);
+        assert!(restored == project.environment);
         std::fs::remove_dir_all(&nested_target).unwrap();
     };
-    check(&project, "nested inner plain");
+    check(&project, "nested");
 
     project.write(
         "ws/.cargo/config.toml",
         "build.rustc-wrapper = \"tools/config\"\n",
     );
-    check(&project, "nested inner plain");
+    check(&project, "nested");
 
     // The variable takes precedence over the nested configuration.
     let variable = project.base.join("ws/tools/variable");
     let environment = &mut project.environment;
     environment.insert("RUSTC_WRAPPER".into(), variable.into());
-    check(&project, "variable inner plain");
+    check(&project, "variable");
+
+    // Both workspaces supply a wrapper at the same relative path.
+    project.wrapper("ws/tools/relative", "outer-relative");
+    project.wrapper("nested/tools/relative", "inner-relative");
+    project
+        .environment
+        .insert("RUSTC_WRAPPER".into(), "tools/relative".into());
+    check(&project, "inner-relative");
 }
 
 // @mara verifies REQ-INSTRUMENTATION

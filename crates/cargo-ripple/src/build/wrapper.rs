@@ -72,8 +72,7 @@ fn compiler(build_root: &Path, args: &[OsString]) -> io::Result<Command> {
     };
     command.args(rustc_args);
 
-    // Build scripts inherit the wrapper, and tests do if the user sets `RUSTC_WRAPPER`. Cargo
-    // processes they start write elsewhere and must stay uninstrumented, or they would leave
+    // Build scripts can inherit this wrapper. Cargo processes they start must not leave
     // coverage counters in an ordinary target directory.
     let package = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     if output_dir(rustc_args)?.is_some_and(|dir| dir.starts_with(build_root))

@@ -43,7 +43,7 @@ Limits:
 
 Two reviews of `32bb521` found four defects and one log concern. Each defect failed a test in `instrumented_build.rs` before its fix.
 
-- Tests that start Cargo now use the same wrapper as under ordinary nextest. Ripple passes its wrapper through `--config`, which tests do not inherit. It replaces `RUSTC_WRAPPER` only if the user set it, and the replacement still starts the user's wrapper.
+- Tests that start Cargo now use the same wrapper as under ordinary nextest. Ripple passes its wrapper through `--config`, which tests do not inherit. When the user sets `RUSTC_WRAPPER`, Ripple passes its original value to tests through Cargo's `[env]` configuration.
 - `BuildConfig::replaced_variables` returns the variables Ripple changes with the user's values. An attribution runner can apply them to restore the ordinary environment.
 - An example has its own `ArtifactId::Example` key, so it no longer collides with an executable of the same name. Existing keys are unchanged.
 - JSON printed by a procedural macro no longer fails the build. An invalid `compiler-artifact` message is still an error, reported after Cargo's output ends.
@@ -55,3 +55,9 @@ Two reviews of `32bb521` found four defects and one log concern. Each defect fai
 Ruled out: relying on the target runner alone to restore the environment. Plain `cargo nextest run` through `BuildConfig::command` would still bypass nested configuration.
 
 Limit: Cargo exports the active wrapper to build scripts as `RUSTC_WRAPPER`. If the user has no wrapper, a build script that starts Cargo in another workspace still bypasses that workspace's configured wrapper.
+
+### Nested Cargo builds
+
+A relative `RUSTC_WRAPPER` names a program in each workspace. The regression test supplies different programs at the same path and a shared dependency outside both workspaces. At `d984c34` the nested build used the outer wrapper for both crates. Passing a relative path directly to the compiler also failed because Cargo compiles dependencies in other directories. Each Cargo invocation now resolves the path once for its own build.
+
+`pnpm run test` passed all 25 tests after merging nextest discovery. In disposable copies, the cold build instrumented the outer package and its dependency, and a forced environment assertion failure kept a synthetic secret out of both nextest output and JUnit.

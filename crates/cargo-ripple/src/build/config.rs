@@ -153,7 +153,16 @@ impl BuildConfig {
             .arg(path_setting("build.build-dir", &self.root.join("build")))
             .arg("--config")
             .arg(path_setting("build.rustc-wrapper", &self.wrapper()))
-            .envs(self.variables());
+            // Build scripts and procedural macros must not write profiles into the source tree.
+            .env("LLVM_PROFILE_FILE", "/dev/null");
+        if let Some(wrapper) = self.options.variable("RUSTC_WRAPPER") {
+            // The variable would override our build.rustc-wrapper. Pass its original value
+            // to tests through Cargo's [env] so each nested build resolves it from its own directory.
+            command
+                .env_remove("RUSTC_WRAPPER")
+                .arg("--config")
+                .arg(path_setting("env.RUSTC_WRAPPER", Path::new(wrapper)));
+        }
         command
     }
 
@@ -163,25 +172,15 @@ impl BuildConfig {
     /// a separate process, so the values must be passed to it. To collect coverage, it sets its
     /// own `LLVM_PROFILE_FILE` afterwards.
     pub fn replaced_variables(&self) -> BTreeMap<OsString, Option<OsString>> {
-        self.variables()
-            .into_keys()
-            .map(|name| {
-                let value = self.options.variable(name).map(OsStr::to_owned);
-                (name.into(), value)
-            })
-            .collect()
-    }
-
-    fn variables(&self) -> BTreeMap<&'static str, OsString> {
-        // Instrumented build scripts and procedural macros run during the build. By default they
-        // would write profiles into the source tree.
-        let mut variables = BTreeMap::from([("LLVM_PROFILE_FILE", "/dev/null".into())]);
-        // The user's variable would override the `--config` argument. For Cargo processes that
-        // inherit the replacement, it only starts the user's wrapper.
-        if self.options.variable("RUSTC_WRAPPER").is_some() {
-            variables.insert("RUSTC_WRAPPER", self.wrapper().into());
+        let profile = self
+            .options
+            .variable("LLVM_PROFILE_FILE")
+            .map(OsStr::to_owned);
+        let mut original = BTreeMap::from([("LLVM_PROFILE_FILE".into(), profile)]);
+        if let Some(wrapper) = self.options.variable("RUSTC_WRAPPER") {
+            original.insert("RUSTC_WRAPPER".into(), Some(wrapper.to_owned()));
         }
-        variables
+        original
     }
 
     fn wrapper(&self) -> PathBuf {
