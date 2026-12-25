@@ -235,13 +235,13 @@ fn a_rule_matches_exactly_what_its_patterns_say() {
         ("**", &[b"web", b"a/b", b"\xff"], &[]),
         (
             "web/é.js",
-            &["web/é.js".as_bytes()],
+            &[b"web/\xc3\xa9.js"],
             &[b"web/e.js", b"web/\xc3.js"],
         ),
         // The replacement character is a name of its own, not any invalid byte.
         (
             "web/\u{fffd}.js",
-            &["web/\u{fffd}.js".as_bytes()],
+            &[b"web/\xef\xbf\xbd.js"],
             &[b"web/\xff.js"],
         ),
         (
