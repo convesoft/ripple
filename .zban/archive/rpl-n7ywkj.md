@@ -33,23 +33,26 @@ Limit: if a request moves the target directory, an older unmarked `target/` coun
 
 ## Follow-up: sources in the target directory
 
-A review of PR 29 found that the exclusion hid real sources, since it trusted that nothing a build reads lies in the target directory. `collect` now checks that instead:
+A review of PR 29 found that the exclusion hid real sources, since it trusted that nothing a build reads lies in the target directory. Two changes answer that:
 
 - It keeps the inputs in the target directory that the previous baseline lists.
-- After the build it adds the files there that the dependency records of rustc name, except those in the directory of the instrumented build. This also covers a first collection, which the review did not test. In Git, an untracked one stops the collection as `dirty-checkout`.
 - A package counts as inside the directory by its own directory, not only by the real path of its manifest. A linked manifest no longer hides it.
 
 Text changed, status kept: REQ-WORKSPACE-CHANGES, ADR-COLLECTION-INPUTS.
 
-Proof: `cargo nextest run -p cargo-ripple --test selection_report -E 'test(target_directory)'`. All three tests failed at 87b2512 and pass now. With one part of the fix undone, exactly one fails:
+Proof: `cargo nextest run -p cargo-ripple --test selection_report -E 'test(target_directory)'`. Both tests failed at 87b2512 and pass now. Each covers one part:
 
 - Package directory: `a_target_directory_never_hides_a_package_with_a_linked_manifest`.
 - Previous inputs: `a_collection_keeps_the_recorded_inputs_in_its_target_directory`.
-- Compiled files: `a_first_collection_records_what_the_build_reads_in_its_target_directory`.
 
-Ruled out: reading every file of the directory before the build. It would hash all build outputs and still not tell them from sources.
+Proof that generated files stay out: `cargo nextest run -p cargo-ripple --test full_collection a_file_that_a_build_script_writes_into_the_target_directory_is_no_input`. It failed at eda893c, in Git with `dirty-checkout` and without Git with the file among the inputs. It passes now, and so does `pnpm run checks`.
+
+Ruled out:
+
+- Adding the files in the target directory that rustc recorded reading. Commit eda893c did this, and a re-check found that it breaks an ordinary collection. A build script can write `target/generated.rs` for an `include!`. In Git the collection then stopped as `dirty-checkout`. Without Git the generated file became an input. No exact rule tells a source from a generated file there.
+- Reading every file of the directory before the build. It would hash all build outputs and still not tell them from sources.
 
 Limits:
 
-- A file in the target directory that only a test or a build script reads is left out, unless Git tracks it or the previous baseline lists it.
-- An edit during the first build to a file that only the compiler reveals goes unnoticed.
+- Without Git, a source file inside the target directory is an input only if an earlier baseline lists it. A first collection with the target directory pointed at a directory of sources misses them. Keep sources out of the target directory or track them in Git.
+- A link inside the target directory that is retargeted goes unnoticed. This was reproduced at 87b2512 and eda893c with `--target-dir data` and a link `data/math.rs`.

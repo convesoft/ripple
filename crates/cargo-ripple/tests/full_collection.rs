@@ -953,6 +953,49 @@ fn build_outputs_without_a_cache_mark_are_no_inputs() {
     }
 }
 
+/// The compiler reads this file, but the build writes it, so it is no input.
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_file_that_a_build_script_writes_into_the_target_directory_is_no_input() {
+    for in_git in [true, false] {
+        let project = workspace();
+        let root = project.root();
+        project.write(
+            "ws/build.rs",
+            "fn main() {
+                 println!(\"cargo::rerun-if-changed=build.rs\");
+                 let code = \"pub fn shared() -> u32 { 1 }\";
+                 std::fs::write(\"target/generated.rs\", code).unwrap();
+             }",
+        );
+        project.write("ws/src/lib.rs", "include!(\"../target/generated.rs\");\n");
+        // Neither a cache mark nor an ignore rule covers the directory.
+        fs::create_dir(root.join("target")).unwrap();
+        if in_git {
+            git(&root, &["init", "-q"]);
+            commit(&root);
+        }
+        let collect = || project.collect_with(&["--baseline", DEFAULT_PATH]).0;
+        let first = collect();
+        assert_eq!(first["result"], "new-coverage", "in Git: {in_git}, {first}");
+        if in_git {
+            git(&root, &["add", "Cargo.lock"]);
+            git(&root, &["commit", "-qm", "lockfile"]);
+        }
+        // Now the file exists before the build.
+        let second = collect();
+        let result = &second["result"];
+        assert_eq!(result, "unchanged-coverage", "in Git: {in_git}, {second}");
+        assert!(root.join("target/generated.rs").exists());
+        assert!(!root.join("target/CACHEDIR.TAG").exists());
+        let stored = load(&root.join(DEFAULT_PATH)).unwrap().unwrap();
+        let mut paths = stored.inputs.keys().map(|path| path.as_path());
+        assert!(!paths.any(|path| path.starts_with("target")));
+    }
+}
+
 /// The names of the baseline neither hide a file that one of them links to nor one with a longer
 /// name.
 // @mara verifies REQ-FULL-COLLECTION

@@ -320,15 +320,19 @@ After the run, Ripple reads the inputs and the context again. If one differs, th
 
 Collection assumes that nobody edits the workspace while it runs. It detects what two snapshots and the revision can show. A change that is undone before the second snapshot goes unnoticed. So does a change to a file outside the snapshot, such as an ignored file or one outside the root that `include!` reads.
 
-Ripple leaves out the target directory of the request as [REQ-WORKSPACE-CHANGES](selection.mara.md#01MAN06ZBG5DTM75EK74RT8V5W) describes. The directory can lack a cache mark, for example if only the baseline was restored into it. It can also hold sources, since `--target-dir` accepts any directory. So a collection keeps the inputs there that the previous baseline lists. After the build it adds the files there that the compiler read. Ignore rules and cache marks apply to both. In Git, such a file that is untracked makes the checkout differ from its commit.
+Ripple leaves out the target directory of the request as [REQ-WORKSPACE-CHANGES](selection.mara.md#01MAN06ZBG5DTM75EK74RT8V5W) describes. The directory can lack a cache mark, for example if only the baseline was restored into it. It can also hold sources, since `--target-dir` accepts any directory. So a collection keeps the inputs there that the previous baseline lists. Ignore rules and cache marks still apply to them. In Git, such a file that is untracked makes the checkout differ from its commit.
 
-Ripple cannot tell a file there that only a test or a build script reads from a build output. It leaves the file out unless Git tracks it or the previous baseline lists it. An edit during the first build to a file that only the compiler reveals goes unnoticed.
+Ripple cannot tell any other untracked file there from a build output, even if the compiler reads it. A build script can write a file there that the crate includes. Two limits follow:
+
+- Without Git, a source file inside the target directory is an input only if an earlier baseline lists it. A first collection with the target directory pointed at a directory of sources misses them. Keep sources out of the target directory or track them in Git.
+- If a link inside the target directory is retargeted, the change goes unnoticed.
 
 Ripple marks the directory as a cache if it creates it, as Cargo does. A later request with another target directory then leaves it out too.
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
 - Leaving the lockfile out of the comparison would hide a change to a dependency.
 - Leaving out what a link leads to, or each link that leads to the baseline, can hide an edit to a file that the build reads.
+- Adding the files in the target directory that the compiler read would turn generated files into inputs. In Git, a first collection would then stop because the checkout differs from its commit.
 
 ---
 

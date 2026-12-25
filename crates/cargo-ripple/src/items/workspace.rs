@@ -61,13 +61,12 @@ impl Outputs {
     }
 
     /// Treat these files like any other file, so that only an ignore rule or a cache mark leaves
-    /// them out. Returns those that a listing left out until now.
+    /// them out.
     // @mara implements REQ-WORKSPACE-CHANGES
-    pub fn keep(&mut self, files: impl IntoIterator<Item = PathBuf>) -> BTreeSet<PathBuf> {
+    pub fn keep(&mut self, files: impl IntoIterator<Item = PathBuf>) {
         let files = files.into_iter().filter(|file| self.contain(file));
-        let added: BTreeSet<_> = files.collect();
-        self.sources.extend(added.iter().cloned());
-        added
+        let added: Vec<_> = files.collect();
+        self.sources.extend(added);
     }
 
     /// Whether the path lies below one of the directories, and neither is a known source nor holds
