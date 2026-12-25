@@ -62,3 +62,17 @@ Each case has a test in `tests/coverage_collection.rs` that failed on 4136525.
 - A profile name that starts with `#` was skipped, and the attempt was `Recorded`. Leading spaces, a newline, a comma, or invalid UTF-8 made it `Incomplete`. LLVM now sees only links with names that Ripple chose. A file named exactly `.profraw` was also skipped without notice. Test: `the_name_of_a_profile_cannot_hide_its_hits`.
 
 Ruled out: naming profiles on the command line, which has a length limit.
+
+## Third review follow-up
+
+Earlier fixes worked in place in a directory that the test's processes can still write to. Collection now copies every profile into a new private directory after the run and reads only the copies. This replaces the links to profiles, the size check before the merge, and the detection of a profile that changed between merges.
+
+Each finding has a test in `tests/coverage_collection.rs` that failed on 8f9705b merged with `main`.
+
+- Another directory in the place of an attempt's had the permissions of its private file changed. Ripple now compares the inode first and changes nothing there. Test: `a_directory_in_the_place_of_an_attempts_keeps_its_permissions`.
+- Corrupt profiles emptied after the failed merge gave `Incomplete` without hits. The attempt is now `Unusable`. Test: `corrupt_profiles_emptied_after_the_failed_merge_stay_unusable`.
+- A child's profile replaced by a link or emptied just before the merge gave `Recorded` without its hits. Test: `a_change_before_the_merge_cannot_hide_the_hits_of_a_child`.
+
+One result of the second follow-up changed. Hits that a process completes after the copy are lost, so that attempt keeps only its other hits and stays `Incomplete`. The test is now `a_profile_completed_after_the_failed_merge_leaves_the_attempt_incomplete`.
+
+Cost on nine fixture tests (ten attempts): no measurable difference. The median collection took 58.9, 59.3, and 58.3 ms before, and 59.2, 58.5, and 58.4 ms after. Each collection copied 36 profiles, 57,392 bytes in total. Large suites were not measured.

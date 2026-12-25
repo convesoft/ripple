@@ -422,6 +422,16 @@ fn renamed_directory() {
     std::fs::rename(directory, directory.with_file_name("renamed.json")).unwrap();
 }
 
+/// Another directory takes the place of this attempt's. This process then writes into it.
+#[test]
+fn exchanged_directory() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let directory = pattern.parent().unwrap();
+    std::fs::rename(directory, scratch.join("original")).unwrap();
+    std::fs::rename(scratch.join("other"), directory).unwrap();
+}
+
 #[test]
 fn stray_entries() {
     let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
@@ -431,8 +441,7 @@ fn stray_entries() {
     assert!(Command::new("mkfifo").arg(beside("pipe.json")).status().unwrap().success());
 }
 
-/// The parent's profile is intact. Those of the child are cut short until the test harness
-/// puts the complete ones back.
+/// The parent's profile is intact. Those of the child are cut short. `late` holds complete ones.
 #[test]
 fn late_child() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_app")).arg("read").spawn().unwrap();
@@ -443,8 +452,6 @@ fn late_child() {
         std::fs::copy(&path, late.join(path.file_name().unwrap())).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(file.metadata().unwrap().len() / 2).unwrap();
-        std::fs::write(late.with_extension("directory"), path.parent().unwrap().to_str().unwrap())
-            .unwrap();
     }
 }
 
@@ -872,10 +879,36 @@ fn the_name_of_a_profile_cannot_hide_its_hits() {
 // @mara verifies REQ-PROFILE-RECOVERY
 // @mara verifies ADR-PROFILE-CHECKS
 #[test]
-fn a_profile_completed_after_the_failed_merge_keeps_every_usable_hit() {
+fn a_directory_in_the_place_of_an_attempts_keeps_its_permissions() {
+    let project = program_workspace();
+    project.write("other/other.profraw", "private");
+    // Shows the permissions even after collection has removed the file.
+    let private = fs::File::open(project.base.join("other/other.profraw")).unwrap();
+    private
+        .set_permissions(fs::Permissions::from_mode(0o0))
+        .unwrap();
+    let built = project.build(&["--test", "calls"]);
+    let exchanged = test("calls", "exchanged_directory");
+    let nextest = built.nextest(&["--test", "calls"]);
+    let collection = built
+        .collect(&nextest, std::slice::from_ref(&exchanged), &[])
+        .unwrap();
+    let mode = private.metadata().unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0);
+    let attempts = &collection.tests[&exchanged].attempts;
+    let [AttemptCoverage::Incomplete { reason, .. }] = &attempts[..] else {
+        panic!("{attempts:?}")
+    };
+    assert!(reason.contains("replaced"), "{reason}");
+}
+
+/// Collect one test while a process that outlived it still changes its profiles.
+///
+/// Discovery names a toolchain whose `llvm-profdata` runs `change` once, right before its first
+/// call or right after its first failure. All the work is still done by the real tools. `change`
+/// starts in the attempt directory. `$pid` is the process ID of the test, `$scratch` its `SCRATCH`.
+fn collect_during(name: &str, before: bool, change: &str) -> AttemptCoverage {
     let mut project = program_workspace();
-    // Discovery names a toolchain whose `llvm-profdata` completes the profiles right after the
-    // first merge fails. All the work is still done by the real tools.
     let cargo = project.environment[&OsString::from("CARGO")].clone();
     let listing = project.script(
         "cargo-list",
@@ -893,13 +926,25 @@ exec "$REAL_CARGO" "$@"
     project.environment.insert("REAL_CARGO".into(), cargo);
     project.environment.insert("CARGO".into(), listing.into());
     let base = project.base.display();
+    project.write(
+        "change",
+        &format!(
+            "set -e\nscratch='{base}'\ncd \"$scratch\"/ws/target/ripple/collect-*/attempts\n\
+             pid=$(sed 's/.*\"test_pid\":\\([0-9]*\\).*/\\1/' *.json)\n\
+             cd */\n{change}\ntouch '{base}/changed'\n"
+        ),
+    );
+    let once = format!("[ -e '{base}/changed' ] || sh '{base}/change' || exit 99");
+    let (first, last) = if before {
+        (once, String::new())
+    } else {
+        (String::new(), format!("[ $status -eq 0 ] || {once}"))
+    };
     project.script(
         "tools/bin/llvm-profdata",
         &format!(
-            "#!/bin/sh\n'{base}/real-tools/bin/llvm-profdata' \"$@\"\nstatus=$?\n\
-             if [ $status -ne 0 ] && [ -d '{base}/late' ]; then\n\
-             mv '{base}'/late/* \"$(cat '{base}/late.directory')\" && rmdir '{base}/late'\nfi\n\
-             exit $status\n"
+            "#!/bin/sh\n{first}\n'{base}/real-tools/bin/llvm-profdata' \"$@\"\nstatus=$?\n\
+             {last}\nexit $status\n"
         ),
     );
     project.script(
@@ -907,22 +952,58 @@ exec "$REAL_CARGO" "$@"
         &format!("#!/bin/sh\nexec '{base}/real-tools/bin/llvm-cov' \"$@\"\n"),
     );
     let built = project.build(&["--test", "calls"]);
-    let late = test("calls", "late_child");
-    let collection = built
-        .collect(
-            &built.nextest(&["--test", "calls"]),
-            std::slice::from_ref(&late),
-            &[],
-        )
+    let test = test("calls", name);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let mut collection = built
+        .collect(&nextest, std::slice::from_ref(&test), &[])
         .unwrap();
-    assert!(!project.base.join("late").exists(), "no merge failed");
-    let attempts = &collection.tests[&late].attempts;
-    let [AttemptCoverage::Incomplete { known, reason }] = &attempts[..] else {
-        panic!("{attempts:?}")
+    assert!(project.base.join("changed").exists(), "nothing changed");
+    let mut attempts = collection.tests.remove(&test).unwrap().attempts;
+    assert_eq!(attempts.len(), 1);
+    attempts.remove(0)
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_change_before_the_merge_cannot_hide_the_hits_of_a_child() {
+    let missed: Vec<_> = ["ln -sf \"$(ls $pid-* | head -n 1)\"", ": >"]
+        .into_iter()
+        .filter(|replace| {
+            let change = format!(
+                "for file in *; do case $file in $pid-*) ;; *) {replace} \"$file\" ;; esac; done"
+            );
+            let attempt = collect_during("copied", true, &change);
+            !recorded(&attempt).items.contains(&item(MAIN, "read"))
+        })
+        .collect();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn corrupt_profiles_emptied_after_the_failed_merge_stay_unusable() {
+    let change = "for file in *; do : > \"$file\"; done";
+    let attempt = collect_during("only_truncated", false, change);
+    assert!(
+        matches!(attempt, AttemptCoverage::Unusable(_)),
+        "{attempt:?}"
+    );
+}
+
+/// Later hits are lost, but the attempt never counts as complete.
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn a_profile_completed_after_the_failed_merge_leaves_the_attempt_incomplete() {
+    let attempt = collect_during("late_child", false, "mv \"$scratch\"/late/* .");
+    let AttemptCoverage::Incomplete { known, reason } = &attempt else {
+        panic!("{attempt:?}")
     };
-    assert!(reason.contains("changed"), "{reason}");
+    assert!(reason.contains("could not read"), "{reason}");
     assert!(known.items.contains(&item(CALLS, "late_child")));
-    assert!(known.items.contains(&item(MAIN, "read")));
+    assert!(!known.items.contains(&item(MAIN, "read")));
 }
 
 /// Two test binaries repeat the names `one` and `two`. Only `first` has the failing `broken`.

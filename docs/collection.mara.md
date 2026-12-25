@@ -267,7 +267,7 @@ Matching paths or file names would miss copies. Passing every built file to `llv
 
 <a id="01MAPBPD5G15MW2A54V7ZZ0756"></a>
 
-## Check each profile alone when a merge fails
+## Copy the profiles of an attempt before checking them
 
 | Type | Decision |
 | --- | --- |
@@ -278,14 +278,17 @@ Matching paths or file names would miss copies. Passing every built file to `llv
 
 Open every staged profile before LLVM sees it. `llvm-profdata` from LLVM 23.1 crashes on a file it cannot open, which would lose the hits of every other profile. Restore owner read access only for a regular file that has a single name and the same owner as the attempt directory. A symbolic or hard link can lead to a file of the user, so leave its permissions alone. A symbolic link always counts as a lost profile.
 
-A child that outlives its test can replace a file or directory at any time. Open the attempt directory without following a link, and reach its profiles through that descriptor. Check a profile and change its permissions through one descriptor of the profile. If something other than a directory took the place of the attempt directory, the attempt has no usable coverage. Keep the runner's record beside the directory, so the test's result still counts. Write Ripple's own files outside the attempt directory, where a test cannot have left links in their place.
+A child that outlives its test can change the attempt directory at any time, so no check of a file there holds until its use. After the run, copy every profile into a new private directory. The empty check, the conversion, the merge, and the export read only the copies. Nothing reads the attempt directory again. A process that writes after the copy loses its later hits without notice ([RISK-LOST-CHILD](#01MAN07Q6TW2RXSXNXZ7911TGZ)).
 
-Merge all profiles of an attempt at once. If that fails, convert each one alone, drop those that fail, and merge the converted files. An attempt without a corrupt profile therefore needs no extra process. No test process can change the converted files.
+Open the attempt directory without following a link, and compare its inode with the runner's record before reading a profile. If another directory took its place, change no permissions there. Copy what is readable and mark the attempt incomplete. If there is no directory to open, the attempt has no usable coverage. Check a profile, change its permissions, and read it through one descriptor. Keep the runner's record beside the directory, so the test's result still counts.
 
-A failed first merge always makes the attempt incomplete, even if every profile then passes alone. In that case a profile changed between the two steps, so a process was still running after the test. Nothing shows that it has finished writing.
+Merge all copies of an attempt at once. If that fails, convert each one alone, drop those that fail, and merge the converted files. An attempt without a corrupt profile therefore needs no extra process. A failed first merge always makes the attempt incomplete. LLVM can reject a combination of profiles that it accepts alone.
 
-Give LLVM links with names that Ripple chose. LLVM's input list has no quoting. It skips a name that starts with `#`, trims spaces, splits at a newline, and takes the text before a comma for a weight.
+Give the copies names that Ripple chose. LLVM's input list has no quoting. It skips a name that starts with `#`, trims spaces, splits at a newline, and takes the text before a comma for a weight.
 
 An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.
 
-Rejected alternative: `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
+Rejected alternatives:
+
+- `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
+- Links that lead LLVM to the profiles in the attempt directory save the copy. LLVM then opens each file by name after Ripple's checks, and a surviving process can replace or empty it in between.
