@@ -443,6 +443,15 @@ fn replace(
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
     })
     .map_err(Stop::Setup)?;
+    if let Some(taken) = config.taken_by(file).map_err(Stop::Store)? {
+        let error = format!(
+            "the baseline {} needs the place of {}, which belongs to Ripple. Name another file \
+             with `--baseline`",
+            file.display(),
+            taken.display()
+        );
+        return Err(Stop::Setup(io::Error::other(error)));
+    }
     let capture = |known| {
         let root = &workspace.root;
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);

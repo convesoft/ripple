@@ -6,7 +6,7 @@ discovered_from: rpl-hpkbb3
 created_at: 2026-12-25T21:09:09Z
 ---
 
-The value of a declared file is a digest of its content. The executable bit is not part of it. For a file of the checkout, the workspace comparison reports a change of the bit. Files in the target directory are not part of that comparison, so `chmod -x target/tool-1.0/tool` goes unnoticed there, although a test that starts the tool then fails. The value of a declared directory holds the bits already.
+The value of a declared file is a digest of its content. The executable bit is not part of it. For a file of the checkout, the workspace comparison reports a change of the bit. Files in the target directory are not part of that comparison, so `chmod -x target/tool-1.0/tool` goes unnoticed there, although a test that starts the tool then fails.
 
 See [ADR-DECLARED-INPUTS](../docs/interface.mara.md) and `runtime` in `crates/cargo-ripple/src/baseline/current.rs`.
 

@@ -107,7 +107,7 @@ Keep instrumentation for workspace members, path dependencies, vendored sources,
 
 An ordinary build and an instrumented one lie in different directories. A test that finds a file by its place beside a built program must find the same file in both.
 
-If a path declared under `runtime` lies below the ordinary target directory, the instrumented programs find that file or directory at the same relative place before any test starts. With `target/tool-1.0/tool` declared, `../tool-1.0/tool` leads from the directory of the ordinary `target/debug/app` and of its instrumented counterpart to the same file. This also holds for a directory of a `--target`, for a file beside a program, and for a test that starts from the place of its own binary.
+If a path declared under `runtime` lies below the ordinary target directory, the instrumented programs find that file at the same relative place before any test starts. With `target/tool-1.0/tool` declared, `../tool-1.0/tool` leads from the directory of the ordinary `target/debug/app` and of its instrumented counterpart to the same file. This also holds for a directory of a `--target`, for a file beside a program, and for a test that starts from the place of its own binary.
 
 A declared path that does not exist is absent from the instrumented directory too. So is a path that an earlier collection placed and that is no longer declared.
 
@@ -129,19 +129,21 @@ Placing the files writes nothing into the ordinary target directory. The placed 
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-RUNTIME-FILES](#01MAQGACHAKG02PEWA1GJQWJBB) |
 
-Each declared path below the ordinary target directory gets one symbolic link at the same relative path in the instrumented one. A declared file gives a link to the file, in a real directory. A declared directory gives a link to the whole directory. `runtime` has no patterns. The baseline holds a digest of what the link leads to, so a test sees the content that a later `select` compares. The target of a link is absolute, because a test can hard-link or move it.
+Each declared path below the ordinary target directory gets one symbolic link at the same relative path in the instrumented one. `runtime` names single files, so a link never leads to a directory. The baseline holds a digest of the file, so a test sees the content that a later `select` compares. The target of a link is absolute, because a test can hard-link or move it.
 
-Cargo keeps programs in the target directory and test binaries in the build directory, which is the same directory by default. Ripple uses one private directory for each, so it links a path into both. The ordinary target directory is the one that `--target-dir` names, or else the one that Cargo reports.
+Cargo keeps programs in the target directory and test binaries in the build directory, which is the same directory by default. Ripple uses one private directory for each, so it links a path into both. The ordinary target directory is the one that `--target-dir` names, or else the one that Cargo reports. If a declaration goes up again with `..` or reaches the target directory only through a link, its file gets the place of the directory that the path resolves to, or no link if that directory lies elsewhere.
 
 A collection takes these steps:
 
 1. Take an exclusive lock on the private build directory and hold it until the tests have ended. Another collection there would otherwise remove a link that a running test needs, or replace a program that it starts. A waiting collection says so and ends on SIGINT or SIGTERM.
-2. Remove every link that an earlier collection made. Cargo or a build script could otherwise write through the link of a directory into the ordinary one.
+2. Remove every link that an earlier collection made. A build script could otherwise write through it into the ordinary file.
 3. Build.
 4. Refuse if anything lies at the place of a declared path, whether or not the ordinary file exists. Otherwise create the links.
 5. List and run the tests.
 
-`links.json` in the private directory names the links and directories that Ripple made. It is written before the first of them, so a killed collection leaves none unrecorded. Ripple removes a link only if it still has the recorded target, and a directory only if it is empty. It follows no link on the way to either.
+`links.json` in the private directory names the links and directories that Ripple made. It is written before the first of them, so a killed collection leaves none unrecorded. Ripple removes a link only if it still has the recorded target, and a directory only if it is empty. It follows no link on the way to either. If the record names a path outside the two directories that hold the links, Ripple removes nothing and refuses the collection until someone removes the private directory.
+
+A baseline whose files would take the place of the lock, the record, or another private file of the build is refused before the build. Its publication could otherwise wait for the lock that the collection holds itself.
 
 A refusal protects the baseline. If the test saw the build output instead, the stored digest would describe another file. An ordinary build replaces such a file too, so its declaration would make the baseline useless after the next build.
 
@@ -149,8 +151,9 @@ The links and the record lie in the private directory, so placing them writes no
 
 Limits:
 
-- A test can still miss a file that is not declared. Declare the directory if a program needs the files around it.
+- A test can still miss a file that is not declared. If a program needs the files around it, declare each of them.
 - Nextest starts Cargo again to list and run the tests. If a build script writes to the place of a declared path only then, it writes through the link into the ordinary file. If that changes the content, the collection stores nothing, because an input changed.
+- If a test creates a file at the place of a declared path beside its binary, the next collection meets that file and ends with `setup-failed`. Remove the file that the error names, then collect again.
 
 Rejected alternatives:
 

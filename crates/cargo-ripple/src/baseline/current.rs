@@ -15,7 +15,6 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{Access, AtFlags, CWD, accessat};
@@ -536,16 +535,12 @@ impl Request<'_> {
         digest_of(self.portable(json!([given, entry])))
     }
 
-    /// The content of a declared program, file, or directory. This does not note a file, since a
-    /// change of its executable bit alone leaves the digest equal.
+    /// The content of a declared program or file. This does not note the file, since a change of
+    /// its executable bit alone leaves the digest equal.
     // @mara implements ADR-DECLARED-INPUTS
     fn runtime(&self, name: &str) -> Result<Value, ContextError> {
         if name.contains('/') {
-            let path = self.root.join(name);
-            return match path.is_dir() {
-                true => self.directory_content(&path),
-                false => file(&path),
-            };
+            return file(&self.root.join(name));
         }
         let given = self.program_on(&self.nextest.variable("PATH").unwrap_or_default(), name)?;
         let Some((path, entry)) = self.settings.variable("PATH") else {
@@ -555,23 +550,6 @@ impl Request<'_> {
         let other = self.program_on(path.as_ref(), name)?;
         let values = [given, other].map(|value| value.to_string());
         Ok(digest_of(json!([values, entry.get(1)])))
-    }
-
-    /// The digest of a declared directory. Ripple's own files change with each collection, so a
-    /// directory that holds them has no stable content.
-    // @mara implements ADR-DECLARED-INPUTS
-    fn directory_content(&self, path: &Path) -> Result<Value, ContextError> {
-        let own = real(&self.workspace.target_directory.join("ripple"));
-        let directory = real(path);
-        if own.starts_with(&directory) || directory.starts_with(&own) {
-            let error = format!(
-                "the declared directory {} holds files that Ripple writes. Declare the files or \
-                 directories that the tests read",
-                path.display()
-            );
-            return Err(io::Error::other(error).into());
-        }
-        Ok(digest_of(tree(path, &mut vec![directory])?))
     }
 
     /// The content of the program that the system would start from this search path. A test runs in
@@ -826,37 +804,6 @@ fn file(path: &Path) -> Result<Value, ContextError> {
         }
         Err(error) => Err(io_error(path)(error)),
     }
-}
-
-/// The names and the content of everything below a directory, with links followed. `above` holds the
-/// canonical paths of the directory and of those that led to it.
-fn tree(directory: &Path, above: &mut Vec<PathBuf>) -> Result<Json, ContextError> {
-    let mut entries = Sources::new();
-    for entry in fs::read_dir(directory).map_err(io_error(directory))? {
-        let entry = entry.map_err(io_error(directory))?;
-        let path = entry.path();
-        let content = match fs::metadata(&path) {
-            Ok(found) if found.is_dir() => {
-                let next = real(&path);
-                if above.contains(&next) {
-                    let error = "it leads back to a directory above it";
-                    return Err(io_error(&path)(io::Error::other(error)));
-                }
-                above.push(next);
-                let below = tree(&path, above)?;
-                above.pop();
-                below
-            }
-            Ok(found) => {
-                let is_executable = found.permissions().mode() & 0o111 != 0;
-                json!([file(&path)?.to_string(), is_executable])
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => json!("missing"),
-            Err(error) => return Err(io_error(&path)(error)),
-        };
-        entries.insert(text_of(&entry.file_name()), content);
-    }
-    Ok(Json::Object(entries))
 }
 
 /// Tables sort their keys, so comments, order, layout and line endings of a file do not count.

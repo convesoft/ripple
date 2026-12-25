@@ -37,8 +37,6 @@ pub struct Workspace {
     pub default_members: BTreeSet<String>,
     /// By manifest.
     members: BTreeMap<PathBuf, Member>,
-    /// As Cargo reports it. The private build directory of Ripple lies in it.
-    pub(crate) target_directory: PathBuf,
     /// The directories that hold the build outputs of the request, for [`WorkspaceSnapshot`].
     ///
     /// [`WorkspaceSnapshot`]: crate::items::workspace::WorkspaceSnapshot
@@ -71,8 +69,8 @@ pub struct Configuration {
     pub rules: Vec<PathRule>,
     /// The names of environment variables that tests depend on.
     pub environment: BTreeSet<String>,
-    /// Programs, files, and directories that tests depend on. A name without a slash is a program on
-    /// `PATH`. Any other name is a path from the reported root, or an absolute path.
+    /// Programs and files that tests depend on. A name without a slash is a program on `PATH`.
+    /// Any other name is a path from the reported root, or an absolute path.
     pub runtime: BTreeSet<String>,
 }
 
@@ -113,7 +111,6 @@ impl Workspace {
                 .collect(),
             configuration: Configuration::find(&metadata)?,
             members: metadata.members(),
-            target_directory: metadata.target_directory,
             root: metadata.workspace_root,
         })
     }
@@ -326,7 +323,7 @@ impl Configuration {
         })
     }
 
-    /// The declared files and directories, by name and by path.
+    /// The declared files, by name and by path.
     pub(crate) fn runtime_paths(&self, root: &Path) -> impl Iterator<Item = (&String, PathBuf)> {
         let names = self.runtime.iter().filter(|name| name.contains('/'));
         names.map(move |name| (name, root.join(name)))

@@ -1,11 +1,13 @@
 //! Collects real projects whose tests find files by their place beside the built program. The
 //! program writes what it found into a log, so the log and not the report shows what a test saw.
 
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value as Json, json};
@@ -253,34 +255,11 @@ fn an_edit_of_what_runs_only_with_the_declared_file_selects_the_test() {
 
 // @mara verifies REQ-RUNTIME-FILES
 #[test]
-fn a_file_beside_the_program_and_a_whole_directory_can_be_declared() {
-    let project = project(
-        &[
-            "target/debug/libaddon.so",
-            "target/kit/",
-            "target/kit/sub/data",
-        ],
-        "libaddon.so ../kit/sub/data",
-    );
-    let root = project.root();
-    write(&root, "target/debug/libaddon.so", "addon");
-    write(&root, "target/kit/sub/data", "1");
-    let seen = "libaddon.so: addon\n../kit/sub/data: 1\n";
-    assert_eq!(project.collected(&FULL), seen);
+fn a_file_beside_the_program_can_be_declared() {
+    let project = project(&["target/debug/libaddon.so"], "libaddon.so");
+    write(&project.root(), "target/debug/libaddon.so", "addon");
+    assert_eq!(project.collected(&FULL), "libaddon.so: addon\n");
     assert_eq!(project.selected(), [""; 0]);
-
-    // Every part of the directory counts, not only what a test reads.
-    let extra = root.join("target/kit/extra");
-    fs::write(&extra, "").unwrap();
-    project.assert_input_changed("target/kit/");
-    let seen = project.collected(&FULL);
-    assert_eq!(seen, "libaddon.so: addon\n../kit/sub/data: 1\n");
-    fs::set_permissions(&extra, Permissions::from_mode(0o755)).unwrap();
-    project.assert_input_changed("target/kit/");
-    fs::set_permissions(&extra, Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(project.selected(), [""; 0]);
-    fs::rename(&extra, root.join("target/kit/renamed")).unwrap();
-    project.assert_input_changed("target/kit/");
 }
 
 // @mara verifies REQ-RUNTIME-FILES
@@ -299,13 +278,12 @@ fn a_build_output_in_the_place_of_a_declared_path_refuses_the_collection() {
     let built = project.private().join("target/debug/app");
     assert!(fs::symlink_metadata(&built).unwrap().is_file());
 
-    // A directory with content, and a parent that is no directory.
-    for declared in ["target/debug", "target/debug/app/part"] {
-        project.declare(&[declared]);
-        project.commit();
-        let reason = project.refused(&FULL, "setup-failed");
-        assert!(reason.contains(&format!("`{declared}`")), "{reason}");
-    }
+    // The program is a parent that is no directory.
+    let declared = "target/debug/app/part";
+    project.declare(&[declared]);
+    project.commit();
+    let reason = project.refused(&FULL, "setup-failed");
+    assert!(reason.contains(&format!("`{declared}`")), "{reason}");
 }
 
 // @mara verifies ADR-RUNTIME-LINKS
@@ -364,17 +342,55 @@ fn a_path_that_is_gone_or_no_longer_declared_leaves_no_link() {
     assert_eq!(is_placed(), [false; 2]);
 }
 
-/// Otherwise Cargo would write its outputs through the link.
+/// Otherwise a build script would write through the link.
 // @mara verifies REQ-RUNTIME-FILES
 // @mara verifies ADR-RUNTIME-LINKS
 #[test]
-fn a_later_build_never_writes_through_the_link_of_a_directory() {
-    let project = project(&["target/release/"], "../release/notes");
-    write(&project.root(), "target/release/notes", "1");
-    let before = project.files("target/release");
+fn a_later_build_never_writes_through_the_link_of_an_earlier_collection() {
+    let project = project(&["target/release/notes"], "../release/notes");
+    let root = project.root();
+    let script = r#"
+fn main() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    if let Some(profile) = out.ancestors().find(|path| path.ends_with("release")) {
+        std::fs::write(profile.join("notes"), "build").unwrap();
+    }
+}
+"#;
+    write(&root, "build.rs", script);
+    git(&root, &["add", "build.rs"]);
+    project.commit();
+    write(&root, "target/release/notes", "1");
     assert_eq!(project.collected(&FULL), "../release/notes: 1\n");
     project.refused(&[&FULL[..], &["--", "--release"]].concat(), "setup-failed");
-    assert_eq!(project.files("target/release"), before);
+    let ordinary = fs::read_to_string(root.join("target/release/notes"));
+    assert_eq!(ordinary.unwrap(), "1");
+}
+
+/// Nextest starts Cargo again after the links exist.
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_build_script_that_writes_through_a_link_leaves_no_baseline() {
+    let project = project(&[TOOL], "../tool-1.0/tool");
+    let root = project.root();
+    let script = r#"
+fn main() {
+    println!("cargo:rerun-if-changed=never-there");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let places = out.ancestors().map(|path| path.join("tool-1.0/tool"));
+    if let Some(place) = places.into_iter().find(|place| place.is_symlink()) {
+        std::fs::write(place, "build").unwrap();
+    }
+}
+"#;
+    write(&root, "build.rs", script);
+    git(&root, &["add", "build.rs"]);
+    project.commit();
+    write(&root, TOOL, "1");
+    let (report, output) = project.report(&FULL);
+    assert_eq!(report["cause"], "changed-inputs", "{output:?}");
+    assert_eq!(report["inputs"], json!([format!("runtime:{TOOL}")]));
+    assert!(!root.join("target/ripple/baseline.sqlite").exists());
 }
 
 // @mara verifies REQ-RUNTIME-FILES
@@ -401,19 +417,175 @@ fn a_target_or_another_target_directory_moves_the_places_with_it() {
     assert_eq!(project.collected(&args), seen);
 }
 
-// @mara verifies REQ-RUNTIME-FILES
+// @mara verifies ADR-DECLARED-INPUTS
 #[test]
-fn a_declared_directory_without_a_stable_content_is_refused() {
-    let project = project(&["target/"], "app");
+fn a_declared_directory_is_refused() {
+    let project = project(&["target/kit"], "../kit");
+    let root = project.root();
+    fs::create_dir_all(root.join("target/kit")).unwrap();
     let reason = project.refused(&FULL, "unknown-inputs");
-    assert!(reason.contains("target"), "{reason}");
+    assert!(reason.contains("target/kit"), "{reason}");
 
-    project.declare(&["target/kit"]);
+    fs::remove_dir(root.join("target/kit")).unwrap();
+    write(&root, "target/kit", "1");
+    assert_eq!(project.collected(&FULL), "../kit: 1\n");
+    assert_eq!(project.selected(), [""; 0]);
+    fs::remove_file(root.join("target/kit")).unwrap();
+    fs::create_dir(root.join("target/kit")).unwrap();
+    let (report, output) = project.report(&["select", "--json"]);
+    assert_eq!(report["outcome"], "error", "{output:?}");
+    assert_eq!(report["selection"], Json::Null, "{output:?}");
+    let reason = report["failure"]["reason"].as_str().unwrap();
+    assert!(reason.contains("target/kit"), "{reason}");
+    project.refused(&DIFF, "unknown-inputs");
+}
+
+/// `..` stays in a declaration, because the directory before it can be a link.
+// @mara verifies REQ-RUNTIME-FILES
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_declaration_that_goes_up_again_has_the_place_that_it_resolves_to() {
+    let project = project(&["target/kit/sub/../tool"], "../kit/tool");
+    let root = project.root();
+    write(&root, "target/kit/tool", "1");
+    // Without `sub`, the system finds no file at this path.
+    assert_eq!(project.collected(&FULL), "../kit/tool: nothing\n");
+    fs::create_dir(root.join("target/kit/sub")).unwrap();
+    assert_eq!(project.collected(&FULL), "../kit/tool: 1\n");
+    assert_eq!(project.selected(), [""; 0]);
+
+    // The path now leads to a file outside the target directory.
+    let elsewhere = project.base.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("sub")).unwrap();
+    fs::write(elsewhere.join("tool"), "2").unwrap();
+    fs::remove_dir(root.join("target/kit/sub")).unwrap();
+    symlink(elsewhere.join("sub"), root.join("target/kit/sub")).unwrap();
+    assert_eq!(project.collected(&FULL), "../kit/tool: nothing\n");
+}
+
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_declaration_through_a_link_keeps_its_place_in_the_target_directory() {
+    let project = project(
+        &["target/latest/tool", "kit/data"],
+        "../latest/tool ../kit-2.0/data",
+    );
+    let root = project.root();
+    write(&root, TOOL, "1");
+    write(&root, "target/kit-2.0/data", "2");
+    symlink("tool-1.0", root.join("target/latest")).unwrap();
+    symlink("target/kit-2.0", root.join("kit")).unwrap();
+    git(&root, &["add", "kit"]);
     project.commit();
-    write(&project.root(), "target/kit/data", "1");
-    symlink("..", project.root().join("target/kit/back")).unwrap();
-    let reason = project.refused(&FULL, "unknown-inputs");
-    assert!(reason.contains("target/kit/back"), "{reason}");
+    let seen = "../latest/tool: 1\n../kit-2.0/data: 2\n";
+    assert_eq!(project.collected(&FULL), seen);
+}
+
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_record_that_names_a_path_elsewhere_removes_nothing() {
+    let project = project(&[TOOL], "../tool-1.0/tool");
+    write(&project.root(), TOOL, "1");
+    project.collected(&FULL);
+    let private = project.private();
+    let record = private.join("links.json");
+    let intact = fs::read(&record).unwrap();
+
+    let ripple = private.parent().unwrap().parent().unwrap();
+    let absolute = project.base.join("absolute");
+    for (entry, path) in [
+        ("../../byrelative", ripple.join("byrelative")),
+        (absolute.to_str().unwrap(), absolute.clone()),
+        ("../../alias", ripple.join("alias")),
+        ("target/../../../byrelative", ripple.join("byrelative")),
+        ("beside", private.join("beside")),
+    ] {
+        for list in ["links", "directories"] {
+            let mut changed: Json = serde_json::from_slice(&intact).unwrap();
+            let entries = changed[list].as_array_mut().unwrap();
+            if list == "links" {
+                symlink(&project.base, &path).unwrap();
+                entries.push(json!({"path": entry, "target": project.base}));
+            } else {
+                fs::create_dir(&path).unwrap();
+                entries.push(json!(entry));
+            }
+            let changed = changed.to_string();
+            fs::write(&record, &changed).unwrap();
+            let reason = project.refused(&FULL, "setup-failed");
+            assert!(reason.contains(&format!("`{entry}`")), "{reason}");
+            let recovery = format!("Remove {}", private.display());
+            assert!(reason.contains(&recovery), "{reason}");
+            assert_eq!(fs::read_to_string(&record).unwrap(), changed);
+            // Not even the valid entries were handled.
+            assert!(private.join("target/tool-1.0/tool").is_symlink());
+            if list == "links" {
+                assert_eq!(fs::read_link(&path).unwrap(), project.base);
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::remove_dir(&path).unwrap();
+            }
+        }
+    }
+
+    fs::remove_dir_all(&private).unwrap();
+    assert_eq!(project.collected(&FULL), "../tool-1.0/tool: 1\n");
+}
+
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_file_or_directory_in_the_place_of_a_recorded_link_is_kept() {
+    let project = project(&[TOOL], "../tool-1.0/tool");
+    write(&project.root(), TOOL, "1");
+    project.collected(&FULL);
+    let link = project.private().join("target/tool-1.0/tool");
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "own").unwrap();
+    project.refused(&FULL, "setup-failed");
+    assert_eq!(fs::read_to_string(&link).unwrap(), "own");
+    fs::remove_file(&link).unwrap();
+    fs::create_dir(&link).unwrap();
+    project.refused(&FULL, "setup-failed");
+    assert!(link.is_dir());
+}
+
+/// The lock of the first baseline would be the one that the collection holds itself.
+// @mara verifies ADR-RUNTIME-LINKS
+#[test]
+fn a_baseline_in_the_place_of_a_private_file_is_refused() {
+    let project = project(&[TOOL], "../tool-1.0/tool");
+    // Without the declared file there is no `links.json` yet.
+    project.collected(&FULL);
+    let private = project.private();
+    write(&project.root(), TOOL, "1");
+    for name in ["collection", "links.json", "links.json.staged"] {
+        let baseline = private.join(name);
+        let baseline = baseline.to_str().unwrap();
+        let args = [&FULL[..], &["--baseline", baseline]].concat();
+        let mut command = project.command(&args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut ripple = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ripple.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                ripple.kill().unwrap();
+                panic!("the collection does not end with {baseline}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let output = ripple.wait_with_output().unwrap();
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["cause"], "setup-failed", "{output:?}");
+        let reason = report["failure"]["reason"].as_str().unwrap();
+        assert!(reason.contains(baseline), "{reason}");
+        assert!(reason.contains("`--baseline`"), "{reason}");
+        assert_eq!(project.seen(), "", "a test ran");
+        assert!(!private.join(name).exists());
+    }
+    // Any other name there is fine.
+    let baseline = private.join("own.sqlite");
+    let args = [&FULL[..], &["--baseline", baseline.to_str().unwrap()]].concat();
+    assert_eq!(project.collected(&args), "../tool-1.0/tool: 1\n");
 }
 
 /// The other collection would remove the links that the tests of the first one need.

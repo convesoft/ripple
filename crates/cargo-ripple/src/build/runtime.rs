@@ -12,12 +12,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::BuildConfig;
+use super::wrapper::{LINK_NAME, PLAN_NAME};
+use crate::baseline::store::{StoreError, overwrites};
 use crate::config::real;
 use crate::process;
 
 const LOCK_NAME: &str = "collection.lock";
 const RECORD_NAME: &str = "links.json";
+const STAGED_RECORD_NAME: &str = "links.json.staged";
 const RECORD_VERSION: u32 = 1;
+/// The private counterparts of the target directory and the build directory.
+const TARGET: &str = "target";
+const BUILD: &str = "build";
 
 /// The private build directory while one collection has it to itself.
 #[derive(Debug)]
@@ -42,6 +48,18 @@ struct Link {
     target: PathBuf,
 }
 
+impl Record {
+    /// The first path that Ripple cannot have written.
+    fn foreign_path(&self) -> Option<&PathBuf> {
+        let links = self.links.iter().map(|link| &link.path);
+        links.chain(&self.directories).find(|path| {
+            let is_normal = |part| matches!(part, Component::Normal(_));
+            !path.components().all(is_normal)
+                || ![TARGET, BUILD].iter().any(|place| path.starts_with(place))
+        })
+    }
+}
+
 /// An ordinary output directory and its private counterpart.
 struct Counterpart {
     /// Canonical.
@@ -51,6 +69,24 @@ struct Counterpart {
 }
 
 impl BuildConfig {
+    /// The private file whose place the baseline at `path` or a file that belongs to it would take.
+    // @mara implements ADR-RUNTIME-LINKS
+    pub(crate) fn taken_by(&self, path: &Path) -> Result<Option<PathBuf>, StoreError> {
+        for name in [
+            LINK_NAME,
+            PLAN_NAME,
+            LOCK_NAME,
+            RECORD_NAME,
+            STAGED_RECORD_NAME,
+        ] {
+            let own = self.root.join(name);
+            if overwrites(&own, path)? {
+                return Ok(Some(own));
+            }
+        }
+        Ok(None)
+    }
+
     /// Wait for every other collection in this build directory, then remove the links of the last
     /// one. Cargo could otherwise write through them. Drop the result after the tests have ended.
     // @mara implements ADR-RUNTIME-LINKS
@@ -107,6 +143,14 @@ impl BuildConfig {
                 self.root.display()
             )));
         }
+        if let Some(foreign) = record.foreign_path() {
+            return Err(io::Error::other(format!(
+                "{} names `{}`, where Ripple puts no links. Remove {}",
+                path.display(),
+                foreign.display(),
+                self.root.display()
+            )));
+        }
         for Link { path, target } in &record.links {
             // Cargo replaces a link that has the place of an output.
             let place = self.root.join(path);
@@ -160,7 +204,7 @@ impl BuildConfig {
         // Without a setting of its own, the build directory follows the target directory.
         let build = build.filter(|build| Some(*build) != target);
         let target = requested.as_ref().or(target);
-        [(target, "target"), (build.or(target), "build")]
+        [(target, TARGET), (build.or(target), BUILD)]
             .into_iter()
             .filter_map(|(ordinary, private)| {
                 let ordinary = real(ordinary?);
@@ -171,7 +215,7 @@ impl BuildConfig {
 }
 
 impl Reserved<'_> {
-    /// Link every declared path that lies below an ordinary output directory and exists. Call this
+    /// Link every declared file that lies below an ordinary output directory and exists. Call this
     /// after the build, so that it meets what the build put there. Nothing is ever replaced.
     // @mara implements REQ-RUNTIME-FILES
     // @mara implements ADR-RUNTIME-LINKS
@@ -186,18 +230,11 @@ impl Reserved<'_> {
             ..Record::default()
         };
         for (name, path) in declared {
-            let exists = exists(&path)?;
+            let is_file = is_file(&path)?;
             for Counterpart { ordinary, private } in &counterparts {
                 let Some(below) = below(ordinary, &path) else {
                     continue;
                 };
-                if below.components().any(|part| part == Component::ParentDir) {
-                    return Err(io::Error::other(format!(
-                        "the declared runtime path `{name}` goes up again below {}. Write it \
-                         without `..`",
-                        ordinary.display()
-                    )));
-                }
                 let link = Path::new(private).join(&below);
                 if let Some(place) = self.config.obstacle(&link)? {
                     return Err(io::Error::other(format!(
@@ -209,7 +246,7 @@ impl Reserved<'_> {
                         place.display()
                     )));
                 }
-                if exists {
+                if is_file {
                     record.links.insert(Link {
                         path: link,
                         target: ordinary.join(&below),
@@ -221,10 +258,6 @@ impl Reserved<'_> {
     }
 
     fn create(&self, mut record: Record) -> io::Result<()> {
-        // The link of a directory leads to everything below it.
-        let paths: BTreeSet<_> = record.links.iter().map(|link| link.path.clone()).collect();
-        let is_covered = |path: &Path| path.ancestors().skip(1).any(|above| paths.contains(above));
-        record.links.retain(|link| !is_covered(&link.path));
         if record.links.is_empty() {
             return Ok(());
         }
@@ -237,7 +270,7 @@ impl Reserved<'_> {
             }
         }
         // A killed collection must leave nothing that this does not name.
-        let staged = root.join(format!("{RECORD_NAME}.staged"));
+        let staged = root.join(STAGED_RECORD_NAME);
         fs::write(&staged, serde_json::to_vec_pretty(&record)?)
             .and_then(|()| fs::rename(&staged, root.join(RECORD_NAME)))
             .map_err(cannot("write", &staged))?;
@@ -254,10 +287,10 @@ impl Reserved<'_> {
     }
 }
 
-/// Whether a test finds something at the path. The context calls the rest `missing`.
-fn exists(path: &Path) -> io::Result<bool> {
+/// A directory that appears here during the build gets no link. The context refuses it later.
+fn is_file(path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
-        Ok(_) => Ok(true),
+        Ok(found) => Ok(found.is_file()),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(false)
         }
@@ -265,13 +298,19 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// `path` as seen from the canonical `directory`, if it leads there by its text or through a link.
+/// The place of a declared file below the canonical `directory`. It follows the text of `path` where
+/// that leads down from there, and otherwise the directory that the system finds the file in.
 fn below(directory: &Path, path: &Path) -> Option<PathBuf> {
     let mut above = path.ancestors().skip(1);
-    let above = above.find(|above| real(above) == directory)?;
-    let below = path.strip_prefix(above).ok()?;
-    // Without this, a slash at the end would stay.
-    Some(below.components().collect())
+    if let Some(above) = above.find(|above| real(above) == directory) {
+        let below = path.strip_prefix(above).ok()?;
+        if !below.components().any(|part| part == Component::ParentDir) {
+            return Some(below.into());
+        }
+    }
+    let parent = path.parent()?.canonicalize().ok()?;
+    let below = parent.strip_prefix(directory).ok()?;
+    Some(below.join(path.file_name()?))
 }
 
 fn cannot(action: &str, path: &Path) -> impl FnOnce(io::Error) -> io::Error {

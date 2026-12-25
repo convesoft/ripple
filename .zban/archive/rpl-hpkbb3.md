@@ -27,20 +27,26 @@ The project declares such files under `runtime` already. Ripple keeps its privat
 
 A collection links each path that `runtime` declares below the ordinary target directory to the same place in its private build directory. It does so after the build and before any test binary starts. There is no option.
 
-- A declared file gives a link to the file. A declared directory gives a link to the directory, and its value is a digest of everything below it. There are no patterns.
-- Mara declares `target/souffle-2.5/souffle` and `target/debug/libmara_node.so`. It can declare `target/souffle-2.5` instead of the first one.
+- Only single files can be declared. A directory under `runtime` stays an error (`unknown-inputs`).
+- A missing file gets no link, and the collection goes on without it.
+- A declaration with `..`, or one that reaches the target directory only through a link, gets the place of the directory that it resolves to.
+- Mara declares `target/souffle-2.5/souffle` and `target/debug/libmara_node.so`.
 - The links go into both private directories, the one with the programs and the one with the test binaries, since a test can start from the place of its own binary.
 - If the build put something at the place of a declared path, the collection ends with `setup-failed` before any test runs. Keeping the build output would store a digest of another file than the tests saw.
-- The next collection removes recorded links before it builds. A lock keeps two collections out of one private build directory at a time.
+- The next collection removes recorded links before it builds. If the record names a path outside the two directories with links, it removes nothing and refuses.
+- A baseline that would take the place of a private file, such as `collection.lock`, is refused before the build.
+- A lock keeps two collections out of one private build directory at a time.
 
-Mara: added REQ-RUNTIME-FILES and ADR-RUNTIME-LINKS. ADR-DECLARED-INPUTS now covers directories.
+Mara: added REQ-RUNTIME-FILES and ADR-RUNTIME-LINKS.
 
-Proof: `pnpm run checks`. The cases are in `crates/cargo-ripple/tests/runtime_files.rs` and all failed before the change.
+Proof: `pnpm run checks`. The cases are in `crates/cargo-ripple/tests/runtime_files.rs`. Those for the defects that a review of ae08a0e found failed on that code merged with `main`.
 
 Ruled out:
 
 - `--build-dir` (PR 40). Cargo and Ripple wrote into a directory that the caller also controls. Two reviews found 8 and then 5 serious defects from that one cause.
 - Copies of the files. They cost time and space, and go stale during a run.
-- Leaving links in place during the build. After a collection with `target/release` declared, one with `--release` would write into the ordinary directory.
+- Leaving links in place during the build. A build script could write through one into the ordinary file.
+- Digests of declared directories. Three of the six defects in the review came from them, and Mara needs only single files.
+- No link for a declaration with `..`. The test would take the path without the file, and the baseline would not show it.
 
 Not covered: Mara itself did not run with this change. The executable bit of a declared file is `rpl-x2mppr`.
