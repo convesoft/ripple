@@ -1,7 +1,9 @@
 //! The `cargo ripple` command. It parses arguments and prints the report that the library builds.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 
 use cargo_ripple::capabilities::capabilities;
@@ -53,7 +55,9 @@ fn main() -> ExitCode {
             Command::Capabilities => print(&capabilities(), cli.json),
         },
         // Help and the version are not errors.
-        Err(message) if !message.use_stderr() => message.print().map(|()| ExitCode::SUCCESS),
+        Err(message) if !message.use_stderr() => {
+            deliver(message.render().to_string().trim_end()).map(|()| ExitCode::SUCCESS)
+        }
         Err(error) => print(&usage(&error), asks_for_json(&args)),
     };
     printed.unwrap_or_else(|error| {
@@ -100,13 +104,11 @@ fn usage(error: &clap::Error) -> Report<Usage> {
 /// Print a report and return its exit status.
 // @mara implements REQ-JSON
 fn print<C: Content>(report: &Report<C>, json: bool) -> io::Result<ExitCode> {
-    let mut stdout = io::stdout().lock();
     if json {
-        let line = serde_json::to_string(report)?;
-        writeln!(stdout, "{line}")?;
+        deliver(&serde_json::to_string(report)?)?;
     } else {
         if let Some(content) = report.content() {
-            writeln!(stdout, "{content}")?;
+            deliver(&content.to_string())?;
         }
         if let Some(failure) = report.failure() {
             writeln!(
@@ -117,8 +119,30 @@ fn print<C: Content>(report: &Report<C>, json: bool) -> io::Result<ExitCode> {
             )?;
         }
     }
-    stdout.flush()?;
     Ok(ExitCode::from(report.outcome().exit_status()))
+}
+
+/// Write a result and its newline to standard output.
+///
+/// The result counts as delivered once its last byte is written, even if the newline is lost.
+/// Any earlier end leaves an incomplete JSON object and an error. So a caller that can parse the
+/// object also gets the exit status of its outcome. If the two still disagree, for example because
+/// a signal ended Ripple or the storage lost the data later, trust the exit status.
+// @mara implements ADR-RESULT-OUTCOME
+fn deliver(result: &str) -> io::Result<()> {
+    // `Stdout` reports success when the descriptor is not open for writing. `File` does not.
+    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let line = format!("{result}\n");
+    let mut written = 0;
+    while written < result.len() {
+        match stdout.write(&line.as_bytes()[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(length) => written += length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

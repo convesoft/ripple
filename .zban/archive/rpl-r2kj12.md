@@ -33,3 +33,13 @@ Ruled out:
 
 - A Git revision or the linker's build ID as the identifier. The first misses local edits, and the second can be absent.
 - The parser's own exit status and message for an invalid request. It exits with 2, which means a refusal here.
+
+### Review fixes
+
+- Every result goes straight to file descriptor 1, so a descriptor that is not open for writing gives exit status 1.
+- The object and its newline are one write. The result counts as delivered once the closing brace is written, so a parseable object always comes with the exit status of its outcome.
+- A report whose own fields repeat a shared field does not serialize.
+- The recovery for an unreadable executable follows the error.
+- The tests compute the build identifier themselves and use a path with an apostrophe.
+
+Ruled out: relying on the single write alone. A short write can still end between the closing brace and the newline.

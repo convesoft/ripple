@@ -62,10 +62,17 @@ pub fn capabilities() -> Report<Capabilities> {
             },
         }),
         Err(error) => {
+            let recovery = match error.kind() {
+                io::ErrorKind::NotFound => "Make sure that /proc is mounted, then try again.",
+                io::ErrorKind::PermissionDenied => {
+                    "Give your user read permission for the cargo-ripple executable, then try again."
+                }
+                _ => "Reinstall cargo-ripple, then try again.",
+            };
             let failure = Failure {
                 code: FailureCode::Error,
                 reason: format!("cannot read the running executable: {error}"),
-                recovery: "Make sure that /proc is mounted, then try again.".into(),
+                recovery: recovery.into(),
                 previous_baseline: PreviousBaseline::Unverified,
             };
             Report::failed(failure, None)

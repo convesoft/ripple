@@ -5,14 +5,19 @@
 
 use std::fmt;
 
+use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 
 /// The version of the exit status contract, which [`Outcome::exit_status`] implements.
 pub const EXIT_STATUS_VERSION: u32 = 1;
 
+/// The fields that every report shares.
+const SHARED_FIELDS: [&str; 4] = ["report", "version", "outcome", "failure"];
+
 /// The fields that only one report has. Its [`Display`](fmt::Display) form is for people.
 ///
-/// The fields must serialize as an object without the names that [`Report`] uses.
+/// The fields must serialize as an object. A report whose own fields
+/// include `report`, `version`, `outcome`, or `failure` does not serialize.
 pub trait Content: fmt::Display + Serialize {
     const NAME: &'static str;
     /// Covers every field of the object, including those of [`Report`].
@@ -96,14 +101,30 @@ pub enum PreviousBaseline {
 
 /// One versioned result. The outcome always agrees with the presence of a failure.
 #[derive(Clone, Debug, Serialize)]
+#[serde(bound = "C: Serialize")]
 pub struct Report<C> {
     report: &'static str,
     version: u32,
     outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "own_fields")]
     content: Option<C>,
+}
+
+/// `flatten` would write a repeated name twice, and a parser could take the wrong value.
+// @mara implements ADR-RESULT-OUTCOME
+fn own_fields<C: Serialize, S: Serializer>(
+    content: &Option<C>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let fields = serde_json::to_value(content).map_err(S::Error::custom)?;
+    if let Some(name) = SHARED_FIELDS.iter().find(|name| fields.get(name).is_some()) {
+        return Err(S::Error::custom(format!(
+            "the report's own fields repeat the shared field `{name}`"
+        )));
+    }
+    content.serialize(serializer)
 }
 
 // @mara implements REQ-JSON
@@ -169,7 +190,50 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{FailureCode, Outcome};
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    use serde::Serialize;
+    use serde_json::Value;
+
+    use super::{Content, FailureCode, Outcome, Report, SHARED_FIELDS, Usage};
+
+    #[derive(Serialize)]
+    struct Probe(BTreeMap<&'static str, &'static str>);
+
+    impl Content for Probe {
+        const NAME: &'static str = "probe";
+        const VERSION: u32 = 1;
+    }
+
+    impl fmt::Display for Probe {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Ok(())
+        }
+    }
+
+    // @mara verifies ADR-RESULT-OUTCOME
+    // @mara verifies REQ-JSON
+    #[test]
+    fn content_cannot_repeat_a_shared_field() {
+        let report = |field| Report::success(Probe(BTreeMap::from([(field, "error")])));
+        for field in SHARED_FIELDS {
+            let error = serde_json::to_string(&report(field)).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
+        let result = serde_json::to_value(report("own")).unwrap();
+        assert_eq!(result["outcome"], "success");
+        assert_eq!(result["own"], "error");
+
+        // A failure without content has every shared field and no other.
+        let failed = Usage::invalid(String::new(), String::new());
+        let Value::Object(fields) = serde_json::to_value(failed).unwrap() else {
+            panic!("a report is an object");
+        };
+        let mut shared = SHARED_FIELDS;
+        shared.sort_unstable();
+        assert!(fields.keys().eq(shared), "{fields:?}");
+    }
 
     // @mara verifies ADR-RESULT-OUTCOME
     // @mara verifies REQ-EXIT-STATUS
