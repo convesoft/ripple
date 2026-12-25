@@ -43,9 +43,10 @@ impl Checkout {
         let head = match git(&base.root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
             Ok(id) => Revision::new(String::from_utf8_lossy(&id).trim()),
             // Before the first commit, Git names the branch but no revision. In a damaged
-            // repository it cannot name the branch, or names a revision that it cannot read.
+            // repository it names no branch, or names a revision that it cannot read.
             Err(_)
-                if git(&base.root, &["symbolic-ref", "HEAD"]).is_ok()
+                if git(&base.root, &["symbolic-ref", "HEAD"])
+                    .is_ok_and(|name| name.starts_with(b"refs/heads/"))
                     && git(&base.root, &["rev-parse", "--verify", "HEAD"]).is_err() =>
             {
                 None

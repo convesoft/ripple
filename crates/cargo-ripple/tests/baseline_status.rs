@@ -1356,7 +1356,7 @@ fn a_setting_counts_unless_it_is_excluded() {
             []
         }
     };
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 7] = [
         ("[env]\nUNDECLARED = 'hush'\n", &["cargo-configuration"]),
         (
             "[unstable]\npanic-abort-tests = true\n",
@@ -1365,11 +1365,15 @@ fn a_setting_counts_unless_it_is_excluded() {
         ("[from-the-future]\nkey = 1\n", &["cargo-configuration"]),
         // An alias can stand for the command of a plugin such as nextest.
         ("[alias]\nx = 'build'\n", &["cargo-configuration"]),
-        // The lockfile fixes the content of each crate, whatever mirror serves it.
+        // A replaced source can hold another revision of a Git dependency, which has no checksum.
         (
-            "[registries.own]\nindex = 'https://example.com/index'\ntoken = 'hush'\n\
-             [source.crates-io]\nreplace-with = 'mirror'\n\
+            "[source.crates-io]\nreplace-with = 'mirror'\n\
              [source.mirror]\nregistry = 'sparse+https://example.com/'\n",
+            &["cargo-configuration"],
+        ),
+        // The lockfile fixes the content of each registry crate, whatever address serves it.
+        (
+            "[registries.own]\nindex = 'https://example.com/index'\ntoken = 'hush'\n",
             &[],
         ),
         (
@@ -1650,6 +1654,7 @@ fn a_value_that_ripple_does_not_know_is_digested_under_its_name() {
     );
     let variables = [
         ("RUSTC_PRIVATE_TOKEN", "toolchain"),
+        ("RUSTC_PRIVATE_LINKER", "toolchain"),
         ("CARGO_PROFILE_TEST_TOKEN", "cargo-profile"),
         ("CARGO_PRIVATE_RUSTFLAGS", "cargo-configuration"),
     ];
@@ -1768,6 +1773,12 @@ fn a_damaged_repository_is_an_error_and_one_without_a_commit_is_not() {
     project.error(&[]);
 
     fs::write(&branch, format!("{head}\n")).unwrap();
+    // Only a branch can lack its first commit.
+    let symbolic = root.join(".git/HEAD");
+    let named = fs::read(&symbolic).unwrap();
+    fs::write(&symbolic, "ref: refs/tags/no-tag\n").unwrap();
+    project.error(&[]);
+    fs::write(&symbolic, named).unwrap();
     git(&root, &["checkout", "-q", "--orphan", "new"]);
     let report = project.status(&root, &[]);
     assert_eq!(report["state"], "usable", "{report}");

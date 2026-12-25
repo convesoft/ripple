@@ -12,7 +12,7 @@ use crate::nextest::{Nextest, origin_base};
 
 /// Settings that change neither what a test compiles nor how it runs. An entry also covers the
 /// settings below it and their variables.
-const WITHOUT_EFFECT: [&str; 15] = [
+const WITHOUT_EFFECT: [&str; 14] = [
     // When Cargo removes old downloads.
     "cache",
     // Defaults of `cargo new`.
@@ -26,11 +26,10 @@ const WITHOUT_EFFECT: [&str; 15] = [
     "net",
     // Where `cargo install` puts programs.
     "install",
-    // Where registry and vendored crates come from, and credentials. The checksums in the lockfile
-    // fix their content, whatever mirror serves them.
+    // Where registry crates come from, and credentials. The checksums in the lockfile fix their
+    // content. `source` counts, since it can replace a Git dependency, which has no checksum.
     "registries",
     "registry",
-    "source",
     // What Cargo prints.
     "term",
     // How many compilers run at once.

@@ -145,8 +145,8 @@ impl Request<'_> {
                     | "build.rustc"
                     | "build.rustc-wrapper"
                     | "build.rustc-workspace-wrapper"
-            ) || name.ends_with("_LINKER")
-                || name.ends_with(".linker")
+            ) || name.starts_with("CARGO_TARGET_") && name.ends_with("_LINKER")
+                || is_target_field(name, "linker")
         });
         // Cargo decides how the compiler is called, and a setting can name another Cargo.
         let mut cargo = self.nextest.cargo();

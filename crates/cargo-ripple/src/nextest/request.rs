@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -210,13 +211,16 @@ pub(crate) fn message(command: &Command, output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
 }
 
-/// Open a regular file. Opening a pipe would wait for a writer.
+/// Open a regular file. Opening a pipe would wait for a writer, so this never waits, and it
+/// checks the file that it opened, which can differ from the one that had the name before.
 pub(crate) fn open_file(path: &Path) -> io::Result<File> {
-    if !fs::metadata(path)?.is_file() {
+    let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+    let file = File::options().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
         let error = "it is not a regular file";
         return Err(io::Error::new(ErrorKind::InvalidInput, error));
     }
-    File::open(path)
+    Ok(file)
 }
 
 /// Read a TOML file. The error names it.
