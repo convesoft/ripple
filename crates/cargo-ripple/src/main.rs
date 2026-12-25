@@ -70,7 +70,8 @@ enum Command {
         /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
         #[arg(long, value_name = "PATH")]
         baseline: Option<PathBuf>,
-        /// Build the instrumented programs in this directory, such as `<PATH>/debug/<program>`
+        /// Build the instrumented programs in this directory, such as `<PATH>/debug/<program>`. It
+        /// must belong to this checkout alone, outside the checkout or below its target directory
         /// [default: a directory below target/ripple whose name can change]
         #[arg(long, value_name = "PATH")]
         build_dir: Option<PathBuf>,

@@ -9,7 +9,7 @@ pub mod wrapper;
 use std::path::PathBuf;
 
 pub use config::{BuildConfig, BuildOptions};
-pub(crate) use directory::usable;
+pub(crate) use directory::{Request, claim, require_usual_place};
 pub use output::BuildOutput;
 
 use crate::PackageName;

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::unix::fs::symlink;
@@ -11,6 +10,7 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use super::directory::{mark_cache, mark_usual};
 use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan, is_under};
 use crate::PackageName;
 use crate::nextest::{Nextest, joined, origin_base, run};
@@ -27,7 +27,8 @@ pub struct BuildOptions {
     pub global_args: Vec<OsString>,
     /// The `cargo-ripple` executable, which also serves as the compiler wrapper.
     pub ripple: PathBuf,
-    /// Cargo's target directory for this build. `None` leaves the choice to Ripple.
+    /// Cargo's target directory for this build, which must exist. `None` leaves the choice to
+    /// Ripple.
     pub build_dir: Option<PathBuf>,
 }
 
@@ -39,8 +40,6 @@ pub struct BuildConfig {
     pub(super) root: PathBuf,
     /// Where Cargo puts the final artifacts.
     target: PathBuf,
-    /// Keeps other collections out of a directory that the caller chose.
-    _lock: Option<File>,
     pub(super) plan: Plan,
     /// By Cargo package ID.
     pub(super) packages: HashMap<String, Package>,
@@ -100,9 +99,6 @@ impl BuildConfig {
     /// Each distinct plan gets its own directory. Cargo cannot see a change in the wrapper's
     /// choices and would otherwise reuse crates built under the previous plan. It would also reuse
     /// those of another checkout if its files are older.
-    ///
-    /// The error has the kind [`io::ErrorKind::WouldBlock`] if another collection uses the directory
-    /// that the caller chose.
     // @mara implements REQ-INSTRUMENTATION
     // @mara implements ADR-BUILD-DIRECTORY
     pub fn prepare(mut options: BuildOptions) -> io::Result<Self> {
@@ -127,14 +123,13 @@ impl BuildConfig {
         content.hash(&mut hasher);
         create_target(&metadata.target_directory)?;
         let chosen = options.build_dir.clone();
-        if let Some(directory) = &chosen {
-            create_target(directory)?;
-        }
         let own = chosen.as_ref().unwrap_or(&metadata.target_directory);
-        let own = own.join("ripple");
-        let lock = chosen.as_ref().map(|_| lock(&own)).transpose()?;
-        let root = own.join(format!("build-{:016x}", hasher.finish()));
+        let name = format!("build-{:016x}", hasher.finish());
+        let root = own.join("ripple").join(name);
         install(&root, &content, &options.ripple)?;
+        if chosen.is_none() {
+            mark_usual(&root, &plan.workspace_root).map_err(io::Error::other)?;
+        }
 
         Ok(Self {
             packages: metadata
@@ -156,7 +151,6 @@ impl BuildConfig {
             .into_iter()
             .flatten()
             .collect(),
-            _lock: lock,
             options,
             root,
             plan,
@@ -370,32 +364,19 @@ fn path_setting(name: &str, path: &Path) -> String {
     format!("{name}={}", serde_json::Value::from(path.to_string_lossy()))
 }
 
-/// Cargo marks a target directory as a cache only if it creates the directory itself. The mark tells
-/// backup tools, and a later request that uses another target directory, to leave this one out.
+/// Cargo marks a target directory as a cache only if it creates the directory itself.
 fn create_target(directory: &Path) -> io::Result<()> {
     if directory.exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(directory)?;
-    std::fs::write(
-        directory.join("CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55\n\
-         # This file is a cache directory tag created by cargo-ripple.\n\
-         # For information about cache directory tags see https://bford.info/cachedir/\n",
-    )
-}
-
-/// Take the directory for this process, or fail at once. Two checkouts would otherwise replace each
-/// other's programs while their tests run.
-fn lock(directory: &Path) -> io::Result<File> {
-    std::fs::create_dir_all(directory)?;
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(directory.join("lock"))?;
-    file.try_lock()?;
-    Ok(file)
+    if let Some(parent) = directory.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(directory) {
+        // Another process was faster.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        created => created.and_then(|()| mark_cache(directory).map(drop)),
+    }
 }
 
 fn install(root: &Path, plan: &[u8], ripple: &Path) -> io::Result<()> {

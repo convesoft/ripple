@@ -540,7 +540,7 @@ impl Request<'_> {
     // @mara implements ADR-DECLARED-INPUTS
     fn runtime(&self, name: &str) -> Result<Value, ContextError> {
         if name.contains('/') {
-            return file(&self.root.join(name));
+            return self.runtime_file(&self.root.join(name));
         }
         let given = self.program_on(&self.nextest.variable("PATH").unwrap_or_default(), name)?;
         let Some((path, entry)) = self.settings.variable("PATH") else {
@@ -550,6 +550,32 @@ impl Request<'_> {
         let other = self.program_on(path.as_ref(), name)?;
         let values = [given, other].map(|value| value.to_string());
         Ok(digest_of(json!([values, entry.get(1)])))
+    }
+
+    /// The content of a declared file. A program looks for one in the target directory by its place
+    /// beside itself, and finds another one in a chosen build directory. If the two differ, the value
+    /// names both, so it equals none that a request without that directory gives.
+    // @mara implements ADR-BUILD-DIRECTORY
+    fn runtime_file(&self, path: &Path) -> Result<Value, ContextError> {
+        let ordinary = file(path)?;
+        let Some(chosen) = &self.workspace.build_dir else {
+            return Ok(ordinary);
+        };
+        if place_below(path, chosen).is_some() {
+            return Ok(ordinary);
+        }
+        for target in &self.workspace.ordinary_directories {
+            let Some(place) = place_below(path, target) else {
+                continue;
+            };
+            let other = file(&chosen.join(place))?;
+            if other != ordinary {
+                return Ok(Value::Text(format!(
+                    "{ordinary} in the target directory and {other} in the build directory"
+                )));
+            }
+        }
+        Ok(ordinary)
     }
 
     /// The content of the program that the system would start from this search path. A test runs in
@@ -671,6 +697,21 @@ fn below(root: &Path, path: &Path) -> BTreeSet<SourcePath> {
     let names = [given, real(path)];
     let names = names.iter().filter_map(|path| path.strip_prefix(root).ok());
     names.filter_map(SourcePath::new).collect()
+}
+
+/// The way from `directory` to a path that leads through it.
+fn place_below(path: &Path, directory: &Path) -> Option<PathBuf> {
+    let directory = real(directory);
+    let above = path
+        .ancestors()
+        .skip(1)
+        .find(|above| real(above) == directory)?;
+    let place = path.strip_prefix(above).ok()?;
+    // A `..` can lead out again, and a link before it anywhere.
+    match place.components().any(|part| part == Component::ParentDir) {
+        true => real(path).strip_prefix(&directory).ok().map(Path::to_owned),
+        false => Some(place.into()),
+    }
 }
 
 /// The canonical path, also of a file or directory that does not exist.

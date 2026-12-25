@@ -55,8 +55,9 @@ export interface CollectOptions extends RunOptions {
   /** `full` replaces the baseline. `diff` refreshes the tests that the changes affect. */
   readonly mode: "full" | "diff";
   /**
-   * Where the instrumented programs go, such as `<buildDir>/debug/<program>`. The default is a
-   * directory whose name can change.
+   * Where the instrumented programs go, such as `<buildDir>/debug/<program>`. The directory belongs
+   * to this checkout alone, and lies outside the checkout or below its target directory. The default
+   * is a directory whose name can change.
    */
   readonly buildDir?: string;
 }

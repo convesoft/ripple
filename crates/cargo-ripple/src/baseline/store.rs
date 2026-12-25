@@ -298,10 +298,11 @@ pub(crate) fn displaced_by(directory: &Path, path: &Path) -> Result<Option<PathB
     Ok(None)
 }
 
-/// The baseline or the file that belongs to it that lies below `directory`, which has no link in it.
-pub(crate) fn held_by(directory: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
+/// The baseline or the file that belongs to it that lies below `directory`, or whose place the
+/// directory or one above it would take. `directory` has no link in it.
+pub(crate) fn overlapping(directory: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
     let mut own = own_files(path)?.into_iter();
-    Ok(own.find(|own| own.starts_with(directory)))
+    Ok(own.find(|own| own.starts_with(directory) || directory.starts_with(own)))
 }
 
 /// Where the baseline at `path` and the files that belong to it are, or would be.

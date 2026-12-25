@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
@@ -154,14 +154,18 @@ test("agrees with the CLI after a collection", async () => {
 // @mara verifies REQ-BUILD-DIRECTORY
 test("collects in the build directory of the caller", async () => {
   // It starts with a hyphen, but it is no option.
-  const buildDir = "-build";
-  const file = path.join(workspace.directory, buildDir, "tool-1.0/tool");
+  const buildDir = "-build/../target/-build";
+  const directory = path.join(workspace.directory, "target/-build");
+  const start = path.join(workspace.directory, "-build");
+  mkdirSync(start);
+  const file = path.join(directory, "tool-1.0/tool");
   write(path.dirname(file), { tool: "of the caller" });
   const collected = await ripple.collect({ ...options, mode: "full", buildDir });
   same(collected, cli("collect", "--full", "--json", `--build-dir=${buildDir}`), 0);
   assert.equal(readFileSync(file, "utf8"), "of the caller");
-  assert(readdirSync(path.join(workspace.directory, buildDir)).includes("debug"));
-  rmSync(path.join(workspace.directory, buildDir), { recursive: true });
+  assert(readdirSync(directory).includes("debug"));
+  rmSync(directory, { recursive: true });
+  rmSync(start, { recursive: true });
 
   const refused = await ripple.collect({ ...options, mode: "diff", buildDir: "target" });
   same(refused, cli("collect", "--diff", "--json", "--build-dir=target"), 2);

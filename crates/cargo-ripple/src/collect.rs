@@ -13,7 +13,7 @@ use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
-use crate::build::{BuildConfig, BuildOptions, usable};
+use crate::build::{BuildConfig, BuildOptions, Request, claim, require_usual_place};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
@@ -381,42 +381,39 @@ pub fn collect(
         let stop = Stop::NoBaseline(file.clone());
         return failed(stop, Some(&file), state, fallback);
     }
-    let build_dir = build_dir.map(|path| nextest.working_directory.join(path));
-    let build_dir = build_dir.map(|path| usable(&path, &workspace, &file));
-    let build_dir = match build_dir.transpose() {
-        Ok(build_dir) => build_dir,
-        Err(reason) => return failed(Stop::BuildDir(reason), Some(&file), state, fallback),
-    };
-    // @mara implements ADR-BUILD-DIRECTORY
-    workspace.output_directories.extend(build_dir.clone());
-    let place = Destination {
-        file: &file,
-        build_dir,
-    };
+    workspace.build_dir = build_dir.map(|path| nextest.working_directory.join(path));
     let previous = previous.as_ref();
-    match replace(nextest, &workspace, place, previous, mode, &mut fallback) {
+    match replace(nextest, &workspace, &file, previous, mode, &mut fallback) {
         Ok(result) => Report::success(Collected {
             baseline: file.display().to_string(),
             fallback,
             result,
         }),
-        Err(stop) => failed(stop, Some(&file), state, fallback),
+        Err(stop) => {
+            let state = state_now(&file, previous);
+            failed(stop, Some(&file), state, fallback)
+        }
     }
 }
 
-/// Where a collection writes.
-struct Destination<'a> {
-    /// The baseline.
-    file: &'a Path,
-    /// The checked directory that the caller chose for the instrumented build.
-    build_dir: Option<PathBuf>,
+/// What a failed collection can say about the previous baseline. A build script or a test can write
+/// anywhere, so only the file itself shows it.
+// @mara implements ADR-COLLECT-REPORT
+fn state_now(file: &Path, previous: Option<&Baseline>) -> PreviousBaseline {
+    match (load(file), previous) {
+        (Ok(None), _) => PreviousBaseline::Absent,
+        (Ok(Some(now)), Some(previous)) if now.identity() == previous.identity() => {
+            PreviousBaseline::Intact
+        }
+        _ => PreviousBaseline::Unverified,
+    }
 }
 
 /// `fallback` receives why a refresh needs the full suite, even if the collection fails later.
 fn replace(
     nextest: &Nextest,
     workspace: &Workspace,
-    Destination { file, build_dir }: Destination<'_>,
+    file: &Path,
     previous: Option<&Baseline>,
     mode: Mode,
     fallback: &mut Fallback,
@@ -462,6 +459,19 @@ fn replace(
     // The run checks this again, since the build can change it. This spares the user the wait.
     report.require_apart(file).map_err(Stop::of_run)?;
     report.require_regular().map_err(Stop::of_run)?;
+    // Nothing was written until here. The directory belongs to this collection until it ends.
+    let request = Request {
+        nextest,
+        workspace,
+        root: &base.root,
+        baseline: file,
+    };
+    let chosen = workspace.build_dir.as_deref();
+    let claimed = chosen.map(|path| claim(path, &request)).transpose();
+    let claimed = claimed.map_err(Stop::BuildDir)?;
+    if claimed.is_none() {
+        require_usual_place(workspace).map_err(Stop::BuildDir)?;
+    }
     let lockfile = base.workspace.join("Cargo.lock");
     let had_lockfile = base.root.join(&lockfile).exists();
     // Cargo resolves the dependencies here and writes a missing lockfile. Everything below
@@ -473,15 +483,9 @@ fn replace(
         manifest_path: manifest_path.map(PathBuf::from),
         global_args: parts.global,
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
-        build_dir: build_dir.clone(),
+        build_dir: claimed.as_ref().map(|claimed| claimed.path.clone()),
     });
-    let config = config.map_err(|error| match (&build_dir, error.kind()) {
-        (Some(directory), io::ErrorKind::WouldBlock) => Stop::BuildDir(format!(
-            "another collection is using {}",
-            directory.display()
-        )),
-        _ => Stop::Setup(error),
-    })?;
+    let config = config.map_err(Stop::Setup)?;
     let capture = |known| {
         let root = &workspace.root;
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
@@ -502,7 +506,14 @@ fn replace(
     };
     let mut output = None;
     let mut list = || {
-        output = Some(config.build(&parts.build).map_err(Stop::Build)?);
+        let built = output.insert(config.build(&parts.build).map_err(Stop::Build)?);
+        // The build can have replaced the baseline or led its outputs elsewhere. Stop before a test
+        // runs.
+        // @mara implements ADR-BUILD-DIRECTORY
+        require_unchanged(file, previous).map_err(Stop::Store)?;
+        if let Some(claimed) = &claimed {
+            claimed.require_inside(built).map_err(Stop::BuildDir)?;
+        }
         let suite = config.nextest(&parts.suite, &parts.filters);
         let suite = suite.discover_beside(Some(Protected {
             baseline: file.into(),
@@ -643,6 +654,20 @@ fn replace(
     })
 }
 
+/// Fail if the file no longer holds the baseline that the collection started from.
+fn require_unchanged(file: &Path, previous: Option<&Baseline>) -> Result<(), StoreError> {
+    let identity = |baseline: &Baseline| baseline.identity();
+    let (started_from, current) = (previous.map(identity), load(file)?.as_ref().map(identity));
+    match current == started_from {
+        true => Ok(()),
+        false => Err(StoreError::Stale {
+            path: file.into(),
+            started_from,
+            current,
+        }),
+    }
+}
+
 fn text(path: &SourcePath) -> String {
     path.as_path().display().to_string()
 }
@@ -744,9 +769,9 @@ impl Stop {
             ),
             Self::BuildDir(reason) => (
                 Cause::UnusableBuildDir,
-                format!("cannot put the instrumented build into the chosen directory: {reason}"),
-                "Name a directory of its own with `--build-dir`, such as `target/coverage`, then \
-                 collect again",
+                format!("the instrumented build cannot use its directory: {reason}"),
+                "Name a new directory for this checkout alone with `--build-dir`, such as \
+                 `target/coverage`, or empty the named one, then collect again",
             ),
             Self::Setup(error) => (
                 Cause::SetupFailed,

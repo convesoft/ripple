@@ -40,3 +40,22 @@ Ruled out:
 - The directory as a context input. No baseline would ever fit a selection.
 
 A check with plain Cargo confirmed the first point: with a shared target directory, the second of two checkouts ran the program of the first.
+
+## Redesign after the review
+
+The first version treated the directory as a shared place and listed dangerous values. A review found eight defects, most of them values or states that the list missed. The directory is now dedicated to one checkout, and Ripple proves that before Cargo runs. This replaces what the summary above says about sharing, the lock, and undeclared context.
+
+- The mark `.ripple-build-dir` names the owner and serves as the lock. Ripple accepts a directory only if it is missing, has the mark of this checkout, or has no mark and no build output. The usual directory gets a mark too.
+- The directory lies outside the checkout or below the ordinary target directory.
+- The path is resolved as the system does it. A link that leads to nothing and a `..` after a missing directory are refused.
+- Links in place of output directories are refused. After the build and before the tests, Ripple checks the baseline and the place of the outputs.
+- A declared file that differs between the two directories makes the baseline unusable for later requests.
+- A failed collection reads the baseline again and never calls a changed one intact.
+
+ADR-BUILD-DIRECTORY holds the complete rule and the limits.
+
+Proof: `tests/build_directory.rs` holds a test for each finding. They failed at 15245bc and pass now. The reproduction above also passes in the layout of Mara, with links to one Soufflé and one addon.
+
+Dropped: two checkouts, or a collection and an ordinary build, can no longer use one directory in turn.
+
+Also ruled out: recording only the declared file of the chosen directory. A test can read the ordinary file by its path, and its coverage would then be reused for another content.

@@ -41,8 +41,12 @@ pub struct Workspace {
     ///
     /// [`WorkspaceSnapshot`]: crate::items::workspace::WorkspaceSnapshot
     pub output_directories: Vec<PathBuf>,
+    /// The target directory that Cargo reports.
+    pub(crate) target_directory: PathBuf,
     /// Every directory that ordinary builds of the request write to, even one that holds sources.
     pub(crate) ordinary_directories: Vec<PathBuf>,
+    /// The directory that the caller chose for the instrumented programs. Only a collection has one.
+    pub(crate) build_dir: Option<PathBuf>,
     pub configuration: Configuration,
 }
 
@@ -109,6 +113,8 @@ impl Workspace {
         Ok(Self {
             output_directories: metadata.output_directories(nextest)?,
             ordinary_directories: metadata.ordinary_directories(nextest),
+            target_directory: metadata.target_directory.clone(),
+            build_dir: None,
             default_members: default_members
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
