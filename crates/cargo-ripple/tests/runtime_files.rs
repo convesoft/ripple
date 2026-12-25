@@ -794,6 +794,16 @@ fn a_built_path_that_ripple_cannot_link_is_refused() {
         let fields = format!("built = [{outside:?}]");
         refused(&fields, &["ripple.built`", outside, place, "`runtime`"]);
     }
+    // The system resolves `..` only behind a directory that exists.
+    for up in ["target/kit/../libaddon.so", "target/../target/libaddon.so"] {
+        let fields = format!("built = [{up:?}]");
+        for directory in ["target/kit", "target"] {
+            fs::create_dir_all(root.join("target/kit")).unwrap();
+            refused(&fields, &["ripple.built`", up, "`runtime`"]);
+            fs::remove_dir_all(root.join(directory)).unwrap();
+            refused(&fields, &["ripple.built`", up, "`runtime`"]);
+        }
+    }
 
     let refused = |built: &str, part: &str| {
         project.configure(&format!("built = [{built:?}]"));

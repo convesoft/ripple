@@ -1,11 +1,12 @@
 ---
 title: Keep a baseline usable when a declared runtime file is rebuilt
-status: in-progress
+status: done
 type: bug
 priority: critical
 parent: rpl-9ybw0t
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-25T22:21:08Z
+closed_at: 2026-12-25T23:06:59Z
 ---
 
 Mara must declare its Node addon, `target/debug/libmara_node.so`, under `runtime`, so that a collection links it beside the instrumented `mara` ([ADR-RUNTIME-LINKS](../docs/collection.mara.md)). The declaration also makes the digest of the addon a context input ([ADR-CONTEXT-INPUTS](../docs/baseline.mara.md)). The addon is built from the crates of the workspace, so its digest changes with the code under test. Every rebuild then makes the baseline `incompatible`, and the full suite runs. This blocks a rollout in Mara.
@@ -35,7 +36,7 @@ Alternative: treat a changed `runtime` file as a changed path, and let a rule na
 - [x] Decide how a project declares a file that the workspace builds.
 - [x] Record the contract in Mara, then link such a file without a context input.
 - [x] Test an edit with a rebuilt file, a rebuilt file without an edit, and a missing file.
-- [ ] Repeat the first four rows of the table in Mara.
+- [x] Repeat the first four rows of the table in Mara.
 
 ## Summary of Changes
 
@@ -54,4 +55,35 @@ Ruled out:
 - Checking the paths while finding the context. `status` and `select` would then accept a wrong path until a baseline exists.
 - Following links to the place of a `built` file, as for `runtime`. The answer would depend on what exists in the target directory, so a fresh worktree could refuse a path that the collection accepted.
 
-Open: the table must be repeated in Mara after the merge. The lead arranges that, so the issue stays in progress.
+### Validation of `..`
+
+`built = ["target/debug/../file"]` was accepted while `target/debug` existed and refused while it did not. The check started at the innermost directory that resolved to the target directory, which was `target/debug/..`. It now starts at the outermost one, so a `..` below the target directory is refused in both states. `runtime` resolves as before.
+
+Proof: `a_built_path_that_ripple_cannot_link_is_refused` covers `target/kit/../libaddon.so` and `target/../target/libaddon.so` with and without the directories. It failed before the change. `pnpm run checks` passes.
+
+Ruled out: changing `place_below`, because `runtime` uses it too and may go up again.
+
+## Evidence of 2026-12-26, with `built`
+
+Measured with a stripped release build of 9efca0a plus the change of the validation, packed with `pack.mjs` and installed from the tarballs. The consumer was a disposable copy of Mara at 10968159 on x86-64, with `NEXTEST_PROFILE=ci-affected`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, and `NEXTEST_TEST_THREADS=48`. The configuration was `runtime = ["target/souffle-2.5/souffle"]`, `built = ["target/debug/libmara_node.so"]`, `environment = ["TMPDIR"]`, both rules of Mara, and a `none()` rule for `.zban/**`, `.github/**`, and `*.md`.
+
+`select` is `cargo ripple select --json -- --workspace --locked`, and `status` and `collect --full` took the same arguments. The addon was built with `nx build mara-node`.
+
+| State | Command | Result |
+| --- | --- | --- |
+| Addon built before the collection | `collect --full` | 1,007 of 1,007 tests passed, 6 stored with a gap |
+| Unchanged tree | `select` | 6 tests, all by `coverage-gap` |
+| One line added to `schema_list` in `cli/read.rs`, addon from the collection | `select` | 83 tests, 10 of them `mara::hosts` |
+| The same edit, then the addon rebuilt with another digest | `status`, `select` | `usable`, the same 83 tests |
+| The edit reverted, rebuilt addon left in place | `status`, `select` | `usable`, the 6 tests with a gap |
+| No addon, a new Git worktree with the copied baseline and Soufflé | `status` | `usable` |
+| The same edit in that worktree | `select` | the same 83 tests |
+| Same commit, addon built in a second clone and copied in, another digest | `status`, `select` | `usable`, the 6 tests with a gap |
+| A comment added to `packages/mara-browser/output-limit.js` | `select` | 16 tests: the 10 of `mara::hosts` and the 6 with a gap |
+| A comment added to `crates/mara-node/src/lib.rs` | `select` | the same 16 tests |
+
+"The same" compares the tests by binary and name. The rule adds nothing after the rebuild, because it already selects `mara::hosts` for the edit to `cli/read.rs`. No row gave `full-suite` or an incompatible baseline.
+
+The second clone also got the copied baseline and kept its own addon. `status` was `usable` there.
+
+Not measured: ARM64, Mara's default profile, and Mara's workflow files. The selected tests were not run after the addon was rebuilt.

@@ -332,8 +332,14 @@ impl Configuration {
             .map(|(_, path)| place(&path))
             .collect();
         for (name, path) in self.built_paths(&base.root) {
-            let is_below = |target: &PathBuf| place_below(target, &path).is_some();
-            if !targets.iter().any(is_below) {
+            // Start at the outermost directory. A `..` below it could lead back to a target
+            // directory, but only while the directory before the `..` exists.
+            let above = path.ancestors().skip(1);
+            let start = above.filter(|above| targets.contains(&real(above))).last();
+            let below = start.and_then(|start| path.strip_prefix(start).ok());
+            let goes_up =
+                |below: &Path| below.components().any(|part| part == Component::ParentDir);
+            if below.is_none_or(goes_up) {
                 let targets: Vec<_> = targets
                     .iter()
                     .map(|target| target.display().to_string())
