@@ -177,6 +177,76 @@ fn an_edit_behind_a_shared_identity_is_ambiguous() {
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
 #[test]
+fn definitions_that_trade_conditional_owners_are_not_unchanged() {
+    let owners = [
+        "#[cfg(unix)] impl S { fn f() { 1 } }\n#[cfg(windows)] impl S { fn f() { 2 } }\n",
+        "#[cfg(unix)] mod m { impl S { fn f() { 1 } } }\n#[cfg(windows)] mod m { impl S { fn f() { 2 } } }\n",
+        "mod m { #![cfg(unix)] mod n { fn f() { 1 } } }\nmod m { #![cfg(windows)] mod n { fn f() { 2 } } }\n",
+        "#[cfg(unix)] trait T { fn f() { 1 } }\n#[cfg(windows)] trait T { fn f() { 2 } }\n",
+        "impl T for S<u8> where A: B { fn f() { 1 } }\nimpl T for S<u8> where A: C { fn f() { 2 } }\n",
+    ];
+    for (before, name) in owners.into_iter().zip([
+        "<S>::f",
+        "m::<S>::f",
+        "m::n::f",
+        "<trait T>::f",
+        "<T for S < u8 >>::f",
+    ]) {
+        let swapped = before.replace('1', "3").replace('2', "1").replace('3', "2");
+        let expected = SourceChanges {
+            ambiguous: ids(&[name]),
+            ..Default::default()
+        };
+        assert_eq!(diff(before, &swapped), expected, "{before}");
+        assert!(diff(before, &format!("// A comment.\n{before}")).is_empty());
+    }
+
+    // A lone definition can move between owners that both stay in the file.
+    let before = "#[cfg(unix)] impl S { fn f() {} }\n#[cfg(windows)] impl S { }\n";
+    let after = "#[cfg(unix)] impl S { }\n#[cfg(windows)] impl S { fn f() {} }\n";
+    assert_eq!(diff(before, after).changed, ids(&["<S>::f"]));
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_function_that_unchanged_code_can_newly_resolve_to_is_uncertain() {
+    // `S.f()` calls `T::f` until the inherent method also takes `&self` and is visible.
+    let method = "impl T for S { fn f(&self) {} }\nimpl S { pub fn f(&self, n: u8) { 1 } }\n";
+    for hidden in [
+        "pub fn f(&mut self, n: u8)",
+        "pub fn f(self: &mut Self, n: u8)",
+        "pub fn f(n: u8)",
+        "fn f(&self, n: u8)",
+        "#[cfg(windows)] pub fn f(&self, n: u8)",
+    ] {
+        let before = method.replace("pub fn f(&self, n: u8)", hidden);
+        let expected = SourceChanges {
+            changed: ids(&["<S>::f"]),
+            uncertain: [Uncertainty::Resolution(id("<S>::f"))].into(),
+            ..Default::default()
+        };
+        assert_eq!(diff(&before, method), expected, "{hidden}");
+    }
+    for same in ["n: u16", "mut n: u8"] {
+        let after = method.replace("n: u8", same);
+        assert_eq!(diff(method, &after), changed(&["<S>::f"]), "{same}");
+    }
+
+    // Swapped receivers change the method that each platform resolves.
+    let before =
+        "#[cfg(unix)] impl S { fn f(&self) {} }\n#[cfg(windows)] impl S { fn f(&mut self) {} }\n";
+    let after =
+        "#[cfg(unix)] impl S { fn f(&mut self) {} }\n#[cfg(windows)] impl S { fn f(&self) {} }\n";
+    let expected = SourceChanges {
+        ambiguous: ids(&["<S>::f"]),
+        uncertain: [Uncertainty::Resolution(id("<S>::f"))].into(),
+        ..Default::default()
+    };
+    assert_eq!(diff(before, after), expected);
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
 fn code_outside_functions_and_unparsed_files_are_uncertain() {
     let before = "mod a;\nmacro_rules! m { () => { 1 } }\nconst N: u8 = 1;\ntrait T { fn r(); }\nimpl T for u8 { fn r() {} }\nfn f() { m!() }\n";
     for (from, to) in [
@@ -238,6 +308,31 @@ fn a_line_shift_is_uncertain_only_where_code_can_observe_it() {
             "{text}"
         );
     }
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_qualified_position_macro_is_observed_at_the_start_of_its_path() {
+    let shifted = uncertain([Uncertainty::Position {
+        item: Some(id("f")),
+        evidence: PositionEvidence::Explicit,
+    }]);
+    for (before, after) in [
+        ("{ std::column!() }", "{std:: column!() }"),
+        ("{ ::std::column!() }", "{:: std::column!() }"),
+        ("{ return ::std::column!() }", "{ return::std ::column!() }"),
+        ("{ g(core::line!()) }", "{ g(\ncore::line!()) }"),
+    ] {
+        let function = |body| format!("fn f() -> u32 {body}");
+        assert_eq!(
+            diff(&function(before), &function(after)),
+            shifted,
+            "{after}"
+        );
+    }
+    let inside = "fn f() -> u32 { std::column!() }";
+    let spaced = "fn f() -> u32 { std:: column !() }";
+    assert!(diff(inside, spaced).is_empty());
 }
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
@@ -314,5 +409,6 @@ fn byte_spans_cover_the_exact_source_of_each_function() {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.id, id("<S>::b"));
         assert_eq!(source.functions_at(0..prefix.len()).count(), 0);
+        assert_eq!(source.functions_at(inner..inner).count(), 0);
     }
 }

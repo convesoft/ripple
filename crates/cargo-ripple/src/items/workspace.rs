@@ -227,6 +227,7 @@ fn walk(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     Ok(files)
 }
 
+/// `root` must be the canonical top level of a checkout.
 fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     let mut files = BTreeSet::new();
     let mut list = |arguments: &[&str], skip_caches: bool| {
@@ -247,7 +248,17 @@ fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
             }
             // Git lists a submodule or an embedded repository as one directory.
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => files.extend(walk(&path)?),
+                Ok(metadata) if metadata.is_dir() => {
+                    // Its own index names the ignored files that it tracks. `root` is canonical,
+                    // so a repository found at exactly `path` lies strictly below it. A link back
+                    // to a parent fails this test, which bounds the recursion.
+                    let nested = path.join(".git").exists() && git_root(&path)? == path;
+                    files.extend(if nested {
+                        git_files(&path)?
+                    } else {
+                        walk(&path)?
+                    });
+                }
                 _ => {
                     files.insert(path);
                 }
@@ -300,9 +311,12 @@ fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, SnapshotError> {
 fn is_cache(directory: &Path) -> bool {
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let mut start = [0; SIGNATURE.len()];
-    File::open(directory.join("CACHEDIR.TAG"))
-        .and_then(|mut file| file.read_exact(&mut start))
-        .is_ok_and(|()| start == SIGNATURE)
+    let marker = directory.join("CACHEDIR.TAG");
+    // The format requires a regular file. Opening a pipe would wait for a writer.
+    fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_file())
+        && File::open(marker)
+            .and_then(|mut file| file.read_exact(&mut start))
+            .is_ok_and(|()| start == SIGNATURE)
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> SnapshotError {

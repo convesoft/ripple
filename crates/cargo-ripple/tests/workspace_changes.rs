@@ -3,6 +3,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use cargo_ripple::items::workspace::{InputChange, SnapshotError, WorkspaceSnapshot};
 use cargo_ripple::items::{ItemId, SourcePath};
@@ -273,6 +276,114 @@ fn links_submodules_and_embedded_repositories_supply_their_files() {
             "  changed outside",
         ]
     );
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_nested_repository_supplies_the_ignored_files_that_it_tracks() {
+    let scratch = TempDir::new().unwrap();
+    let repository = |name: &str| {
+        let directory = scratch.path().join(name);
+        write(&directory, ".gitignore", "*.rs\n");
+        write(&directory, "tracked.rs", "fn tracked() { 1 }\n");
+        git(&directory, &["init", "-q"]);
+        git(&directory, &["add", "-f", "."]);
+        git(&directory, &["commit", "-qm", "base"]);
+        directory
+    };
+    let add = |parent: &Path, child: &Path, name: &str| {
+        let child = child.to_str().unwrap();
+        git(parent, &["submodule", "add", "-q", child, name]);
+        git(parent, &["commit", "-qm", "submodule"]);
+    };
+    let (inner, middle) = (repository("inner"), repository("middle"));
+    add(&middle, &inner, "inner");
+    let root = scratch.path().join("root");
+    populate(&root);
+    git(&root, &["init", "-q"]);
+    add(&root, &middle, "middle");
+    git(
+        &root,
+        &["submodule", "update", "-q", "--init", "--recursive"],
+    );
+    fs::rename(repository("embedded"), root.join("embedded")).unwrap();
+    write(&root, "middle/ignored.rs", "fn ignored() { 1 }\n");
+
+    let before = capture(&root);
+    let ignored = SourcePath::new("middle/ignored.rs").unwrap();
+    assert!(!before.inputs.contains_key(&ignored));
+    for directory in ["embedded", "middle", "middle/inner"] {
+        write(
+            &root,
+            &format!("{directory}/tracked.rs"),
+            "fn tracked() { 2 }\n",
+        );
+    }
+    let changes = before.changes_to(&capture(&root)).unwrap();
+    assert_eq!(
+        describe(&changes, ""),
+        [
+            "modified embedded/tracked.rs",
+            "  changed tracked",
+            "modified middle/inner/tracked.rs",
+            "  changed tracked",
+            "modified middle/tracked.rs",
+            "  changed tracked",
+        ]
+    );
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_submodule_path_that_leads_back_to_its_parent_ends() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().join("root");
+    populate(&root);
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", ".", ":!target"]);
+    git(&root, &["commit", "-qm", "base"]);
+    let commit = "0123456789012345678901234567890123456789";
+    let entry = format!("160000,{commit},loop/root");
+    git(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    symlink("..", root.join("loop")).unwrap();
+    // An empty `.git` makes Git report the enclosing repository.
+    let entry = format!("160000,{commit},hollow");
+    git(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+    fs::create_dir_all(root.join("hollow/.git")).unwrap();
+    write(&root, "hollow/lib.rs", "fn hollow() {}\n");
+
+    let snapshot = capture(&root);
+    for path in ["src/same.rs", "hollow/lib.rs"] {
+        assert!(
+            snapshot
+                .inputs
+                .contains_key(&SourcePath::new(path).unwrap()),
+            "{path}"
+        );
+    }
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_cache_marker_that_is_a_pipe_does_not_block() {
+    let scratch = TempDir::new().unwrap();
+    populate(scratch.path());
+    let marker = scratch.path().join("src/CACHEDIR.TAG");
+    let made = Command::new("mkfifo").arg(&marker).status().unwrap();
+    assert!(made.success());
+    for in_git in [false, true] {
+        if in_git {
+            git(scratch.path(), &["init", "-q"]);
+        }
+        let (send, receive) = mpsc::channel();
+        let root = scratch.path().to_path_buf();
+        thread::spawn(move || send.send(capture(&root)));
+        let snapshot = receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the capture must not wait for a writer");
+        let same = SourcePath::new("src/same.rs").unwrap();
+        assert!(snapshot.inputs.contains_key(&same));
+    }
 }
 
 // @mara verifies ADR-OPTIONAL-GIT

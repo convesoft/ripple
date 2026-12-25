@@ -1,15 +1,19 @@
 //! Normalized functions and methods of one Rust file.
 
 use std::collections::BTreeSet;
+use std::mem;
 use std::ops::Range;
 
 use proc_macro2::{Delimiter, Group, Ident, Spacing, TokenStream, TokenTree};
-use quote::ToTokens;
+use quote::{ToTokens, quote};
 use sha2::{Digest, Sha256};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
-use syn::{Attribute, Block, ImplItem, Item, Meta, Signature, Token, TraitItem};
+use syn::{
+    Attribute, Block, FnArg, ImplItem, Item, Meta, ReceiverKind, Signature, Token, TraitItem,
+    Visibility,
+};
 
 use super::{ItemHash, ItemId, SourceItem, SourcePath};
 
@@ -44,6 +48,12 @@ pub struct Function {
     /// How many macro definitions precede a function that invokes macros. Textual macro scope
     /// depends on source order, so moving the function past a definition can change its meaning.
     pub macro_scope: Option<usize>,
+    /// A digest of the enclosing module attributes and `impl` or `trait` headers. It tells apart
+    /// definitions that share an ID, such as methods of one type under opposite `cfg`s.
+    pub(super) context: ItemHash,
+    /// A digest of what decides whether a call can resolve to this function: its context,
+    /// visibility, receiver, and `cfg`s.
+    pub(super) resolution: ItemHash,
 }
 
 /// Why an edit to a function can affect code that never executes it.
@@ -79,15 +89,15 @@ impl RustSource {
         }
     }
 
-    /// The functions whose span intersects a byte range. An empty result means that the range
-    /// lies outside every known function, or that the file did not parse.
+    /// The functions whose span intersects a byte range. An empty result means that the range is
+    /// empty or lies outside every known function, or that the file did not parse.
     pub fn functions_at(&self, range: Range<usize>) -> impl Iterator<Item = &Function> {
         self.items
             .iter()
             .flat_map(|items| &items.functions)
             .filter(move |function| {
                 let span = function.item.byte_range();
-                span.start < range.end && range.start < span.end
+                !range.is_empty() && span.start < range.end && range.start < span.end
             })
     }
 }
@@ -105,13 +115,43 @@ fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
         functions: Vec::new(),
         macro_definitions: 0,
     };
-    extract.items(&mut file.items, "", false);
+    let root = Scope {
+        name: String::new(),
+        context: digest(Sha256::new()),
+        in_macro: false,
+    };
+    extract.items(&mut file.items, &root);
     let outside = Fingerprint::of(file.to_token_stream(), false);
     Ok(RustItems {
         functions: extract.functions,
         outside: outside.hash,
         outside_positions: outside.positions,
     })
+}
+
+/// The code around a function.
+struct Scope {
+    /// The prefix of a qualified name.
+    name: String,
+    context: ItemHash,
+    /// An attribute macro receives this code.
+    in_macro: bool,
+}
+
+impl Scope {
+    /// Enter a module, `impl`, or `trait`. The header excludes the items inside.
+    fn enter(&self, name: &str, attributes: &[Attribute], header: TokenStream) -> Self {
+        Self {
+            name: format!("{}{name}::", self.name),
+            context: within(&self.context, header),
+            in_macro: self.in_macro || attributes.iter().any(is_opaque),
+        }
+    }
+}
+
+fn within(context: &ItemHash, tokens: TokenStream) -> ItemHash {
+    let tokens = Fingerprint::of(tokens, false).hash;
+    digest(Sha256::new_with_prefix(context.as_bytes()).chain_update(tokens.as_bytes()))
 }
 
 /// Moves functions out of the syntax tree, leaving the code around them.
@@ -123,7 +163,7 @@ struct Extract<'a> {
 }
 
 impl Extract<'_> {
-    fn items(&mut self, items: &mut Vec<Item>, scope: &str, in_macro: bool) {
+    fn items(&mut self, items: &mut Vec<Item>, scope: &Scope) {
         items.retain_mut(|item| {
             match item {
                 Item::Fn(function) => {
@@ -131,10 +171,10 @@ impl Extract<'_> {
                     self.function(
                         scope,
                         &function.attrs,
+                        &function.vis,
                         &function.sig,
                         &function.block,
                         tokens,
-                        in_macro,
                     );
                     return false;
                 }
@@ -142,21 +182,23 @@ impl Extract<'_> {
                     if module.attrs.iter().any(|a| a.path().is_ident("macro_use")) {
                         self.macro_definitions += 1;
                     }
-                    let in_macro = in_macro || module.attrs.iter().any(is_opaque);
-                    let scope = format!("{scope}{}::", module.ident);
                     if let Some((_, items)) = &mut module.content {
-                        self.items(items, &scope, in_macro);
+                        let attributes = &module.attrs;
+                        let header = quote!(#(#attributes)*);
+                        let scope = scope.enter(&module.ident.to_string(), attributes, header);
+                        self.items(items, &scope);
                     }
                 }
                 Item::Impl(implementation) => {
-                    let in_macro = in_macro || implementation.attrs.iter().any(is_opaque);
+                    let items = mem::take(&mut implementation.items);
                     let target = implementation.self_ty.to_token_stream();
-                    let scope = match &implementation.trait_ {
-                        Some((path, _)) => {
-                            format!("{scope}<{} for {target}>::", path.to_token_stream())
-                        }
-                        None => format!("{scope}<{target}>::"),
+                    let name = match &implementation.trait_ {
+                        Some((path, _)) => format!("<{} for {target}>", path.to_token_stream()),
+                        None => format!("<{target}>"),
                     };
+                    let header = implementation.to_token_stream();
+                    let scope = scope.enter(&name, &implementation.attrs, header);
+                    implementation.items = items;
                     implementation.items.retain(|item| {
                         let ImplItem::Fn(method) = item else {
                             return true;
@@ -165,17 +207,20 @@ impl Extract<'_> {
                         self.function(
                             &scope,
                             &method.attrs,
+                            &method.vis,
                             &method.sig,
                             &method.block,
                             tokens,
-                            in_macro,
                         );
                         false
                     });
                 }
                 Item::Trait(definition) => {
-                    let in_macro = in_macro || definition.attrs.iter().any(is_opaque);
-                    let scope = format!("{scope}<trait {}>::", definition.ident);
+                    let items = mem::take(&mut definition.items);
+                    let name = format!("<trait {}>", definition.ident);
+                    let header = definition.to_token_stream();
+                    let scope = scope.enter(&name, &definition.attrs, header);
+                    definition.items = items;
                     definition.items.retain(|item| {
                         let TraitItem::Fn(method) = item else {
                             return true;
@@ -184,7 +229,15 @@ impl Extract<'_> {
                             return true;
                         };
                         let tokens = method.to_token_stream();
-                        self.function(&scope, &method.attrs, &method.sig, block, tokens, in_macro);
+                        let visibility = &Visibility::Inherited;
+                        self.function(
+                            &scope,
+                            &method.attrs,
+                            visibility,
+                            &method.sig,
+                            block,
+                            tokens,
+                        );
                         false
                     });
                 }
@@ -197,14 +250,14 @@ impl Extract<'_> {
 
     fn function(
         &mut self,
-        scope: &str,
+        scope: &Scope,
         attributes: &[Attribute],
+        visibility: &Visibility,
         signature: &Signature,
         block: &Block,
         tokens: TokenStream,
-        in_macro: bool,
     ) {
-        let in_macro = in_macro || attributes.iter().any(is_opaque);
+        let in_macro = scope.in_macro || attributes.iter().any(is_opaque);
         let mut reach = BTreeSet::new();
         if signature.constness.is_some()
             || attributes.iter().any(|attribute| {
@@ -228,7 +281,7 @@ impl Extract<'_> {
         let fingerprint = Fingerprint::of(tokens, in_macro);
         let id = ItemId {
             source: self.path.clone(),
-            qualified_name: format!("{scope}{}", signature.ident),
+            qualified_name: format!("{}{}", scope.name, signature.ident),
         };
         self.functions.push(Function {
             item: SourceItem::new(id, fingerprint.hash, span)
@@ -237,8 +290,36 @@ impl Extract<'_> {
             reach,
             positions: fingerprint.positions,
             macro_scope: fingerprint.invokes_macros.then_some(self.macro_definitions),
+            context: scope.context.clone(),
+            resolution: within(
+                &scope.context,
+                resolution(attributes, visibility, signature),
+            ),
         });
     }
+}
+
+/// The parts of a function that decide whether a path or method call can resolve to it. The
+/// `mut` in `mut self` is only a binding.
+fn resolution(
+    attributes: &[Attribute],
+    visibility: &Visibility,
+    signature: &Signature,
+) -> TokenStream {
+    let conditions = attributes.iter().filter(|attribute| {
+        attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
+    });
+    let receiver = match signature.inputs.first() {
+        Some(FnArg::Receiver(receiver)) => match &receiver.kind {
+            ReceiverKind::Reference(and, lifetime, mutability) => {
+                quote!(#and #lifetime #mutability self)
+            }
+            ReceiverKind::Typed(colon, kind) => quote!(self #colon #kind),
+            _ => quote!(self),
+        },
+        _ => TokenStream::new(),
+    };
+    quote!(#(#conditions)* #visibility #receiver)
 }
 
 fn byte_span(tokens: &TokenStream, offset: usize) -> Range<usize> {
@@ -357,7 +438,9 @@ impl TokenHasher {
                     if !template {
                         match invocation(ident, &tokens[index + 1..]) {
                             Some(Invocation::Definition) => template_body = Some(index + 3),
-                            Some(Invocation::Macro) => self.invocation(ident, token),
+                            Some(Invocation::Macro) => {
+                                self.invocation(ident, &tokens[path_start(&tokens, index)]);
+                            }
                             None => {}
                         }
                     }
@@ -396,11 +479,12 @@ impl TokenHasher {
         self.content.update(text);
     }
 
-    fn invocation(&mut self, name: &Ident, token: &TokenTree) {
+    /// `line!()` and `column!()` report the start of the path that names them.
+    fn invocation(&mut self, name: &Ident, path_start: &TokenTree) {
         self.invokes_macros = true;
         let name = name.to_string();
         if name == "line" || name == "column" {
-            position(self.explicit.get_or_insert_default(), token);
+            position(self.explicit.get_or_insert_default(), path_start);
         } else if !POSITION_FREE_MACROS.contains(&name.as_str()) {
             self.opaque = true;
         }
@@ -421,7 +505,7 @@ enum Invocation {
 fn invocation(ident: &Ident, rest: &[TokenTree]) -> Option<Invocation> {
     let bang = matches!(rest.first(), Some(TokenTree::Punct(punct)) if punct.as_char() == '!');
     // In `if !(a)` or `return ![..]`, the word before `!` is a keyword.
-    if !bang || syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err() {
+    if !bang || is_keyword(ident) {
         return None;
     }
     match (rest.get(1), rest.get(2)) {
@@ -431,6 +515,31 @@ fn invocation(ident: &Ident, rest: &[TokenTree]) -> Option<Invocation> {
         (Some(TokenTree::Group(_)), _) => Some(Invocation::Macro),
         _ => None,
     }
+}
+
+/// Where the path that ends at `name` begins, so `std::line` begins at `std`.
+fn path_start(tokens: &[TokenTree], name: usize) -> usize {
+    let colon =
+        |index: usize| matches!(&tokens[index], TokenTree::Punct(punct) if punct.as_char() == ':');
+    let mut start = name;
+    while start >= 2 && colon(start - 1) && colon(start - 2) {
+        start -= 2;
+        match start.checked_sub(1).map(|index| &tokens[index]) {
+            // In `return ::std::line!()`, the path begins at the colons.
+            Some(TokenTree::Ident(ident))
+                if !is_keyword(ident)
+                    || ["crate", "self", "super"].iter().any(|word| ident == word) =>
+            {
+                start -= 1;
+            }
+            _ => break,
+        }
+    }
+    start
+}
+
+fn is_keyword(ident: &Ident) -> bool {
+    syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err()
 }
 
 fn is_attribute(before: &[TokenTree], group: &Group) -> bool {

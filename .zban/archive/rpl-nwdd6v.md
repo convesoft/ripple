@@ -46,3 +46,28 @@ Proof: `pnpm run checks` passed with 22 tests, 16 of them new. A disposable prob
 - Git line ranges, as ADR-ITEM-HASHES explains.
 
 Compared `55ab5f4` with the implementation commit `e0c7ad3` in Mara. Both views were complete and reported no lost test or verification link.
+
+## Review repairs
+
+Two independent reviews of `c75983e` found six defects. Each has a regression test that failed on that code and passes now.
+
+- Methods that swap bodies between `#[cfg(unix)] impl S` and `#[cfg(windows)] impl S` are now ambiguous. Each function carries a digest of its enclosing module attributes and `impl` or `trait` headers. Identities are unchanged.
+- `Uncertainty::Resolution` reports a function whose receiver, visibility, or `cfg` differs, since unchanged code can start to call it. The review found the receiver case. rustc confirmed the same switch when a private method becomes `pub`.
+- `std::column!()` is tracked from the start of its path, as rustc reports it.
+- A submodule or embedded repository supplies the files that its own Git lists, including ignored files that it tracks. Recursion only enters a repository found at exactly the listed path, so links back to a parent end.
+- A `CACHEDIR.TAG` counts only if it is a regular file. A pipe no longer blocks the capture.
+- `functions_at` returns nothing for an empty range.
+
+Proof: `pnpm run checks` passed with 28 tests, 6 of them new. The 22 earlier tests still pass. Their assertions are unchanged. This implements ADR-ITEM-HASHES and ADR-OPTIONAL-GIT and extends the checks for REQ-UNCERTAIN-CHANGES and REQ-WORKSPACE-CHANGES, which stay Draft.
+
+### Limitations of the repairs
+
+- Rewriting `&self` as `self: &Self` counts as a receiver change.
+- Other signature edits, such as parameter types, are reported only as a change to the function.
+- Without Git at the root, a nested repository is still listed by its ignore rules. An ignored file that it tracks counts only if the earlier snapshot has it.
+- A submodule whose `.git` file is broken makes the capture fail with the Git error.
+
+### Ruled out
+
+- Adding the `cfg` to the qualified name. It would change identities whenever a condition is edited.
+- Falling back to the directory walk when Git fails in a submodule. It would silently hide tracked files.

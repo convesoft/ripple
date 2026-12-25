@@ -26,6 +26,9 @@ pub enum Uncertainty {
     OutsideFunctions,
     /// Unchanged code can resolve a name or a method to this new function. New tests are exempt.
     AddedFunction(ItemId),
+    /// This function's visibility, receiver, or conditions differ, so unchanged code that called
+    /// something else can now resolve to it. New tests are exempt.
+    Resolution(ItemId),
     /// This function differs and can affect code that never executes it.
     Reach(ItemId, Reach),
     /// This unchanged function moved past a macro definition.
@@ -77,7 +80,9 @@ impl SourceChanges {
         for id in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
             let old = before.get(id).map_or(&[][..], Vec::as_slice);
             let new = after.get(id).map_or(&[][..], Vec::as_slice);
-            if old.iter().map(hash).eq(new.iter().map(hash)) {
+            // An edit outside the functions already covers a changed owner.
+            let same_owners = !same_outside || old.iter().map(context).eq(new.iter().map(context));
+            if same_owners && old.iter().map(hash).eq(new.iter().map(hash)) {
                 for (old, new) in old.iter().zip(new) {
                     changes.positions(Some(id), &old.positions, &new.positions);
                     // An edit outside the functions already covers a new or removed macro.
@@ -110,9 +115,17 @@ impl SourceChanges {
                     .map(|reach| Uncertainty::Reach(id.clone(), *reach)),
             );
         }
-        if new.len() > old.len() && !new.iter().all(|function| function.is_test) {
+        if new.iter().all(|function| function.is_test) {
+            return;
+        }
+        if new.len() > old.len() {
             self.uncertain
                 .insert(Uncertainty::AddedFunction(id.clone()));
+        } else if new
+            .iter()
+            .any(|new| old.iter().all(|old| old.resolution != new.resolution))
+        {
+            self.uncertain.insert(Uncertainty::Resolution(id.clone()));
         }
     }
 
@@ -135,7 +148,11 @@ fn hash<'a>(function: &&'a Function) -> &'a [u8] {
     function.item.hash.as_bytes()
 }
 
-/// Definitions that share an ID, ordered by content so that swapping them is no change.
+fn context<'a>(function: &&'a Function) -> &'a [u8] {
+    function.context.as_bytes()
+}
+
+/// Definitions that share an ID, ordered by owner and content so that reordering them is no change.
 fn candidates(items: Option<&RustItems>) -> BTreeMap<&ItemId, Vec<&Function>> {
     let mut candidates = BTreeMap::<_, Vec<_>>::new();
     for function in items.into_iter().flat_map(|items| &items.functions) {
@@ -145,7 +162,7 @@ fn candidates(items: Option<&RustItems>) -> BTreeMap<&ItemId, Vec<&Function>> {
             .push(function);
     }
     for functions in candidates.values_mut() {
-        functions.sort_by_key(hash);
+        functions.sort_by_key(|function| (context(function), hash(function)));
     }
     candidates
 }
