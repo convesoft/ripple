@@ -101,16 +101,6 @@ const GAPS: [Gap; 5] = [
     Gap::OutsideRoot,
 ];
 
-fn gap_code(gap: Gap) -> &'static str {
-    match gap {
-        Gap::NoProfile => "no-profile",
-        Gap::UnusableProfile => "unusable-profile",
-        Gap::LostHits => "lost-hits",
-        Gap::UnresolvedSource => "unresolved-source",
-        Gap::OutsideRoot => "outside-root",
-    }
-}
-
 const REACHES: [Reach; 3] = [
     Reach::CompileTime,
     Reach::AttributeMacro,
@@ -231,7 +221,7 @@ fn write_tests(transaction: &Transaction, tests: &BTreeMap<TestId, TestEvidence>
             evidence.origin.as_ref().map(Revision::as_str),
         ])?;
         for gap in gaps.into_iter().flat_map(Gaps::as_set) {
-            insert_gap.execute(params![test, gap_code(*gap)])?;
+            insert_gap.execute(params![test, gap.code()])?;
         }
         for (item, hashes) in &hits.items {
             let unknown = hashes.is_empty().then_some(None);
@@ -599,7 +589,7 @@ fn revision(id: Option<String>) -> Result<Option<Revision>> {
 
 fn gap(code: String) -> Result<Gap> {
     GAPS.into_iter()
-        .find(|gap| gap_code(*gap) == code)
+        .find(|gap| gap.code() == code)
         .ok_or_else(|| Fault::Damage(format!("{code:?} is no gap")))
 }
 

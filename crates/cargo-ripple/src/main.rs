@@ -4,10 +4,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_ripple::capabilities::capabilities;
+use cargo_ripple::nextest::Nextest;
 use cargo_ripple::report::{Content, Report, Usage};
+use cargo_ripple::status::status;
 use clap::{Parser, Subcommand};
 
 /// Run only the tests a change affects.
@@ -19,7 +22,8 @@ use clap::{Parser, Subcommand};
     arg_required_else_help = false,
     after_help = "Examples:\n  \
         cargo ripple capabilities\n  \
-        cargo ripple capabilities --json"
+        cargo ripple capabilities --json\n  \
+        cargo ripple status"
 )]
 struct Cli {
     /// Print one JSON result to standard output
@@ -38,6 +42,20 @@ enum Command {
         Read the build identifier in a script:\n    \
         cargo ripple capabilities --json | jq -r .build")]
     Capabilities,
+    /// Inspect the baseline and whether it fits, without building or running tests
+    #[command(after_help = "Examples:\n  \
+        Explain why the baseline does not fit:\n    \
+        cargo ripple status\n  \
+        Read the state for a suite with a feature in a script:\n    \
+        cargo ripple status --json -- --features slow | jq -r .state")]
+    Status {
+        /// Inspect this file [default: target/ripple/baseline.sqlite in the workspace]
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+        /// The options for nextest that choose the suite, such as its features and profile
+        #[arg(last = true, value_name = "NEXTEST_ARGS")]
+        nextest_args: Vec<OsString>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -53,6 +71,13 @@ fn main() -> ExitCode {
     let printed = match Cli::try_parse_from(&args) {
         Ok(cli) => match cli.command {
             Command::Capabilities => print(&capabilities(), cli.json),
+            Command::Status {
+                baseline,
+                nextest_args,
+            } => print(
+                &status(&request(nextest_args), baseline.as_deref()),
+                cli.json,
+            ),
         },
         // Help and the version are not errors.
         Err(message) if !message.use_stderr() => {
@@ -77,6 +102,24 @@ fn arguments(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
         args.remove(1);
     }
     args
+}
+
+/// The suite that nextest would run here with these arguments.
+fn request(mut args: Vec<OsString>) -> Nextest {
+    let filters = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let filter_args = args.split_off(filters);
+    let cargo = std::env::var_os("CARGO").map(|cargo| ("CARGO".into(), Some(cargo)));
+    Nextest {
+        // Relative paths in the arguments then keep their meaning.
+        working_directory: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        // Cargo names itself when it starts a subcommand.
+        environment: cargo.into_iter().collect(),
+        common_args: args,
+        filter_args,
+    }
 }
 
 /// Whether a request that failed to parse still asked for JSON.

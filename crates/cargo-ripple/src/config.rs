@@ -3,7 +3,7 @@
 //! The `ripple` table belongs in `[workspace.metadata]`, or in `[package.metadata]` for a single
 //! crate. Every problem in it is an error, since a rule dropped in silence would lose tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,11 +23,25 @@ use pattern::Pattern;
 // @mara implements REQ-FORMAT-VERSIONS
 pub const CONFIGURATION_VERSION: u64 = 1;
 
-/// The `ripple` table. Without one, there are no rules.
+/// What Cargo reports about the workspace, found without resolving its dependencies.
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    pub root: PathBuf,
+    /// The manifest of each member, by package name.
+    pub members: BTreeMap<String, PathBuf>,
+    pub configuration: Configuration,
+}
+
+/// The `ripple` table. Without one, there are no rules and no declared inputs.
 #[derive(Clone, Debug, Default)]
 pub struct Configuration {
     /// In the order of the manifest.
     pub rules: Vec<PathRule>,
+    /// The names of environment variables that tests depend on.
+    pub environment: BTreeSet<String>,
+    /// Programs and files that tests depend on. A name without a slash is a program on `PATH`.
+    /// Any other name is a path from the reported root, or an absolute path.
+    pub runtime: BTreeSet<String>,
 }
 
 /// Tests to add when a matching path changes.
@@ -50,7 +64,7 @@ pub struct RuleMatch {
     pub tests: BTreeSet<TestId>,
 }
 
-impl Configuration {
+impl Workspace {
     /// Read the workspace that `nextest` tests.
     // @mara implements ADR-CARGO-METADATA
     pub fn read(nextest: &Nextest) -> Result<Self, ConfigError> {
@@ -73,6 +87,25 @@ impl Configuration {
         let metadata: Metadata =
             serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)?;
 
+        Ok(Self {
+            configuration: Configuration::find(&metadata)?,
+            root: metadata.workspace_root,
+            members: metadata
+                .packages
+                .into_iter()
+                .map(|package| (package.name, package.manifest_path))
+                .collect(),
+        })
+    }
+}
+
+impl Configuration {
+    /// Read the workspace that `nextest` tests.
+    pub fn read(nextest: &Nextest) -> Result<Self, ConfigError> {
+        Workspace::read(nextest).map(|workspace| workspace.configuration)
+    }
+
+    fn find(metadata: &Metadata) -> Result<Self, ConfigError> {
         let workspace = metadata.workspace_root.join("Cargo.toml");
         let shared = metadata.metadata.get("ripple");
         let mut table = shared.map(|value| (workspace, "workspace.metadata.ripple", value));
@@ -111,7 +144,7 @@ impl Configuration {
                 ),
             ));
         }
-        table.reject_unknown(&["version", "rule"])?;
+        table.reject_unknown(&["version", "rule", "environment", "runtime"])?;
 
         let mut rules = Vec::new();
         if let Some(value) = table.fields.get("rule") {
@@ -124,7 +157,11 @@ impl Configuration {
                 rules.push(PathRule::parse(Table::new(manifest, field, value)?)?);
             }
         }
-        Ok(Self { rules })
+        Ok(Self {
+            rules,
+            environment: table.names("environment", |name| !name.contains(['=', '\0']))?,
+            runtime: table.names("runtime", |name| !name.contains('\0'))?,
+        })
     }
 
     /// The rules that name at least one of the changed paths, with the tests they add. Take the
@@ -227,6 +264,30 @@ impl<'a> Table<'a> {
     fn required(&self, field: &str, correction: &str) -> Result<&'a Value, ConfigError> {
         let value = self.fields.get(field);
         value.ok_or_else(|| self.invalid(field, format!("is missing. {correction}")))
+    }
+
+    /// An optional list of names.
+    // @mara implements ADR-DECLARED-INPUTS
+    fn names(
+        &self,
+        field: &str,
+        valid: impl Fn(&str) -> bool,
+    ) -> Result<BTreeSet<String>, ConfigError> {
+        let Some(value) = self.fields.get(field) else {
+            return Ok(BTreeSet::new());
+        };
+        let example = "Write a list of names, such as `[\"TMPDIR\"]`";
+        let names = value
+            .as_array()
+            .ok_or_else(|| self.invalid(field, format!("is {value}. {example}")))?;
+        let name = |(index, value): (usize, &Value)| match value.as_str() {
+            Some(name) if !name.is_empty() && valid(name) => Ok(name.to_owned()),
+            _ => Err(self.invalid(
+                &format!("{field}[{index}]"),
+                format!("is {value}, which is not a valid name. {example}"),
+            )),
+        };
+        names.iter().enumerate().map(name).collect()
     }
 
     fn reject_unknown(&self, known: &[&str]) -> Result<(), ConfigError> {
@@ -338,6 +399,7 @@ struct Metadata {
 
 #[derive(Deserialize)]
 struct Package {
+    name: String,
     manifest_path: PathBuf,
     metadata: Value,
 }

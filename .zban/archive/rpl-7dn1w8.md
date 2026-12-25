@@ -1,0 +1,40 @@
+---
+title: Inspect baseline compatibility without writing to SQLite
+status: done
+type: feature
+parent: rpl-9ybw0t
+blocked_by:
+  - rpl-r2kj12
+  - rpl-2qz9cf
+created_at: 2026-12-24T21:48:51Z
+closed_at: 2026-12-25T11:02:17Z
+---
+
+nx-rust checks the baseline before hashing a task. A temporary SQLite journal can prevent a concurrent task from using the snapshot.
+
+See [ADR-BASELINE, ADR-REFRESH-POINT, REQ-READ-ONLY, REQ-CONTEXT, REQ-BASELINE-IDENTITY](../docs/baseline.mara.md), [REQ-STATUS](../docs/interface.mara.md).
+
+- [x] Implement `cargo ripple status --json` without building or listing tests. Report the identity, path base, retained revisions, coverage gaps, and observed executables.
+- [x] Compare build and runtime inputs, including declared environment values. Explain each mismatch. Show that changing only the test thread count preserves compatibility.
+- [x] Watch the baseline directory throughout inspection. Check a missing, incompatible, and usable baseline, including one copied to a shallow checkout. Verify that no side files appear.
+
+- [x] Inspect a snapshot with retained coverage from A and a successful refresh at B. Check the reported comparison point and snapshot identity independently of each test's coverage origin.
+
+## Shared contracts
+
+Compare with `baseline::Context::differences` and report from the stored `Header` ([ADR-CONTEXT-INPUTS](../docs/baseline.mara.md)). Digest each manifest without its `metadata` tables. Read declared inputs from the configuration in [ADR-CARGO-METADATA](../docs/interface.mara.md).
+
+## Summary of Changes
+
+- `status::status` returns the `status` report, version 1. Its states are `missing`, `usable`, `incompatible` and `unreadable` (ADR-STATUS-STATES, Draft).
+- `baseline::Context::current` finds the inputs of a request. `collect` can call it with the user's own request, not the instrumented one. It needs `config::Workspace` and the root from `PathBase` or a snapshot.
+- The configuration accepts `environment` and `runtime` (ADR-DECLARED-INPUTS, Draft).
+- `baseline::history` relates a stored commit to `HEAD`.
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks`. It passes, including the nine cases of `tests/baseline_status.rs`. Each run of `status` there goes through a `cargo` and a `rustc` that refuse to build or list tests. Each run also compares names, sizes, times and bytes in the baseline's directory, and the time of the directory itself.
+
+Ruled out:
+
+- A failing exit status for a missing or incompatible baseline. It would look the same as a broken tool.
+- Working out which `cfg(...)` tables supply compiler flags. The context names all of them, so a flag for another target can make a baseline incompatible without need.
+- `cargo metadata` with dependencies. It can write `Cargo.lock` and use the network.

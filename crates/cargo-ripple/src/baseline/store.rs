@@ -320,59 +320,69 @@ fn unreadable(path: &Path) -> impl FnOnce(Fault) -> StoreError {
     }
 }
 
-impl fmt::Display for StoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl StoreError {
+    /// What the caller can do next.
+    pub fn recovery(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "Make the path accessible or name another one",
+            Self::NotABaseline(_) => "Move it away or name another path",
+            Self::Version { .. } => {
+                "Use the Ripple that wrote it, or move it away and collect again"
+            }
+            Self::Damaged { .. } => "Copy it again, or move it away and collect again",
+            Self::Unsettled { .. } => {
+                "Close that program and try again. If the second file stays, move both away and \
+                 collect again"
+            }
+            Self::Write { .. } => "Fix the cause and collect again",
+            Self::Stale { .. } => "Collect again to build on the current file",
+        }
+    }
+
+    /// What went wrong, without the recovery.
+    pub fn reason(&self) -> String {
         let name = |identity: &Option<Identity>| match identity {
             Some(identity) => format!("baseline {identity}"),
             None => "no baseline".to_owned(),
         };
         match self {
-            Self::Io { path, source } => {
-                write!(f, "cannot access {}: {source}", path.display())
-            }
-            Self::NotABaseline(path) => write!(
-                f,
-                "{} is not a Ripple baseline. Move it away or name another path",
-                path.display()
-            ),
-            Self::Version { path, found } => write!(
-                f,
+            Self::Io { path, source } => format!("cannot access {}: {source}", path.display()),
+            Self::NotABaseline(path) => format!("{} is not a Ripple baseline", path.display()),
+            Self::Version { path, found } => format!(
                 "the baseline at {} has format version {found}, but this Ripple reads version \
-                 {FORMAT_VERSION}. Use the Ripple that wrote it, or move it away and collect again",
+                 {FORMAT_VERSION}",
                 path.display()
             ),
-            Self::Damaged { path, reason } => write!(
-                f,
-                "the baseline at {} is damaged: {reason}. Copy it again, or move it away and \
-                 collect again",
-                path.display()
-            ),
-            Self::Unsettled { path, beside } => write!(
-                f,
-                "another program left changes to the baseline at {} in {}. Close that program and \
-                 try again. If the second file stays, move both away and collect again",
+            Self::Damaged { path, reason } => {
+                format!("the baseline at {} is damaged: {reason}", path.display())
+            }
+            Self::Unsettled { path, beside } => format!(
+                "another program left changes to the baseline at {} in {}",
                 path.display(),
                 beside.display()
             ),
-            Self::Write { path, reason } => write!(
-                f,
-                "cannot store the new baseline at {}: {reason}. Any previous baseline is \
-                 unchanged. Fix the cause and collect again",
+            Self::Write { path, reason } => format!(
+                "cannot store the new baseline at {}: {reason}. Any previous baseline is unchanged",
                 path.display()
             ),
             Self::Stale {
                 path,
                 started_from,
                 current,
-            } => write!(
-                f,
+            } => format!(
                 "{} changed during the collection. It started from {} and now finds {}. The \
-                 current file is unchanged. Collect again to build on it",
+                 current file is unchanged",
                 path.display(),
                 name(started_from),
                 name(current)
             ),
         }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}. {}", self.reason(), self.recovery())
     }
 }
 

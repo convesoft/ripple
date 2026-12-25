@@ -135,7 +135,12 @@ impl Nextest {
     /// Cargo in the requested directory and environment. `environment` can name another Cargo.
     pub(crate) fn cargo(&self) -> Command {
         let cargo = self.environment.get(OsStr::new("CARGO")).cloned().flatten();
-        let mut command = Command::new(cargo.unwrap_or_else(|| "cargo".into()));
+        self.program(&cargo.unwrap_or_else(|| "cargo".into()))
+    }
+
+    /// Any program in the requested directory and environment.
+    pub(crate) fn program(&self, program: &OsStr) -> Command {
+        let mut command = Command::new(program);
         command.current_dir(&self.working_directory);
         for (name, value) in &self.environment {
             match value {
@@ -152,6 +157,35 @@ impl Nextest {
             Some(value) => value.clone(),
             None => std::env::var_os(name),
         }
+    }
+
+    /// Every variable nextest sees.
+    pub(crate) fn variables(&self) -> BTreeMap<OsString, OsString> {
+        let mut variables: BTreeMap<_, _> = std::env::vars_os().collect();
+        for (name, value) in &self.environment {
+            match value {
+                Some(value) => variables.insert(name.clone(), value.clone()),
+                None => variables.remove(name),
+            };
+        }
+        variables
+    }
+
+    /// Whether `common_args` holds an option that takes no value.
+    pub(crate) fn has_flag(&self, long: &str, short: Option<char>) -> bool {
+        self.common_args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .any(|arg| {
+                // Only -v and -r combine, as in `option_values`.
+                let combined = arg.strip_prefix('-').filter(|flags| {
+                    !flags.is_empty() && flags.chars().all(|flag| matches!(flag, 'v' | 'r'))
+                });
+                arg == long
+                    || short
+                        .zip(combined)
+                        .is_some_and(|(short, flags)| flags.contains(short))
+            })
     }
 
     /// The values of an option in `common_args`, written as two arguments or one.

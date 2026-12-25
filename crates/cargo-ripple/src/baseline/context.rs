@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{self, ErrorKind, Read};
 use std::str::FromStr;
 
 use sha2::{Digest, Sha256};
@@ -67,6 +68,56 @@ impl Context {
 impl Value {
     pub fn digest_of(bytes: impl AsRef<[u8]>) -> Self {
         Self::Digest(Sha256::digest(bytes).into())
+    }
+
+    pub fn digest_from(mut content: impl Read) -> io::Result<Self> {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match content.read(&mut buffer) {
+                Ok(0) => return Ok(Self::Digest(hasher.finalize().into())),
+                Ok(length) => hasher.update(&buffer[..length]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// The form for people and reports. A digest reads as `sha256:` and 64 hexadecimal digits.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Digest(digest) => {
+                f.write_str("sha256:")?;
+                digest.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+            }
+        }
+    }
+}
+
+/// Explains the difference to a person.
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let input = &self.input;
+        match (&self.baseline, &self.current) {
+            (Some(baseline), Some(current)) => {
+                write!(
+                    f,
+                    "`{input}` was {baseline} at the collection and is now {current}"
+                )
+            }
+            (None, Some(current)) => write!(
+                f,
+                "the baseline does not record `{input}`, which is now {current}"
+            ),
+            (Some(baseline), None) => write!(
+                f,
+                "the baseline records `{input}` as {baseline}, but it is no longer an input"
+            ),
+            (None, None) => write!(f, "`{input}` has no value on either side"),
+        }
     }
 }
 

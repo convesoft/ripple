@@ -1,20 +1,20 @@
 //! What this build is and what it supports. It needs no workspace and no baseline.
 
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use crate::baseline;
+use crate::baseline::{self, Value};
 use crate::report::{
     Content, EXIT_STATUS_VERSION, Failure, FailureCode, PreviousBaseline, Report, Usage,
 };
+use crate::status::Status;
 
 /// The commands of this build. A test of the binary compares them with its parser.
-pub const OPERATIONS: &[&str] = &["capabilities"];
+pub const OPERATIONS: &[&str] = &["capabilities", "status"];
 
 /// Optional behavior that a caller can reach through one of the [`OPERATIONS`].
 ///
@@ -52,13 +52,17 @@ pub fn capabilities() -> Report<Capabilities> {
     match build_identifier() {
         Ok(build) => Report::success(Capabilities {
             release: env!("CARGO_PKG_VERSION"),
-            build,
+            build: build.to_string(),
             operations: OPERATIONS,
             features: FEATURES,
             formats: Formats {
                 database: baseline::FORMAT_VERSION,
                 exit_status: EXIT_STATUS_VERSION,
-                reports: BTreeMap::from([version_of::<Capabilities>(), version_of::<Usage>()]),
+                reports: BTreeMap::from([
+                    version_of::<Capabilities>(),
+                    version_of::<Status>(),
+                    version_of::<Usage>(),
+                ]),
             },
         }),
         Err(error) => {
@@ -84,24 +88,10 @@ fn version_of<C: Content>() -> (&'static str, u32) {
     (C::NAME, C::VERSION)
 }
 
-/// The link leads to the file that this process started from, even after another replaced it.
-fn build_identifier() -> io::Result<String> {
-    let mut executable = File::open("/proc/self/exe")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        match executable.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(length) => hasher.update(&buffer[..length]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let mut identifier = String::from("sha256:");
-    for byte in hasher.finalize() {
-        let _ = write!(identifier, "{byte:02x}");
-    }
-    Ok(identifier)
+/// The SHA-256 of the running executable. The link leads to the file that this process started
+/// from, even after another replaced it.
+pub(crate) fn build_identifier() -> io::Result<Value> {
+    Value::digest_from(File::open("/proc/self/exe")?)
 }
 
 impl fmt::Display for Capabilities {

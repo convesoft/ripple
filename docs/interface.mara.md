@@ -238,3 +238,55 @@ List an operation or feature only when a command provides it. `child-coverage` j
 - A Git revision would give two builds of an edited checkout the same identifier. It is also missing from a crates.io package.
 - The linker's build ID depends on linker options, so some builds have none.
 - Stripping an executable changes its hash. Such a copy counts as another build, which costs a full collection at most.
+
+---
+
+<a id="01MAPDTTQA4CX2DQXBVNKK5CDN"></a>
+
+## Declare inputs in two lists
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-DECLARED-INPUTS |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+The `ripple` table declares what tests depend on besides the build.
+
+```toml
+[workspace.metadata.ripple]
+version = 1
+environment = ["TMPDIR"]
+runtime = ["souffle", "tools/schema.bin"]
+```
+
+`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. The context stores the digest of the content, never the location.
+
+An unset variable has the text value `unset`, and an absent file has `missing`. A variable that is set always has a digest, so an empty one or one that holds the word `unset` stays distinct.
+
+---
+
+<a id="01MAPDTTQAG7TH2XTEFT026H25"></a>
+
+## Report each baseline state as a successful inspection
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-STATUS-STATES |
+| Status | Draft |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-STATUS](#01MAN08ZA9WTAZCJ7N4VYMH8EY) |
+
+The field `state` of the `status` report holds one of these codes. An inspection that reaches an answer succeeds, even if the answer is that no baseline fits.
+
+| State | Meaning | Outcome |
+| --- | --- | --- |
+| `missing` | No file exists. | `success` |
+| `usable` | The path base and every input match. | `success` |
+| `incompatible` | At least one differs. `reasons` names each. | `success` |
+| `unreadable` | Ripple cannot trust or open the file. `problem` holds a code. | `error` |
+
+If Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The caller names the suite after `--`, with the options that it would give to nextest. `status` reads the ones that belong to the context and ignores the rest.
+
+- A failing exit status for a missing or incompatible baseline would look the same as a broken tool.

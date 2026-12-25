@@ -2,6 +2,8 @@
 //! publishes whole.
 
 mod context;
+mod current;
+pub mod history;
 mod identity;
 pub mod store;
 
@@ -9,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
+pub use current::ContextError;
 pub use identity::Identity;
 
 use crate::build::ArtifactId;
@@ -142,6 +145,19 @@ pub struct Hits {
     pub programs: BTreeSet<ArtifactId>,
     /// Files with hits that name no item. Any change to one of them can affect the test.
     pub files: BTreeSet<SourcePath>,
+}
+
+impl Gap {
+    /// The stable code in the database and the reports.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoProfile => "no-profile",
+            Self::UnusableProfile => "unusable-profile",
+            Self::LostHits => "lost-hits",
+            Self::UnresolvedSource => "unresolved-source",
+            Self::OutsideRoot => "outside-root",
+        }
+    }
 }
 
 impl Baseline {
