@@ -505,12 +505,13 @@ impl Request<'_> {
     }
 
     /// The name of the profile and a digest of the files that define it, without what only changes
-    /// how many tests run at once or how often.
+    /// how many tests run at once, how often, or what the JUnit report holds.
+    // @mara implements ADR-CONTEXT-INPUTS
     fn nextest_profile(&self) -> Result<Value, ContextError> {
         let config = self.nextest.nextest_config(&self.workspace.root)?;
         config.files.iter().for_each(|path| self.note(path));
         let layers = config.layers.into_iter().filter_map(|mut layer| {
-            drop_scheduling(&mut layer.table);
+            drop_without_effect(&mut layer.table);
             (!layer.table.is_empty()).then(|| json!([layer.tool, layer.table]))
         });
         let layers: Vec<_> = layers.collect();
@@ -682,8 +683,24 @@ fn real(path: &Path) -> PathBuf {
         })
 }
 
-/// Drop what only decides when and how often a test runs, and every table that this leaves empty.
-fn drop_scheduling(config: &mut toml::Table) {
+/// The settings of nextest's JUnit report. Nextest reads them only to write the report, so they
+/// change neither which tests exist or are eligible nor what they execute.
+const JUNIT_REPORT: [&str; 6] = [
+    // Where the report goes, and its name.
+    "path",
+    "report-name",
+    // Whether it holds the output of a test or a setup script.
+    "store-success-output",
+    "store-failure-output",
+    // Whether it lists the tests that did not run.
+    "report-skipped",
+    // How it shows a flaky test that nextest counts as failed. `flaky-result` decides that.
+    "flaky-fail-status",
+];
+
+/// Drop what only decides when and how often a test runs or what the JUnit report holds, and every
+/// table that this leaves empty.
+fn drop_without_effect(config: &mut toml::Table) {
     let empty = |value: &toml::Value| value.as_table().is_some_and(toml::Table::is_empty);
     if let Some(toml::Value::Table(groups)) = config.get_mut("test-groups") {
         for (_, group) in groups.iter_mut() {
@@ -693,18 +710,28 @@ fn drop_scheduling(config: &mut toml::Table) {
         }
         groups.retain(|_, group| !empty(group));
     }
+    let setup = config.get_mut("scripts").and_then(|it| it.get_mut("setup"));
+    if let Some(toml::Value::Table(scripts)) = setup {
+        for (_, script) in scripts.iter_mut() {
+            if let Some(script) = script.as_table_mut() {
+                drop_junit_report(script);
+            }
+        }
+    }
     if let Some(toml::Value::Table(profiles)) = config.get_mut("profile") {
         for (_, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_table_mut() else {
                 continue;
             };
             drop_retries_and_threads(profile);
+            drop_junit_report(profile);
             if let Some(toml::Value::Array(overrides)) = profile.get_mut("overrides") {
                 overrides.retain_mut(|item| {
                     let Some(item) = item.as_table_mut() else {
                         return true;
                     };
                     drop_retries_and_threads(item);
+                    drop_junit_report(item);
                     // The rest only says where the override applies.
                     item.keys().any(|key| key != "filter" && key != "platform")
                 });
@@ -721,6 +748,15 @@ fn drop_scheduling(config: &mut toml::Table) {
 fn drop_retries_and_threads(table: &mut toml::Table) {
     for name in ["test-threads", "threads-required", "retries"] {
         table.remove(name);
+    }
+}
+
+fn drop_junit_report(table: &mut toml::Table) {
+    if let Some(toml::Value::Table(report)) = table.get_mut("junit") {
+        report.retain(|name, _| !JUNIT_REPORT.iter().any(|key| name == *key));
+        if report.is_empty() {
+            table.remove("junit");
+        }
     }
 }
 

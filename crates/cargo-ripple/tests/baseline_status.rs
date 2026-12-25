@@ -1093,6 +1093,63 @@ fn a_tool_configuration_counts() {
 }
 
 // @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_junit_report_is_no_input_but_everything_beside_it_is() {
+    const SCRIPT: &str = "experimental = ['setup-scripts']\n\
+                          [scripts.setup.seed]\ncommand = 'seed'\n";
+    let project = Project::new();
+    let root = project.root();
+    let own = root.join(".config/nextest.toml");
+    let tool = project.dir.path().join("tool.toml");
+    let option = format!("--tool-config-file=runner:{}", tool.display());
+    write(&root, &own, SCRIPT);
+    fs::write(&tool, "").unwrap();
+    project.publish(&root, None);
+
+    // Each text follows the script, in the file of the repository or of a tool.
+    let differ = |text: &str| {
+        write(&root, &own, &format!("{SCRIPT}{text}"));
+        let in_repository = project.reasons(&[]);
+        write(&root, &own, SCRIPT);
+        fs::write(&tool, text).unwrap();
+        assert_eq!(project.reasons(&["--", &option]), in_repository, "{text}");
+        in_repository
+    };
+    let junit = "[profile.default.junit]\npath = '/some/where/junit.xml'\n";
+    let every_key = "[profile.default.junit]\npath = 'junit.xml'\nreport-name = 'mine'\n\
+                     store-success-output = true\nstore-failure-output = false\n\
+                     report-skipped = 'all'\nflaky-fail-status = 'success'\n";
+    let override_only = "[[profile.default.overrides]]\nfilter = 'all()'\n\
+                         junit.store-success-output = true\njunit.store-failure-output = false\n\
+                         junit.report-skipped = 'ignored'\njunit.flaky-fail-status = 'success'\n";
+    for text in [junit, every_key, override_only] {
+        assert_eq!(differ(text), [""; 0], "{text}");
+    }
+    for more in [
+        "future-key = true\n",
+        "[profile.default]\ndefault-filter = 'none()'\n",
+        "[[profile.default.overrides]]\nfilter = 'all()'\nrun-extra-args = ['--nocapture']\n",
+        "[[profile.default.overrides]]\nplatform = 'cfg(unix)'\ndefault-filter = 'none()'\n",
+        "[[profile.default.scripts]]\nfilter = 'all()'\nsetup = 'seed'\n",
+        "[scripts.setup.other]\ncommand = 'other'\n",
+        "[store]\ndir = 'elsewhere'\n",
+    ] {
+        assert_eq!(
+            differ(&format!("{junit}{more}")),
+            ["nextest-profile"],
+            "{more}"
+        );
+    }
+
+    let output = "junit.store-success-output = false\njunit.store-failure-output = false\n";
+    write(&root, &own, &format!("{SCRIPT}{output}"));
+    assert_eq!(project.reasons(&[]), [""; 0]);
+    write(&root, &own, &SCRIPT.replace("'seed'", "'other'"));
+    assert_eq!(project.reasons(&[]), ["nextest-profile"]);
+}
+
+// @mara verifies REQ-CONTEXT
 #[test]
 fn the_line_endings_of_the_lockfile_do_not_count() {
     let mut project = Project::new();

@@ -769,6 +769,52 @@ fn a_caller_can_name_a_tool_configuration_like_that_of_ripple() {
     assert_eq!(project.take_ran(), ELIGIBLE);
 }
 
+// @mara verifies REQ-CONTEXT
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-EVIDENCE
+#[test]
+fn a_caller_can_choose_another_report_for_each_run() {
+    let project = collected(&[]);
+    project.edit("{ 3 }", "{ 8 }");
+    let option = format!(
+        "--tool-config-file=runner:{}",
+        project.base.join("tool.toml").display()
+    );
+    let args = ["--", &option];
+    let configure = |report: &Path| {
+        let text = format!("[profile.default.junit]\npath = '{}'\n", report.display());
+        project.write("tool.toml", &text);
+    };
+    let selected = ["app::other reads", "app::other syncs"];
+    for name in ["first.xml", "second.xml"] {
+        let report = project.base.join(name);
+        configure(&report);
+        assert_eq!(project.run_selection(&args), selected);
+        let text = fs::read_to_string(report).unwrap();
+        assert_eq!(text.matches("<testcase ").count(), selected.len(), "{text}");
+        for test in ["reads", "syncs"] {
+            let case = format!("<testcase name=\"{test}\" classname=\"app::other\"");
+            assert!(text.contains(&case), "{text}");
+        }
+    }
+
+    // The baseline is still compatible, but the report must not replace it or be a directory.
+    for (path, found) in [
+        (project.root().join(DEFAULT_PATH), "belongs to the baseline"),
+        (project.base.join("tmp"), "not a regular file"),
+    ] {
+        configure(&path);
+        let report = project.run(&args);
+        assert_eq!(report["selection"], "tests", "{report}");
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(&report).contains(found), "{report}");
+        assert_no_results(&report, &selected);
+        assert_eq!(project.take_ran(), [""; 0]);
+    }
+}
+
 // @mara verifies ADR-RUN-REPORT
 #[test]
 fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
