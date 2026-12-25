@@ -159,7 +159,25 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
-A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. Store each gap as a fixed code. Incomplete or missing coverage always names at least one gap, and the model cannot hold it without one. Otherwise a test could count as incomplete with no reason to report. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
+A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. A hit in the active toolchain's own standard library, such as one from `thread_local!`, names no file of the user. It counts against this unless the conditions below hold. Store each gap as a fixed code. Incomplete or missing coverage always names at least one gap, and the model cannot hold it without one. Otherwise a test could count as incomplete with no reason to report. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
+
+Such a hit does not name the code behind it. Ignore it only if every check below passes, so that an edit to that code selects the test as an uncertain change under [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC). If a check fails or cannot run, the gap stays.
+
+| Condition | Checked | Assumed |
+| --- | --- | --- |
+| The path belongs to the toolchain | The compiler in the sysroot reports its commit. The path lies in the library directory of that commit, or in the sources installed in that sysroot, outside the root. | The compiler reports its own commit. |
+| No path was renamed | The compiler wrapper recorded the compilation of each local artifact of this build. No setting names a compiler or another wrapper, the compiler lies in a toolchain, and no argument can rename a path. | The compiler in the toolchain is a real one. |
+| The baseline holds each source | Every file that the compiler lists exists and is an input of the baseline. | Generated code follows from inputs that Ripple traces. |
+| An edit selects the package | The package nearest above each source compiles it, or there is none and the full suite runs. No compiled file without the extension `rs` invokes a macro. | An edit to such a file changes nothing that a macro elsewhere uses. |
+| A line shift shows | `thread_local!` counts as a macro that can observe its position. No local source gives the name of a trusted standard macro to another macro, by a definition, a rename, or `#[macro_use]` on another crate. | No other crate exports a macro under such a name that declares a thread-local variable. |
+| The test ran only its own package | The profiles of all attempts in this collection name only programs of the test's package. | The attempts show every program that the result depends on. |
+
+These cases stay unnoticed:
+
+- Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
+- A build script generates code from an input whose effect Ripple does not trace. `rpl-y45s6q` tracks this for every test.
+- An edit changes a constant in an included file without the extension `rs`. `rpl-1daw9m` tracks this for every test.
+- A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.
 
 Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. It also lists the retained collection revisions, the tests with gaps, and the observed programs, which is everything `status` reports. SQL stays inside the store.
 
