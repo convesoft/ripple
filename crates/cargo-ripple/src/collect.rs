@@ -19,7 +19,7 @@ use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
 use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
-use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::status::{Evidence, Reason, Reasons};
@@ -272,7 +272,11 @@ impl From<decision::Stop> for Stop {
                 paths: BTreeSet::from([moved.after.join("Cargo.toml")]),
                 inputs: Vec::new(),
             },
-            decision::Stop::Discovery(error) => Self::Discovery(error),
+            decision::Stop::Discovery(error)
+            | decision::Stop::Rule(RuleError {
+                source: error @ DiscoveryError::Conflict(_),
+                ..
+            }) => Self::of_listing(error),
             decision::Stop::Rule(error) => Self::Rule(error),
         }
     }
@@ -460,8 +464,12 @@ fn replace(
     let mut output = None;
     let mut list = || {
         output = Some(config.build(&parts.build).map_err(Stop::Build)?);
-        let suite = config.nextest(&parts.suite, &parts.filters).discover();
-        suite.map_err(Stop::Discovery)
+        let suite = config.nextest(&parts.suite, &parts.filters);
+        let suite = suite.discover_beside(Some(Protected {
+            baseline: file.into(),
+            workspace: workspace.root.clone(),
+        }));
+        suite.map_err(Stop::of_listing)
     };
 
     let compare = |basis| {
@@ -643,6 +651,13 @@ impl Stop {
             }
             CollectError::Store(error) => Self::Store(error),
             error => Self::Run(error),
+        }
+    }
+
+    fn of_listing(error: DiscoveryError) -> Self {
+        match error {
+            DiscoveryError::Conflict(error) => Self::of_run(*error),
+            error => Self::Discovery(error),
         }
     }
 

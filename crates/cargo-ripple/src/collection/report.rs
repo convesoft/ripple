@@ -11,7 +11,7 @@ use quick_junit::{Report, TestCaseStatus};
 use toml::Value;
 
 use super::{AttemptId, CollectError};
-use crate::baseline::store::{displaced_by, overwrites};
+use crate::baseline::store::{destination, displaced_by, overwrites};
 use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite, open_file};
 
 /// Nextest's verdict on one test.
@@ -76,14 +76,17 @@ impl UserReport {
     /// Fail if something that is not a regular file has the place of the report. Nextest would wait
     /// for a reader of a pipe, and Ripple could not read the results from a device.
     pub fn require_regular(&self) -> Result<(), CollectError> {
-        match &self.path {
-            // Opening a pipe would already disturb a program that writes to it.
-            Some(path) if fs::metadata(path).is_ok_and(|found| !found.is_file()) => {
-                Err(CollectError::UnusableReport {
-                    profile: self.profile.clone(),
-                    path: path.clone(),
-                })
-            }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        // Nextest first creates the missing directories, even one before a `..`.
+        let file = destination(path).map_err(CollectError::Store)?;
+        // Opening a pipe would already disturb a program that writes to it.
+        match fs::metadata(&file) {
+            Ok(found) if !found.is_file() => Err(CollectError::UnusableReport {
+                profile: self.profile.clone(),
+                path: file,
+            }),
             _ => Ok(()),
         }
     }

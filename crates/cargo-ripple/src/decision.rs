@@ -3,17 +3,15 @@
 //! here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::baseline::fit::{Differences, Fit, FitError, Place};
 use crate::baseline::store::{BaselineFiles, StoreError, load};
 use crate::baseline::{Baseline, Context, Identity};
-use crate::collection::requested;
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
-use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
 /// The answer, with everything that was found out before it.
@@ -135,10 +133,10 @@ pub(crate) fn list(
 ) -> Result<TestSuite, DiscoveryError> {
     // Unsorted, the caller's filters would count as part of the build and of each rule.
     let request = nextest.for_listing().map_err(DiscoveryError::Unsupported)?;
-    let report = requested(&request, workspace).map_err(DiscoveryError::Unsupported)?;
-    let apart = report.require_listing_apart(baseline);
-    apart.map_err(|error| DiscoveryError::Unsupported(io::Error::other(error)))?;
-    request.discover()
+    request.discover_beside(Some(Protected {
+        baseline: baseline.into(),
+        workspace: workspace.into(),
+    }))
 }
 
 /// The tests that a decision gives a verdict.

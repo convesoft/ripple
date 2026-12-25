@@ -108,6 +108,17 @@ esac
 exec cargo "$@"
 "#;
 
+/// Replaces the configuration of nextest during a build with `late.toml`, unless that is empty.
+const BUILD_SCRIPT: &str = r#"fn main() {
+    let late = std::path::PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("late.toml");
+    println!("cargo::rerun-if-changed={}", late.display());
+    let config = std::fs::read_to_string(late).unwrap();
+    if !config.is_empty() {
+        std::fs::write("../.config/nextest.toml", config).unwrap();
+    }
+}
+"#;
+
 const ELIGIBLE: [&str; 4] = [
     "app::data reads",
     "app::other reads",
@@ -630,6 +641,60 @@ fn nextest_creates_no_directory_in_the_place_of_a_baseline_file() {
         let report: Json = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["outcome"], "error", "{report}");
         assert!(reason(&report).contains("baseline.sqlite-wal"), "{report}");
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+/// The first listing builds the tests, so a build script can change what the second one reads.
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_build_cannot_lead_the_store_of_nextest_to_the_baseline() {
+    let project = checkout();
+    project.write("ws/app/build.rs", BUILD_SCRIPT);
+    project.write("late.toml", "");
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "change"]);
+    let collect = project.command(RIPPLE, &["collect", "--full", "--json"]);
+    let output = bounded(collect);
+    assert!(output.status.success(), "{output:?}");
+    fs::remove_file(project.base.join("profiled")).unwrap();
+    project.take_ran();
+    project.edit("{ 1 }", "{ 9 }");
+
+    for command in ["select", "run"] {
+        let config = "[store]\ndir = \"target/ripple/baseline.sqlite-wal\"\n\
+                      [profile.default.junit]\npath = \"../../../junit.xml\"\n";
+        project.write("late.toml", config);
+        let output = project.untouched(&[command, "--json"]);
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "error", "{report}");
+        let name = "ripple/baseline.sqlite-wal, which belongs to the baseline";
+        assert!(reason(&report).contains(name), "{report}");
+        let used = fs::read_to_string(project.root().join(".config/nextest.toml")).unwrap();
+        assert_eq!(used, config, "the build changed nothing");
+        git(&project.root(), &["checkout", "-q", "--", ".config"]);
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+/// Nextest creates the missing directory first, so the path then leads to what exists.
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_looks_for_a_pipe_where_nextest_will_write_the_report() {
+    let project = collected(&[]);
+    let store = project.root().join("target/nextest/default");
+    fs::create_dir_all(store.join("directory")).unwrap();
+    let made = Command::new("mkfifo").arg(store.join("pipe")).status();
+    assert!(made.unwrap().success());
+    for name in ["pipe", "directory"] {
+        let config = format!("[profile.default.junit]\npath = \"missing/../{name}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        let report = project.run(&[]);
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(&report).contains("not a regular file"), "{report}");
+        assert!(!store.join("missing").exists());
     }
     assert_eq!(project.take_ran(), [""; 0]);
 }

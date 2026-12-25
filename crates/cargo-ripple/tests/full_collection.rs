@@ -175,6 +175,13 @@ fn main() {
             std::fs::write(".config/nextest.toml", config).unwrap();
             return;
         }
+        "store" => {
+            std::fs::create_dir_all(".config").unwrap();
+            let config = "[store]\ndir = \"../store/baseline.sqlite-wal\"\n\
+                          [profile.default.junit]\npath = \"../../../junit.xml\"\n";
+            std::fs::write(".config/nextest.toml", config).unwrap();
+            return;
+        }
         _ => return,
     };
     let script = format!(
@@ -1400,8 +1407,6 @@ fn the_store_of_nextest_never_takes_the_place_of_a_baseline_file() {
 fn a_collection_never_waits_for_a_pipe_in_the_place_of_the_report() {
     let project = workspace();
     project.collected();
-    let config = "[profile.default.junit]\npath = \"../../../../pipe\"\n";
-    project.write("ws/.config/nextest.toml", config);
     let pipe = project.base.join("pipe");
     assert!(
         Command::new("mkfifo")
@@ -1410,12 +1415,19 @@ fn a_collection_never_waits_for_a_pipe_in_the_place_of_the_report() {
             .unwrap()
             .success()
     );
+    fs::create_dir(project.base.join("directory")).unwrap();
     let before = listing(&project.store());
-    let output = bounded(project.command(&project.root(), &COLLECT));
-    let report = project.report(&output);
-    assert_stopped(&report, &output, "conflicting-report", "intact");
-    assert_failure(&report, "not a regular file", "`junit.path`");
-    assert_eq!(before, listing(&project.store()));
+    // Nextest creates the missing directory first, so the path then leads to the pipe.
+    for path in ["pipe", "missing/../pipe", "missing/../directory"] {
+        let config = format!("[profile.default.junit]\npath = \"../../../../{path}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        let output = bounded(project.command(&project.root(), &COLLECT));
+        let report = project.report(&output);
+        assert_stopped(&report, &output, "conflicting-report", "intact");
+        assert_failure(&report, "not a regular file", "`junit.path`");
+        assert_eq!(before, listing(&project.store()));
+        assert!(!project.base.join("missing").exists());
+    }
 }
 
 // @mara verifies REQ-FULL-COLLECTION
@@ -1443,6 +1455,13 @@ fn a_build_cannot_lead_the_report_of_nextest_to_the_baseline() {
     project.set("MODE", "report");
     let report = project.stopped("conflicting-report", "intact");
     assert_failure(&report, "profile `default`", "`junit.path`");
+    assert_eq!(before, listing(&project.store()));
+
+    // Nextest would create this directory even to list the tests.
+    fs::remove_dir_all(project.root().join(".config")).unwrap();
+    project.set("MODE", "store");
+    let report = project.stopped("conflicting-report", "intact");
+    assert_failure(&report, "baseline.sqlite-wal", "`store.dir`");
     assert_eq!(before, listing(&project.store()));
 }
 

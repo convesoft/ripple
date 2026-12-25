@@ -321,7 +321,7 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StoreError> {
 }
 
 /// The file that a program would write at this path after it creates the directories above it.
-fn destination(path: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn destination(path: &Path) -> Result<PathBuf, StoreError> {
     let target = resolve(&path::absolute(path).map_err(io_error(path))?)?;
     let mut found = PathBuf::new();
     for part in target.components() {
