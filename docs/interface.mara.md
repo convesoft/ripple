@@ -319,10 +319,16 @@ With `not-stored`, the field `cause` holds one of these codes. An error before R
 
 | Outcome | Causes |
 | --- | --- |
-| `refused` | `dirty-checkout`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline` |
+| `refused` | `dirty-checkout`, `conflicting-report`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline` |
 | `tests-failed` | `tests-failed` |
 | `error` | `invalid-workspace`, `unreadable-checkout`, `setup-failed`, `unknown-inputs`, `build-failed`, `discovery-failed`, `run-failed`, `storage-failed`, `interrupted` |
 
-A run with a failed test is `tests-failed` even if other tests have no result, because nextest cancels the rest after a failure by default. It stores nothing. An empty suite is a success and replaces the baseline with one that holds no tests.
+A run with a failed test is `tests-failed` even if other tests have no result, because nextest cancels the rest after a failure by default. It stores nothing.
 
-The options after `--` are those of `cargo nextest run`. Ripple passes each to the build, the listing, or the run that takes it. An option that it does not know is an error, because the build could differ from the one that the user asked for.
+A collection that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. The nextest option `--no-tests` has no effect.
+
+`conflicting-report` means that `junit.path` of the active nextest profile names the baseline or its lock file. Ripple finds this before it builds, since nextest would replace the file. `changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
+
+If Ripple cannot write the result of a successful collection, it exits with 1 and says on standard error that the new baseline was published and where. This is the one error after which the baseline is new.
+
+The options after `--` are those of `cargo nextest run`. Ripple passes each to the build, the listing, or the run that takes it. An option that it does not know is an error, because the build could differ from the one that the user asked for. An option without its value, or a second value for an option that takes one, is an invalid request for `collect` and `status`. Ripple checks this before it reads a workspace.

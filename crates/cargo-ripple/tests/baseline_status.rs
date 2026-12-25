@@ -485,8 +485,10 @@ fn how_many_tests_run_at_once_is_no_input() {
     project.publish(&root, None);
     project.set("NEXTEST_TEST_THREADS", Some("7"));
     project.set("NEXTEST_RETRIES", Some("3"));
-    let requests: [&[&str]; 8] = [
-        &["--test-threads", "4", "--retries=2", "-j1"],
+    // Nextest takes each of these only once.
+    let requests: [&[&str]; 9] = [
+        &["--test-threads", "4", "--retries=2"],
+        &["-j1"],
         &["--jobs=3"],
         &["--jobs", "3"],
         &["-j", "-1"],

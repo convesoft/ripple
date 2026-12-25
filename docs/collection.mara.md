@@ -314,7 +314,9 @@ A collection reads its inputs once Cargo has resolved the dependencies and befor
 
 In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files and cache directories do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
 
-After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it.
+After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it. Ripple reads the revision with each snapshot. A commit during the collection counts as a changed input too, since the baseline would otherwise name one commit for tests that ran the code of another.
+
+Collection assumes that nobody edits the workspace while it runs. It detects what two snapshots and the revision can show. A change that is undone before the second snapshot goes unnoticed. So does a change to a file outside the snapshot, such as an ignored file or one outside the root that `include!` reads.
 
 Ripple marks the `target` directory as a cache if it creates it, as Cargo does. Otherwise a workspace without ignore rules would take the build output for inputs.
 
@@ -335,10 +337,23 @@ Ripple marks the `target` directory as a cache if it creates it, as Cargo does. 
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-PUBLISH-BASELINE](baseline.mara.md#01MAN0892KPWN3XDEGWBFGMW79) |
 
-On SIGINT or SIGTERM, Ripple passes the signal to the build or to nextest, waits for it to end, removes its private directory, and reports the outcome `error`. Nextest stops the tests. Ripple stores nothing unless it had already started to publish.
+On SIGINT or SIGTERM, Ripple stops the tools that it runs, waits for them to end, removes its private directory, and reports the outcome `error`. This covers every tool that a collection starts: Cargo, the compiler, nextest, Git, and the LLVM tools.
 
-A signal from the terminal reaches the tools as well, so Ripple does not pass that one on. Nextest takes a second signal as a request to kill the tests at once.
+Each tool runs in a process group of its own, and the signal goes to the whole group. So it also reaches a build script, or a test binary that lists its tests. A tool that does not end within 2 seconds gets the signal again. After 2 more seconds, SIGKILL ends the group.
 
-SIGKILL leaves the private directory `target/ripple/collect-*` behind. The previous baseline stays intact in any case.
+Nextest gives each running test another process group, which only nextest can signal. It passes the signal on, and kills a test that has not ended after 10 seconds. A second signal makes it kill the tests at once. Ripple therefore gives nextest 12 seconds before it repeats the signal.
 
+An interruption cancels the collection until Ripple has the lock on the baseline. A collection that waits for the lock of another writer notices the signal when it gets the lock, and then writes nothing. From there on, publication finishes and the collection succeeds. The signals have their usual effect again once the collection has ended.
+
+Some processes can outlive a collection:
+
+- A nextest that is killed, or that does not react to the second signal, can leave tests running. So can a test whose own children ignore the signal. These processes can write into the private directory after Ripple has removed it, which creates it again.
+- SIGKILL gives Ripple no chance to stop its tools or to remove `target/ripple/collect-*`.
+
+The previous baseline stays intact in either case.
+
+The groups run in the background of a terminal. Ripple closes their standard input, and a tool cannot ask for a password on the terminal. Ctrl-Z pauses only Ripple.
+
+- Leaving the tools in Ripple's own group lets the terminal signal them, but `kill` then reaches Ripple alone. A signal to Cargo's process alone leaves its build scripts running.
+- A subreaper or a control group could reach every descendant. That is more machinery than the remaining cases justify.
 - Without a handler, each interrupted collection would leave its profiles on disk and give a caller no result to read.

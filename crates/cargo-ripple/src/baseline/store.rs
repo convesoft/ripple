@@ -8,7 +8,7 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{self, Path, PathBuf};
+use std::path::{self, Component, Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use tempfile::NamedTempFile;
@@ -49,6 +49,8 @@ pub enum StoreError {
         path: PathBuf,
         reason: String,
     },
+    /// The caller withdrew before anything was written.
+    Cancelled(io::Error),
     /// Another writer published after this one started. `None` stands for no baseline.
     Stale {
         path: PathBuf,
@@ -106,6 +108,17 @@ pub fn publish(
     baseline: &Baseline,
     started_from: Option<Identity>,
 ) -> Result<Identity, StoreError> {
+    publish_unless(path, baseline, started_from, || Ok(()))
+}
+
+/// The same, unless `check` fails. It runs once this writer has the lock and has written nothing.
+// @mara implements ADR-INTERRUPTION
+pub(crate) fn publish_unless(
+    path: &Path,
+    baseline: &Baseline,
+    started_from: Option<Identity>,
+    check: impl FnOnce() -> io::Result<()>,
+) -> Result<Identity, StoreError> {
     let mut path = resolve(path)?;
     // A new directory can complete a path that leads to another link.
     for _ in 0..MAX_LINKS {
@@ -122,7 +135,8 @@ pub fn publish(
     };
 
     // Closing the file releases the lock, so it must live until the rename.
-    let _lock = lock(&path.with_file_name(joined(&[name, OsStr::new(".lock")])))?;
+    let _lock = lock(&lock_file(path, name))?;
+    check().map_err(StoreError::Cancelled)?;
     // The stored identity alone does not show that the evidence is intact.
     let current = load(path)?.map(|baseline| baseline.identity());
     if current != started_from {
@@ -156,6 +170,35 @@ pub fn publish(
         .persist(path)
         .map_err(|error| io_error(path)(error.error))?;
     Ok(identity)
+}
+
+/// Whether a file that another program writes at `other` would replace the baseline at `path` or its
+/// lock. Neither needs to exist yet.
+pub(crate) fn overwrites(other: &Path, path: &Path) -> Result<bool, StoreError> {
+    let other = destination(other)?;
+    let path = destination(path)?;
+    let is_lock = |name| other == lock_file(&path, name);
+    Ok(other == path || path.file_name().is_some_and(is_lock))
+}
+
+/// The file that a program would write at this path after it creates the directories above it.
+fn destination(path: &Path) -> Result<PathBuf, StoreError> {
+    let target = resolve(&path::absolute(path).map_err(io_error(path))?)?;
+    let mut found = PathBuf::new();
+    for part in target.components() {
+        match part {
+            // `found` has no link in it, so its parent is the directory above it.
+            Component::ParentDir => {
+                found.pop();
+            }
+            part => found = resolve(&found.join(part))?,
+        }
+    }
+    Ok(found)
+}
+
+fn lock_file(path: &Path, name: &OsStr) -> PathBuf {
+    path.with_file_name(joined(&[name, OsStr::new(".lock")]))
 }
 
 /// How many times a new directory may reveal another link before publication goes ahead.
@@ -335,6 +378,7 @@ impl StoreError {
                  collect again"
             }
             Self::Write { .. } => "Fix the cause and collect again",
+            Self::Cancelled(_) => "Collect again",
             Self::Stale { .. } => "Collect again to build on the current file",
         }
     }
@@ -365,6 +409,7 @@ impl StoreError {
                 "cannot store the new baseline at {}: {reason}. Any previous baseline is unchanged",
                 path.display()
             ),
+            Self::Cancelled(error) => format!("the new baseline was not stored: {error}"),
             Self::Stale {
                 path,
                 started_from,
@@ -389,7 +434,7 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::Cancelled(source) => Some(source),
             _ => None,
         }
     }

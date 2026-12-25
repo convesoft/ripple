@@ -9,7 +9,7 @@ mod settings;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
 pub use current::ContextError;
@@ -21,6 +21,7 @@ use crate::collection::{AttemptCoverage, Coverage};
 use crate::items::workspace::{Input, WorkspaceSnapshot};
 use crate::items::{ItemHash, ItemId, SourcePath};
 use crate::nextest::TestId;
+use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
 pub const FORMAT_VERSION: u32 = 1;
@@ -205,48 +206,83 @@ impl TestCoverage {
     /// A retry can take another path through the code, so the hits of all attempts count. One
     /// attempt with lost hits makes the whole test incomplete.
     pub fn of(attempts: &[AttemptCoverage], snapshot: &WorkspaceSnapshot) -> Self {
+        Self::with_losses(attempts, snapshot).0
+    }
+
+    /// The same, with the reason for every gap. The gaps are exactly those of the losses.
+    pub(crate) fn with_losses(
+        attempts: &[AttemptCoverage],
+        snapshot: &WorkspaceSnapshot,
+    ) -> (Self, Vec<Loss>) {
         let mut known = Hits::default();
         let mut usable = false;
-        let mut gaps = BTreeSet::new();
-        for attempt in attempts {
+        let mut losses = Vec::new();
+        for (index, attempt) in attempts.iter().enumerate() {
+            let mut lose = |gap, reason| {
+                losses.push(Loss {
+                    attempt: index + 1,
+                    gap,
+                    reason,
+                });
+            };
             let coverage = match attempt {
                 AttemptCoverage::Recorded(coverage) => coverage,
-                AttemptCoverage::Incomplete { known, .. } => {
-                    gaps.insert(Gap::LostHits);
+                AttemptCoverage::Incomplete { known, reason } => {
+                    lose(Gap::LostHits, reason.clone());
                     known
                 }
                 AttemptCoverage::Missing => {
-                    gaps.insert(Gap::NoProfile);
+                    lose(Gap::NoProfile, "the test left no profile".into());
                     continue;
                 }
-                AttemptCoverage::Unusable(_) => {
-                    gaps.insert(Gap::UnusableProfile);
+                AttemptCoverage::Unusable(reason) => {
+                    lose(Gap::UnusableProfile, reason.clone());
                     continue;
                 }
             };
             usable = true;
             if !coverage.unresolved.is_empty() {
-                gaps.insert(Gap::UnresolvedSource);
+                let files = listed(coverage.unresolved.iter().map(|path| path.display()));
+                let reason = format!("no compiled file matches {files}");
+                lose(Gap::UnresolvedSource, reason);
             }
-            if !known.add(coverage, snapshot) {
-                gaps.insert(Gap::OutsideRoot);
+            let outside = known.add(coverage, snapshot);
+            if !outside.is_empty() {
+                let files = listed(outside.iter().map(|path| path.display()));
+                let root = snapshot.root.display();
+                let reason = format!("the hits in {files} lie outside {root}");
+                lose(Gap::OutsideRoot, reason);
             }
         }
-        match (usable, Gaps::new(gaps)) {
-            (true, None) => Self::Complete(known),
+        if attempts.is_empty() {
+            losses.push(Loss {
+                attempt: 1,
+                gap: Gap::NoProfile,
+                reason: "the test did not start".into(),
+            });
+        }
+        let gaps = Gaps::new(losses.iter().map(|loss| loss.gap));
+        let coverage = match (usable, gaps) {
+            (_, None) => Self::Complete(known),
             (true, Some(gaps)) => Self::Incomplete { known, gaps },
             (false, Some(gaps)) => Self::Missing { gaps },
-            // There was no attempt.
-            (false, None) => Self::Missing {
-                gaps: Gaps([Gap::NoProfile].into()),
-            },
-        }
+        };
+        (coverage, losses)
     }
 }
 
+/// Why one attempt has a gap. The reason can name local files, so no baseline holds it.
+#[derive(Debug)]
+pub(crate) struct Loss {
+    /// Retries count from 1.
+    pub attempt: usize,
+    pub gap: Gap,
+    pub reason: String,
+}
+
 impl Hits {
-    /// `false` if a compiled file with hits lies outside the root, which nothing here can record.
-    fn add(&mut self, coverage: &Coverage, snapshot: &WorkspaceSnapshot) -> bool {
+    /// Returns the compiled files with hits outside the root, which nothing here can record.
+    fn add<'a>(&mut self, coverage: &'a Coverage, snapshot: &WorkspaceSnapshot) -> Vec<&'a Path> {
         for id in &coverage.items {
             let hashes: BTreeSet<_> = match snapshot.inputs.get(&id.source) {
                 Some(Input::Rust(source)) => source
@@ -266,14 +302,14 @@ impl Hits {
             }
         }
         self.programs.extend(coverage.programs.iter().cloned());
-        let mut inside = true;
+        let mut outside = Vec::new();
         for path in &coverage.unmapped {
             let relative = path.strip_prefix(&snapshot.root).ok();
             match relative.and_then(SourcePath::new) {
                 Some(file) => drop(self.files.insert(file)),
-                None => inside = false,
+                None => outside.push(path.as_path()),
             }
         }
-        inside
+        outside
     }
 }

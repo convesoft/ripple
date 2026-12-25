@@ -19,10 +19,10 @@ use tempfile::TempDir;
 use super::runner::{Profiles, Session};
 use super::{AttemptId, descriptor_path};
 use crate::build::{ArtifactId, BuildOutput};
-use crate::interrupt;
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
 use crate::nextest::{Platforms, TestBinaryId, TestSuite};
+use crate::process;
 
 /// What a test process and its instrumented descendants ran.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -313,7 +313,7 @@ impl Mapper {
                 let Some((attempt, profiles)) = next else {
                     return Ok(mapped);
                 };
-                interrupt::check()?;
+                process::check()?;
                 let test = &attempt.test;
                 let target = &suite.binaries()[&test.binary].name;
                 let function = format!("{}::{}", target.replace('-', "_"), test.name);
@@ -401,7 +401,7 @@ impl Mapper {
             for object in &objects {
                 export.arg("--object").arg(&object.path);
             }
-            let exported = export.output()?;
+            let exported = process::output(&mut export)?;
             if !exported.status.success() {
                 return Ok(unusable(&exported));
             }
@@ -432,17 +432,15 @@ impl Mapper {
         // A test can start more children than one command line can name.
         let list = "inputs";
         fs::write(snapshot.directory.path().join(list), inputs.join("\n"))?;
-        snapshot
-            .command(&self.profdata)
-            .args(["merge", "--sparse", "--input-files", list, "-o", to])
-            .output()
+        let mut command = snapshot.command(&self.profdata);
+        command.args(["merge", "--sparse", "--input-files", list, "-o", to]);
+        process::output(&mut command)
     }
 
     fn binary_ids(&self, snapshot: &Snapshot, profile: &str) -> io::Result<Output> {
-        snapshot
-            .command(&self.profdata)
-            .args(["show", "--binary-ids", profile])
-            .output()
+        let mut command = snapshot.command(&self.profdata);
+        command.args(["show", "--binary-ids", profile]);
+        process::output(&mut command)
     }
 
     /// Convert each profile alone after a failed merge. Returns the converted files and why a

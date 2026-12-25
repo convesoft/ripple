@@ -257,10 +257,11 @@ impl State {
             StoreError::Version { found, .. } => Problem::OtherFormat { format: *found },
             StoreError::Damaged { .. } => Problem::Damaged,
             StoreError::Unsettled { .. } => Problem::Unsettled,
-            // Only a writer returns the last two.
-            StoreError::Io { .. } | StoreError::Write { .. } | StoreError::Stale { .. } => {
-                Problem::Inaccessible
-            }
+            // Only a writer returns the last three.
+            StoreError::Io { .. }
+            | StoreError::Write { .. }
+            | StoreError::Cancelled(_)
+            | StoreError::Stale { .. } => Problem::Inaccessible,
         })
     }
 }

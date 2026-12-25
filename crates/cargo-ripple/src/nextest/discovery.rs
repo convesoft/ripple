@@ -12,6 +12,7 @@ use target_spec::summaries::PlatformSummary;
 
 use super::{Nextest, TestBinaryId, TestId};
 use crate::PackageName;
+use crate::process;
 
 /// Linux rejects a single argument of 128 KiB or more.
 const MAX_FILTERSET_BYTES: usize = 100 * 1024;
@@ -94,13 +95,12 @@ impl Nextest {
         scope: &[&str],
         filters: &[OsString],
     ) -> Result<(BTreeMap<TestBinaryId, ListedSuite>, Platforms), DiscoveryError> {
-        let output = self
-            .command("list")
+        let mut command = self.command("list");
+        command
             .args(["--message-format", "json"])
             .args(scope)
-            .args(filters)
-            .output()
-            .map_err(DiscoveryError::Start)?;
+            .args(filters);
+        let output = process::output(&mut command).map_err(DiscoveryError::Start)?;
         if !output.status.success() {
             return Err(DiscoveryError::Failed {
                 status: output.status,

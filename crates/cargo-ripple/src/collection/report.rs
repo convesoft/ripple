@@ -11,12 +11,19 @@ use quick_junit::{Report, TestCaseStatus};
 use toml::Value;
 
 use super::{AttemptId, CollectError};
-use crate::nextest::{ConfigLayer, TestId, TestSuite};
+use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite};
 
 /// Nextest's verdict on one test.
 pub(super) struct TestResult {
     pub passed: bool,
     pub attempts: u32,
+}
+
+pub(crate) struct UserReport {
+    /// The active nextest profile.
+    pub profile: String,
+    /// `None` if the profile writes no report.
+    pub path: Option<PathBuf>,
 }
 
 /// Where nextest writes the JUnit report of this run.
@@ -32,9 +39,8 @@ impl Destination {
     /// Use the active profile's report if it has one, so the user still gets it.
     // @mara implements ADR-RUN-EVIDENCE
     pub fn choose(suite: &TestSuite, workspace: &Path, scratch: &Path) -> io::Result<Self> {
-        let config = suite.nextest().nextest_config(workspace)?;
-        let profile = config.profile.to_string_lossy();
-        if let Some(path) = configured_report(&config.layers, workspace, &profile) {
+        let UserReport { profile, path } = requested(suite.nextest(), workspace)?;
+        if let Some(path) = path {
             return Ok(Self {
                 previous: read_report(&path).ok().and_then(|report| run_id(&report)),
                 path,
@@ -45,7 +51,7 @@ impl Destination {
         let path = scratch.join("junit.xml");
         let tool_config = scratch.join("nextest.toml");
         // JSON escapes are also valid in a TOML basic string.
-        let [name, file] = [profile, path.to_string_lossy()].map(serde_json::Value::from);
+        let [name, file] = [profile.into(), path.to_string_lossy()].map(serde_json::Value::from);
         fs::write(
             &tool_config,
             format!("[profile.{name}.junit]\npath = {file}\n"),
@@ -132,6 +138,14 @@ fn read_report(path: &Path) -> io::Result<Report> {
 
 fn run_id(report: &Report) -> Option<String> {
     report.uuid.map(|uuid| uuid.to_string())
+}
+
+/// The report that the user's own configuration asks nextest for.
+pub(crate) fn requested(nextest: &Nextest, workspace: &Path) -> io::Result<UserReport> {
+    let config = nextest.nextest_config(workspace)?;
+    let profile = config.profile.to_string_lossy().into_owned();
+    let path = configured_report(&config.layers, workspace, &profile);
+    Ok(UserReport { profile, path })
 }
 
 /// Resolve `junit.path` as nextest does. A wrong answer leaves the expected report absent.

@@ -106,7 +106,7 @@ Report the same baseline identity for the same published snapshot. A replacement
 
 Report whether collection stored new coverage, completed with unchanged coverage, or refused to replace the baseline. A write that updates some tests and leaves known gaps in others counts as new coverage.
 
-Return success for an empty plan or a refresh that only confirms the same known gaps, provided every scheduled test passed. A new loss of coverage cannot count as unchanged. Coverage can stay unchanged while the comparison point advances.
+Return success for a refresh with nothing to run or one that only confirms the same known gaps, provided every scheduled test passed. A new loss of coverage cannot count as unchanged. Coverage can stay unchanged while the comparison point advances. Refuse a full collection of a suite without tests, since it has nothing to store.
 
 Report when the last successful refresh ran and which inputs it checked. In Git, distinguish that revision from the revisions that supplied the retained coverage.
 

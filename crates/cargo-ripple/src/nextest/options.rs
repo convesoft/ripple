@@ -110,6 +110,24 @@ const CARGO: [Known; 12] = [
     ("-Z", true),
 ];
 
+/// Nextest takes the last value of these, or all of them. It accepts any other value only once.
+const REPEATED: [&str; 14] = [
+    "--package",
+    "--exclude",
+    "--features",
+    "--config",
+    "--tool-config-file",
+    "--filterset",
+    "--filter-expr",
+    "--cargo-message-format",
+    "--message-format",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "-Z",
+];
+
 const SHORT: [(u8, &str); 11] = [
     (b'E', "--filterset"),
     (b'F', "--features"),
@@ -132,6 +150,8 @@ pub(super) struct Options {
     pub other: Vec<Other>,
     /// The filters by test name.
     words: Vec<OsString>,
+    /// What is wrong with the first option that nextest would reject.
+    problem: Option<String>,
 }
 
 /// The options of one request, sorted by the command that takes them.
@@ -139,7 +159,6 @@ pub(super) struct Options {
 pub(crate) struct Parts {
     /// Every Cargo command accepts these.
     pub global: Vec<OsString>,
-    pub manifest_path: Option<OsString>,
     /// For `cargo test`.
     pub build: Vec<OsString>,
     /// For every nextest command, without the options above.
@@ -192,7 +211,7 @@ impl Options {
                     None if takes_value => next(),
                     None => None,
                 };
-                options.add(name, value);
+                options.add((name, takes_value), value);
                 continue;
             }
             // Options without a value can share one argument with a last one that takes a value.
@@ -216,7 +235,7 @@ impl Options {
                     [] => next(),
                     _ => Some(os_string(rest.strip_prefix(b"=").unwrap_or(rest))),
                 };
-                options.add(name, value);
+                options.add((name, takes_value), value);
                 if takes_value || rest.is_empty() {
                     break;
                 }
@@ -226,7 +245,21 @@ impl Options {
         options
     }
 
-    fn add(&mut self, name: &'static str, value: Option<OsString>) {
+    fn add(&mut self, (name, takes_value): Known, value: Option<OsString>) {
+        if takes_value {
+            // Cargo rejects an empty path as well.
+            let missing = value
+                .as_ref()
+                .is_none_or(|value| name == "--manifest-path" && value.is_empty());
+            let known = self.known.iter().any(|(option, _)| *option == name);
+            if missing {
+                let problem = || format!("the option `{name}` needs a value");
+                self.problem.get_or_insert_with(problem);
+            } else if known && !REPEATED.contains(&name) {
+                let problem = || format!("the option `{name}` is given more than once");
+                self.problem.get_or_insert_with(problem);
+            }
+        }
         if CARGO.iter().any(|(option, _)| *option == name) {
             self.other.push(Other {
                 name: name.into(),
@@ -261,7 +294,8 @@ impl Options {
             let arg = joined(name, value.as_ref());
             match name {
                 "--config" | "--frozen" | "--locked" | "--offline" => parts.global.push(arg),
-                "--manifest-path" => parts.manifest_path = value,
+                // [`Nextest::manifest_path`](super::Nextest::manifest_path) gives it to every part.
+                "--manifest-path" => {}
                 "--package"
                 | "--exclude"
                 | "--workspace"
@@ -310,6 +344,10 @@ impl Options {
             }
         }
         Ok(parts)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.problem.clone().map_or(Ok(()), Err)
     }
 
     pub fn has(&self, name: &str) -> bool {

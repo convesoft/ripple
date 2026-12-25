@@ -40,3 +40,16 @@ Rejected approaches:
 - Always passing SIGINT on. After Ctrl-C, nextest would get it twice and kill the tests at once.
 
 An untracked baseline inside the checkout, for example from `--baseline`, makes the next collection refuse the checkout. rpl-9159me covers that.
+
+## Review Round 1
+
+- `src/process.rs` replaces `src/interrupt.rs`. It owns every tool of a collection, runs each in its own process group, and stops the group after a signal. Its watch ends with the collection.
+- The options for nextest are checked once, before anything reads a workspace. All parts take the manifest from `Nextest::manifest_path`.
+- New refusals: `no-tests` for a suite without tests, `conflicting-report` for a JUnit report over the baseline, and `changed-inputs` for a commit during the run.
+- An interruption cancels a collection that still waits for the baseline's lock.
+- If the result cannot be written, the message says that the baseline is new.
+- One enum of causes holds the details of each cause and its outcome. One conversion gives the stored gaps and the reported losses.
+
+This reverses two earlier choices. SIGINT is now always passed on, since the terminal no longer reaches the tools. An empty suite no longer succeeds.
+
+Rejected: a subreaper or a control group to reach the tests of a killed nextest.

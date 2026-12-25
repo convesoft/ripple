@@ -6,18 +6,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::baseline::history::Checkout;
-use crate::baseline::store::{DEFAULT_PATH, StoreError, load, publish};
+use crate::baseline::store::{DEFAULT_PATH, StoreError, load, overwrites, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
 use crate::build::{BuildConfig, BuildOptions};
-use crate::collection::{self, AttemptCoverage, CollectError, Collection, Coverage, RunMismatch};
+use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, Workspace};
-use crate::interrupt;
 use crate::items::workspace::{PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
 use crate::nextest::{DiscoveryError, Nextest, TestId};
-use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report};
+use crate::process::{self, Watch};
+use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::status::Evidence;
 
 /// Only [`collect`] makes one and puts it into a report, so the outcome always fits the result.
@@ -38,7 +38,7 @@ pub enum CollectionResult {
     NewCoverage(Box<Stored>),
     /// Every test has the coverage that the previous baseline held.
     UnchangedCoverage(Box<Stored>),
-    NotStored(Box<NotStored>),
+    NotStored(Cause),
 }
 
 /// The published baseline, as `status` reports it.
@@ -68,28 +68,130 @@ pub struct TestName {
     pub test: String,
 }
 
-/// What stopped the collection. A list is empty if it does not apply to the cause.
-#[derive(Debug, Serialize)]
-pub struct NotStored {
-    /// A stable code. Each belongs to one outcome.
-    pub cause: &'static str,
-    /// The files that differ from the commit, or that changed during the collection.
-    pub paths: Vec<String>,
-    /// The inputs of the context that changed during the collection.
-    pub inputs: Vec<String>,
-    pub failed: Vec<TestName>,
-    /// The planned tests without a result.
-    pub missing: Vec<TestName>,
-    /// The tests that ran outside the plan.
-    pub unexpected: Vec<TestName>,
-    /// The tests that ran without coverage collection, or started without a result.
-    pub unaccounted: Vec<TestName>,
+/// What stopped the collection, with the details that a caller can act on.
+#[derive(Debug)]
+pub enum Cause {
+    Interrupted,
+    InvalidWorkspace,
+    UnreadableCheckout,
+    SetupFailed,
+    UnknownInputs,
+    BuildFailed,
+    DiscoveryFailed,
+    RunFailed,
+    StorageFailed,
+    DirtyCheckout {
+        /// The files that differ from the commit.
+        paths: Vec<String>,
+    },
+    /// Nextest would write its report over the baseline or its lock file.
+    ConflictingReport,
+    /// The requested suite has no eligible test.
+    NoTests,
+    ChangedInputs {
+        /// The files that changed during the collection.
+        paths: Vec<String>,
+        /// The inputs of the context that changed, and `revision` if the commit did.
+        inputs: Vec<String>,
+    },
+    MissingResults {
+        /// The planned tests without a result.
+        missing: Vec<TestName>,
+        /// The tests that ran outside the plan.
+        unexpected: Vec<TestName>,
+        /// The tests that ran without coverage collection, or started without a result.
+        unaccounted: Vec<TestName>,
+    },
+    NoUsableCoverage,
+    ReplacedBaseline,
+    UnreadableBaseline,
+    TestsFailed {
+        /// Nextest can also fail a run without naming a test.
+        failed: Vec<TestName>,
+    },
+}
+
+impl Cause {
+    /// The stable code and the outcome that it belongs to.
+    // @mara implements ADR-COLLECT-REPORT
+    fn contract(&self) -> (&'static str, FailureCode) {
+        use FailureCode::{Error, Refused, TestsFailed};
+        match self {
+            Self::Interrupted => ("interrupted", Error),
+            Self::InvalidWorkspace => ("invalid-workspace", Error),
+            Self::UnreadableCheckout => ("unreadable-checkout", Error),
+            Self::SetupFailed => ("setup-failed", Error),
+            Self::UnknownInputs => ("unknown-inputs", Error),
+            Self::BuildFailed => ("build-failed", Error),
+            Self::DiscoveryFailed => ("discovery-failed", Error),
+            Self::RunFailed => ("run-failed", Error),
+            Self::StorageFailed => ("storage-failed", Error),
+            Self::DirtyCheckout { .. } => ("dirty-checkout", Refused),
+            Self::ConflictingReport => ("conflicting-report", Refused),
+            Self::NoTests => ("no-tests", Refused),
+            Self::ChangedInputs { .. } => ("changed-inputs", Refused),
+            Self::MissingResults { .. } => ("missing-results", Refused),
+            Self::NoUsableCoverage => ("no-usable-coverage", Refused),
+            Self::ReplacedBaseline => ("replaced-baseline", Refused),
+            Self::UnreadableBaseline => ("unreadable-baseline", Refused),
+            Self::TestsFailed { .. } => ("tests-failed", TestsFailed),
+        }
+    }
+}
+
+/// Every list is present, so a caller needs no case for each cause. One that does not apply is
+/// empty.
+impl Serialize for Cause {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Default, Serialize)]
+        struct Fields<'a> {
+            cause: &'static str,
+            paths: &'a [String],
+            inputs: &'a [String],
+            failed: &'a [TestName],
+            missing: &'a [TestName],
+            unexpected: &'a [TestName],
+            unaccounted: &'a [TestName],
+        }
+        let mut fields = Fields {
+            cause: self.contract().0,
+            ..Fields::default()
+        };
+        match self {
+            Self::DirtyCheckout { paths } => fields.paths = paths,
+            Self::ChangedInputs { paths, inputs } => {
+                (fields.paths, fields.inputs) = (paths, inputs);
+            }
+            Self::MissingResults {
+                missing,
+                unexpected,
+                unaccounted,
+            } => {
+                (fields.missing, fields.unexpected) = (missing, unexpected);
+                fields.unaccounted = unaccounted;
+            }
+            Self::TestsFailed { failed } => fields.failed = failed,
+            _ => {}
+        }
+        fields.serialize(serializer)
+    }
+}
+
+impl Collected {
+    /// The file that now holds a new baseline, if there is one.
+    pub fn published(&self) -> Option<&str> {
+        let stored = !matches!(self.result, CollectionResult::NotStored(_));
+        stored.then_some(&*self.baseline)
+    }
 }
 
 impl Content for Collected {
     const NAME: &'static str = "collect";
     const VERSION: u32 = 1;
 }
+
+/// How a report names the commit among the inputs that changed.
+const REVISION: &str = "revision";
 
 /// Why a collection stored nothing.
 #[derive(Debug)]
@@ -98,12 +200,17 @@ enum Stop {
     Workspace(ConfigError),
     Checkout(SnapshotError),
     Dirty(BTreeSet<PathBuf>),
+    Report {
+        profile: String,
+        report: PathBuf,
+        baseline: PathBuf,
+    },
     Setup(io::Error),
     Context(ContextError),
     Build(io::Error),
     Discovery(DiscoveryError),
+    NoTests,
     Run(CollectError),
-    /// The tests that nextest names as failed. It can also fail the run without naming one.
     TestsFailed(String, BTreeSet<TestId>),
     Changed {
         paths: BTreeSet<PathBuf>,
@@ -119,12 +226,19 @@ enum Stop {
 // @mara implements REQ-PUBLISH-BASELINE
 pub fn collect(nextest: &Nextest, path: Option<&Path>) -> Report<Collected> {
     let unverified = PreviousBaseline::Unverified;
-    if let Err(error) = interrupt::watch() {
-        return Stop::Setup(error).report(None, unverified);
-    }
+    // The signals have their usual effect again once this goes out of scope.
+    let watch = match Watch::start() {
+        Ok(watch) => watch,
+        Err(error) => return Stop::Setup(error).report(None, unverified),
+    };
+    // A signal also makes the tools fail, and that is not the cause.
+    let failed = |stop, file, previous| {
+        let stop = watch.received().map_or(stop, Stop::Interrupted);
+        stop.report(file, previous)
+    };
     let workspace = match Workspace::read(nextest) {
         Ok(workspace) => workspace,
-        Err(error) => return Stop::Workspace(error).report(None, unverified),
+        Err(error) => return failed(Stop::Workspace(error), None, unverified),
     };
     let file = match path {
         Some(path) => nextest.working_directory.join(path),
@@ -133,7 +247,7 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>) -> Report<Collected> {
     // The run can take long, so find a file that nothing may replace before it starts.
     let previous = match load(&file) {
         Ok(previous) => previous,
-        Err(error) => return Stop::Store(error).report(Some(&file), unverified),
+        Err(error) => return failed(Stop::Store(error), Some(&file), unverified),
     };
     let state = match &previous {
         Some(_) => PreviousBaseline::Intact,
@@ -144,7 +258,7 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>) -> Report<Collected> {
             baseline: file.display().to_string(),
             result,
         }),
-        Err(stop) => stop.report(Some(&file), state),
+        Err(stop) => failed(stop, Some(&file), state),
     }
 }
 
@@ -168,8 +282,27 @@ fn replace(
         }
     };
     require_clean(None)?;
+    let revision = checkout.as_ref().and_then(|checkout| checkout.head.clone());
+    // A commit leaves the checkout clean, so only the revision shows it.
+    // @mara implements ADR-COLLECTION-INPUTS
+    let has_moved = || {
+        let now = Checkout::open(&base).map_err(Stop::Checkout)?;
+        Ok(now.and_then(|checkout| checkout.head) != revision)
+    };
 
     let parts = nextest.parts().map_err(Stop::Setup)?;
+    let manifest_path = nextest.manifest_path().map_err(Stop::Setup)?;
+    let report = collection::requested(nextest, &workspace.root);
+    let report = report.map_err(|error| Stop::Context(error.into()))?;
+    if let Some(path) = report.path
+        && overwrites(&path, file).map_err(Stop::Store)?
+    {
+        return Err(Stop::Report {
+            profile: report.profile,
+            report: path,
+            baseline: file.into(),
+        });
+    }
     let lockfile = base.workspace.join("Cargo.lock");
     let had_lockfile = base.root.join(&lockfile).exists();
     // Cargo resolves the dependencies here and writes a missing lockfile. Everything below
@@ -178,7 +311,7 @@ fn replace(
     let config = BuildConfig::prepare(BuildOptions {
         directory: nextest.working_directory.clone(),
         environment: nextest.variables(),
-        manifest_path: parts.manifest_path.map(PathBuf::from),
+        manifest_path: manifest_path.map(PathBuf::from),
         global_args: parts.global,
         ripple: std::env::current_exe().map_err(Stop::Setup)?,
     })
@@ -191,12 +324,21 @@ fn replace(
     let snapshot = capture(None)?;
     // An edit since the first look would otherwise count as part of the commit.
     require_clean((!had_lockfile).then_some(&lockfile))?;
+    if has_moved()? {
+        return Err(Stop::Changed {
+            paths: BTreeSet::new(),
+            inputs: vec![REVISION.into()],
+        });
+    }
     let context = current()?;
 
     let output = config.build(&parts.build).map_err(Stop::Build)?;
     let suite = config.nextest(&parts.suite, &parts.filters).discover();
     let suite = suite.map_err(Stop::Discovery)?;
     let plan = suite.plan(suite.eligible());
+    if plan.tests().is_empty() {
+        return Err(Stop::NoTests);
+    }
     let collection = collection::collect(&config, &output, &snapshot.root, &plan, &parts.run);
     let collection = collection.map_err(Stop::of_run)?;
     require_passed(&collection)?;
@@ -210,28 +352,27 @@ fn replace(
         // The manifest lies below another root now, such as that of a new repository.
         Err(_) => BTreeSet::from([base.workspace.join("Cargo.toml")]),
     };
-    if !paths.is_empty() || !differences.is_empty() {
-        let inputs = differences.iter().map(|found| found.input.to_string());
-        return Err(Stop::Changed {
-            paths,
-            inputs: inputs.collect(),
-        });
+    let inputs = differences.iter().map(|found| found.input.to_string());
+    let mut inputs: Vec<_> = inputs.collect();
+    inputs.extend(has_moved()?.then(|| REVISION.to_owned()));
+    if !paths.is_empty() || !inputs.is_empty() {
+        return Err(Stop::Changed { paths, inputs });
     }
 
-    let losses = losses(&collection, &snapshot.root);
-    let revision = checkout.as_ref().and_then(|checkout| checkout.head.clone());
-    let evidence = |attempts: &[AttemptCoverage]| TestEvidence {
-        coverage: TestCoverage::of(attempts, &snapshot),
-        origin: revision.clone(),
-    };
-    let tests: BTreeMap<_, _> = collection
-        .tests
-        .iter()
-        .map(|(test, collected)| (test.clone(), evidence(&collected.attempts)))
-        .collect();
+    let (mut tests, mut losses) = (BTreeMap::new(), Vec::new());
+    for (test, collected) in &collection.tests {
+        let (coverage, lost) = TestCoverage::with_losses(&collected.attempts, &snapshot);
+        losses.extend(lost.into_iter().map(|loss| Loss {
+            test: TestName::of(test),
+            attempt: loss.attempt,
+            reason: loss.reason,
+        }));
+        let origin = revision.clone();
+        tests.insert(test.clone(), TestEvidence { coverage, origin });
+    }
     let mut coverage = tests.values().map(|evidence| &evidence.coverage);
     // @mara implements REQ-COLLECTION-RESULTS
-    if !tests.is_empty() && coverage.all(|found| matches!(found, TestCoverage::Missing { .. })) {
+    if coverage.all(|found| matches!(found, TestCoverage::Missing { .. })) {
         return Err(Stop::NoUsableCoverage(losses));
     }
     let unchanged = covers_the_same(previous.map(|previous| &previous.tests), &tests);
@@ -247,14 +388,14 @@ fn replace(
         inputs: snapshot.inputs,
         tests,
     };
-    // `Stop::report` sees the signal and names it.
-    interrupt::check().map_err(Stop::Setup)?;
-    publish(file, &baseline, previous.map(Baseline::identity)).map_err(Stop::Store)?;
+    // This runs Git, which an interruption stops, so it comes before the publication.
     let stored = Box::new(Stored {
         tests: baseline.tests.len(),
         losses,
         evidence: Evidence::of(&baseline.header(), checkout.as_ref()),
     });
+    let started_from = previous.map(Baseline::identity);
+    publish_unless(file, &baseline, started_from, process::check).map_err(Stop::Store)?;
     Ok(match unchanged {
         true => CollectionResult::UnchangedCoverage(stored),
         false => CollectionResult::NewCoverage(stored),
@@ -288,67 +429,6 @@ fn covers_the_same(
     previous.eq(tests.iter().map(coverage))
 }
 
-/// Why each attempt lost hits.
-fn losses(collection: &Collection, root: &Path) -> Vec<Loss> {
-    let mut losses = Vec::new();
-    for (test, collected) in &collection.tests {
-        for (index, attempt) in collected.attempts.iter().enumerate() {
-            let mut add = |reason: String| {
-                losses.push(Loss {
-                    test: TestName::of(test),
-                    attempt: index + 1,
-                    reason,
-                });
-            };
-            let known = match attempt {
-                AttemptCoverage::Recorded(known) => known,
-                AttemptCoverage::Incomplete { known, reason } => {
-                    add(reason.clone());
-                    known
-                }
-                AttemptCoverage::Missing => {
-                    add("the test left no profile".into());
-                    continue;
-                }
-                AttemptCoverage::Unusable(reason) => {
-                    add(reason.clone());
-                    continue;
-                }
-            };
-            let Coverage {
-                unmapped,
-                unresolved,
-                ..
-            } = known;
-            if !unresolved.is_empty() {
-                let files = listed(unresolved.iter().map(|path| path.display()));
-                add(format!("no compiled file matches {files}"));
-            }
-            let outside = unmapped.iter().filter(|path| !path.starts_with(root));
-            let outside: Vec<_> = outside.map(|path| path.display()).collect();
-            if !outside.is_empty() {
-                let files = listed(outside);
-                add(format!(
-                    "the hits in {files} lie outside {}",
-                    root.display()
-                ));
-            }
-        }
-    }
-    losses
-}
-
-/// A few names for people. The report holds all of them.
-fn listed(names: impl IntoIterator<Item = impl fmt::Display>) -> String {
-    const SHOWN: usize = 10;
-    let names: Vec<_> = names.into_iter().map(|name| name.to_string()).collect();
-    let mut text = names[..names.len().min(SHOWN)].join(", ");
-    if names.len() > SHOWN {
-        text += &format!(" and {} more", names.len() - SHOWN);
-    }
-    text
-}
-
 impl Stop {
     /// A failed test counts even if the results are incomplete. Nextest cancels the remaining tests
     /// after a failure by default.
@@ -363,96 +443,123 @@ impl Stop {
         }
     }
 
-    /// The outcome, the stable cause, the reason, and what the caller can do next. The report and
-    /// the exit status both follow from this.
+    /// The cause, the reason, and what the caller can do next. Everything that a report says about
+    /// a stop comes from here.
     // @mara implements ADR-COLLECT-REPORT
-    fn describe(&self) -> (FailureCode, &'static str, String, String) {
-        use FailureCode::{Error, Refused, TestsFailed};
-        let (code, cause, reason, recovery) = match self {
+    fn explain(self) -> (Cause, String, String) {
+        let texts = |paths: BTreeSet<PathBuf>| -> Vec<_> {
+            let paths = paths.iter().map(|path| path.display().to_string());
+            paths.collect()
+        };
+        let names = |tests: &BTreeSet<TestId>| tests.iter().map(TestName::of).collect::<Vec<_>>();
+        let (cause, reason, recovery) = match self {
             Self::Interrupted(signal) => (
-                Error,
-                "interrupted",
+                Cause::Interrupted,
                 format!("{signal} stopped the collection"),
                 "Collect again",
             ),
             Self::Workspace(error) => (
-                Error,
-                "invalid-workspace",
+                Cause::InvalidWorkspace,
                 error.to_string(),
                 "Correct the workspace or its manifest, then collect again",
             ),
             Self::Checkout(error) => (
-                Error,
-                "unreadable-checkout",
+                Cause::UnreadableCheckout,
                 error.to_string(),
                 "Make the checkout readable, then collect again",
             ),
-            Self::Dirty(paths) => (
-                Refused,
-                "dirty-checkout",
+            Self::Dirty(paths) => {
+                let paths = texts(paths);
+                let reason = format!("the checkout differs from its commit in {}", listed(&paths));
+                let recovery = "Commit, ignore, or remove these files, then collect again";
+                (Cause::DirtyCheckout { paths }, reason, recovery)
+            }
+            Self::Report {
+                profile,
+                report,
+                baseline,
+            } => (
+                Cause::ConflictingReport,
                 format!(
-                    "the checkout differs from its commit in {}",
-                    listed(paths.iter().map(|path| path.display()))
+                    "nextest would write the JUnit report of its profile `{profile}` to {}, which \
+                     belongs to the baseline at {}",
+                    report.display(),
+                    baseline.display()
                 ),
-                "Commit, ignore, or remove these files, then collect again",
+                "Change `junit.path` in the nextest profile, or name another file with \
+                 `--baseline`, then collect again",
             ),
             Self::Setup(error) => (
-                Error,
-                "setup-failed",
+                Cause::SetupFailed,
                 format!("cannot prepare the collection: {error}"),
                 "Correct the named option, tool, or file, then collect again",
             ),
             Self::Context(error) => (
-                Error,
-                "unknown-inputs",
+                Cause::UnknownInputs,
                 format!("cannot find out the current inputs: {error}"),
                 "Correct the named tool or file, then collect again",
             ),
             Self::Build(error) => (
-                Error,
-                "build-failed",
+                Cause::BuildFailed,
                 error.to_string(),
                 "Correct the errors that Cargo printed, then collect again",
             ),
             Self::Discovery(error) => (
-                Error,
-                "discovery-failed",
+                Cause::DiscoveryFailed,
                 error.to_string(),
                 "Correct the suite or its options, then collect again",
             ),
-            Self::Run(error @ CollectError::Mismatch(_)) => (
-                Refused,
-                "missing-results",
-                error.to_string(),
-                "Make every planned test finish under the collection, then collect again",
+            Self::NoTests => (
+                Cause::NoTests,
+                "the requested suite has no test to run, so there is no coverage to store".into(),
+                "Correct the filters and the options for nextest, then collect again",
             ),
+            Self::Run(CollectError::Mismatch(mismatch)) => {
+                let RunMismatch {
+                    missing,
+                    unexpected,
+                    bypassed,
+                    unreported,
+                    ..
+                } = &*mismatch;
+                let attempts = bypassed.union(unreported);
+                let unaccounted = attempts.map(|attempt| attempt.test.clone()).collect();
+                (
+                    Cause::MissingResults {
+                        missing: names(missing),
+                        unexpected: names(unexpected),
+                        unaccounted: names(&unaccounted),
+                    },
+                    mismatch.to_string(),
+                    "Make every planned test finish under the collection, then collect again",
+                )
+            }
             Self::Run(error) => (
-                Error,
-                "run-failed",
+                Cause::RunFailed,
                 error.to_string(),
                 "Correct the named setting or tool, then collect again",
             ),
-            Self::TestsFailed(reason, failed) => {
-                let mut reason = reason.clone();
+            Self::TestsFailed(mut reason, failed) => {
                 // A mismatch names them already.
-                for test in failed {
+                for test in &failed {
                     let line = format!("\n  failed: {test}");
                     if !reason.contains(&line) {
                         reason += &line;
                     }
                 }
+                let failed = names(&failed);
                 let recovery = "Make the tests pass, then collect again";
-                (TestsFailed, "tests-failed", reason, recovery)
+                (Cause::TestsFailed { failed }, reason, recovery)
             }
             Self::Changed { paths, inputs } => {
-                let paths = paths.iter().map(|path| path.display().to_string());
+                let paths = texts(paths);
+                let reason = format!(
+                    "these inputs changed during the collection: {}",
+                    listed(paths.iter().chain(&inputs))
+                );
                 (
-                    Refused,
-                    "changed-inputs",
-                    format!(
-                        "these inputs changed during the collection: {}",
-                        listed(paths.chain(inputs.iter().cloned()))
-                    ),
+                    Cause::ChangedInputs { paths, inputs },
+                    reason,
                     "Collect again while nothing changes them. If a test writes one of these files, \
                      let it write elsewhere or ignore the file",
                 )
@@ -466,44 +573,45 @@ impl Stop {
                     reason += &format!(". For example, {} {}: {why}", test.binary, test.test);
                 }
                 (
-                    Refused,
-                    "no-usable-coverage",
+                    Cause::NoUsableCoverage,
                     reason,
                     "Let the tests keep LLVM_PROFILE_FILE and end normally, then collect again",
                 )
             }
             Self::Store(error) => {
-                let (code, cause) = match error {
-                    StoreError::Stale { .. } => (Refused, "replaced-baseline"),
-                    StoreError::Io { .. } | StoreError::Write { .. } => (Error, "storage-failed"),
+                let cause = match error {
+                    StoreError::Stale { .. } => Cause::ReplacedBaseline,
+                    StoreError::Cancelled(_) => Cause::Interrupted,
+                    StoreError::Io { .. } | StoreError::Write { .. } => Cause::StorageFailed,
                     StoreError::NotABaseline(_)
                     | StoreError::Version { .. }
                     | StoreError::Damaged { .. }
-                    | StoreError::Unsettled { .. } => (Refused, "unreadable-baseline"),
+                    | StoreError::Unsettled { .. } => Cause::UnreadableBaseline,
                 };
-                (code, cause, error.reason(), error.recovery())
+                (cause, error.reason(), error.recovery())
             }
         };
-        (code, cause, reason, format!("{recovery}."))
+        (cause, reason, format!("{recovery}."))
     }
 
     fn report(self, file: Option<&Path>, previous: PreviousBaseline) -> Report<Collected> {
-        // A signal also makes the tools fail, and that is not the cause.
-        let stop = interrupt::received().map_or(self, Self::Interrupted);
-        let previous_baseline = match &stop {
+        let previous_baseline = match &self {
             Self::Store(StoreError::Stale { current, .. }) => match current {
                 Some(_) => PreviousBaseline::Intact,
                 None => PreviousBaseline::Absent,
             },
-            Self::Store(error) if !matches!(error, StoreError::Write { .. }) => {
+            Self::Store(error)
+                if !matches!(error, StoreError::Write { .. } | StoreError::Cancelled(_)) =>
+            {
                 PreviousBaseline::Unverified
             }
             _ => previous,
         };
-        let (code, cause, reason, recovery) = stop.describe();
+        let (cause, reason, recovery) = self.explain();
+        let (_, code) = cause.contract();
         let content = file.map(|file| Collected {
             baseline: file.display().to_string(),
-            result: CollectionResult::NotStored(Box::new(stop.details(cause))),
+            result: CollectionResult::NotStored(cause),
         });
         let failure = Failure {
             code,
@@ -512,47 +620,6 @@ impl Stop {
             previous_baseline,
         };
         Report::failed(failure, content)
-    }
-
-    fn details(&self, cause: &'static str) -> NotStored {
-        let mut details = NotStored {
-            cause,
-            paths: vec![],
-            inputs: vec![],
-            failed: vec![],
-            missing: vec![],
-            unexpected: vec![],
-            unaccounted: vec![],
-        };
-        let texts = |paths: &BTreeSet<PathBuf>| {
-            let paths = paths.iter().map(|path| path.display().to_string());
-            paths.collect::<Vec<_>>()
-        };
-        let names = |tests: &BTreeSet<TestId>| tests.iter().map(TestName::of).collect::<Vec<_>>();
-        match self {
-            Self::Dirty(paths) => details.paths = texts(paths),
-            Self::Changed { paths, inputs } => {
-                details.paths = texts(paths);
-                details.inputs.clone_from(inputs);
-            }
-            Self::TestsFailed(_, failed) => details.failed = names(failed),
-            Self::Run(CollectError::Mismatch(mismatch)) => {
-                let RunMismatch {
-                    missing,
-                    unexpected,
-                    bypassed,
-                    unreported,
-                    ..
-                } = &**mismatch;
-                let attempts = bypassed.union(unreported);
-                let unaccounted = attempts.map(|attempt| attempt.test.clone()).collect();
-                details.missing = names(missing);
-                details.unexpected = names(unexpected);
-                details.unaccounted = names(&unaccounted);
-            }
-            _ => {}
-        }
-        details
     }
 }
 
@@ -571,8 +638,8 @@ impl fmt::Display for Collected {
         write!(f, "baseline: {}\nresult: ", self.baseline)?;
         let stored = match &self.result {
             // The failure on standard error says why.
-            CollectionResult::NotStored(details) => {
-                return write!(f, "not stored ({})", details.cause);
+            CollectionResult::NotStored(cause) => {
+                return write!(f, "not stored ({})", cause.contract().0);
             }
             CollectionResult::NewCoverage(stored) => {
                 f.write_str("new coverage")?;

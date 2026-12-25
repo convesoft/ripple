@@ -19,10 +19,11 @@ use std::process::ExitStatus;
 
 pub use coverage::{AttemptCoverage, Coverage};
 pub use report::RunMismatch;
+pub(crate) use report::requested;
 
 use crate::build::{ArtifactId, BuildConfig, BuildOutput};
-use crate::interrupt;
 use crate::nextest::{TestBinaryId, TestId, TestPlan};
+use crate::process;
 
 /// The results of a run that matched its plan. Tests can still have failed.
 #[derive(Clone, Debug)]
@@ -92,7 +93,7 @@ pub fn collect(
         .env_remove(runner::TEST_NAME)
         // Standard output is for the result of Ripple.
         .stdout(io::stderr());
-    let status = interrupt::spawn(&mut command)?.wait()?;
+    let status = process::run(&mut command, process::NEXTEST_GRACE)?.status;
     let attempts = session.attempts(plan.suite())?;
     let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
     let recorded = attempts.profiles.keys().cloned().collect();

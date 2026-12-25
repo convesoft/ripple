@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use super::changes::SourceChanges;
 use super::rust::RustSource;
 use super::{ItemHash, SourcePath};
+use crate::process;
 
 /// Every input below one root, read from the working tree.
 #[derive(Clone, Debug)]
@@ -470,9 +471,7 @@ pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, Snaps
     }
     // A partial clone would otherwise fetch an object that it lacks.
     command.env("GIT_NO_LAZY_FETCH", "1");
-    let output = command
-        .output()
-        .map_err(|error| failure(error.to_string()))?;
+    let output = process::output(&mut command).map_err(|error| failure(error.to_string()))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {

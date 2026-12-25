@@ -2,15 +2,22 @@
 //! LLVM tools. The variable `MODE` tells the tests of the fixture how to disturb the collection.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::store::{DEFAULT_PATH, load};
 use cargo_ripple::baseline::{Gap, InputName, Revision, TestCoverage, Value};
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::nextest::{TestBinaryId, TestId};
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value as Json, json};
 
 mod common;
@@ -59,19 +66,10 @@ fn kill(signal: &str, pid: u32) {
     assert!(Command::new("kill").args([signal, &pid.to_string()]).status().unwrap().success());
 }
 
-/// The parent of nextest is Ripple, since Cargo replaces itself with nextest.
-fn ripple() -> u32 {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", parent_id())).unwrap();
-    let (_, fields) = stat.rsplit_once(')').unwrap();
-    fields.split_whitespace().nth(1).unwrap().parse().unwrap()
-}
-
-/// Nextest must end this test, since the signal went to Ripple alone.
-fn stop_ripple(signal: &str) {
-    std::fs::write(scratch("pid"), std::process::id().to_string()).unwrap();
-    kill(signal, ripple());
-    std::thread::sleep(Duration::from_secs(20));
-    std::fs::write(scratch("survived"), "").unwrap();
+/// Name this process in a file that appears in one step.
+fn announce(name: &str) {
+    std::fs::write(scratch("staged"), std::process::id().to_string()).unwrap();
+    std::fs::rename(scratch("staged"), scratch(name)).unwrap();
 }
 
 #[test]
@@ -103,12 +101,25 @@ fn disturbed() {
         "no record" => {
             std::fs::remove_file(profile.parent().unwrap().with_extension("json")).unwrap();
         }
-        "no report" => kill("-KILL", parent_id()),
+        "nextest dies" => {
+            announce("blocked");
+            kill("-KILL", parent_id());
+            // A signal leaves LLVM no chance to write a profile.
+            kill("-KILL", std::process::id());
+        }
+        "commit" => {
+            let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "moved"];
+            assert!(Command::new("git").args(identity).args(commit).status().unwrap().success());
+        }
         "edit" => std::fs::write("notes.txt", "changed").unwrap(),
         "replace" => std::fs::rename(scratch("other.sqlite"), baseline).unwrap(),
         "remove" => std::fs::remove_file(baseline).unwrap(),
-        "SIGTERM" => stop_ripple("-TERM"),
-        "SIGINT" => stop_ripple("-INT"),
+        "blocked test" => {
+            announce("blocked");
+            std::thread::sleep(Duration::from_secs(20));
+            announce("survived");
+        }
         other => panic!("{other}"),
     }
 }
@@ -120,6 +131,38 @@ fn ignored() {}
 #[cfg(feature = "extra")]
 #[test]
 fn extra() {}
+"##;
+
+/// Blocks a build. In one mode, only a child that ignores the signals is left to stop.
+const BUILD_SCRIPT: &str = r##"use std::process::Command;
+
+fn main() {
+    println!("cargo::rerun-if-env-changed=MODE");
+    let script = match &*std::env::var("MODE").unwrap() {
+        "blocked build" => "",
+        "stubborn build" => "trap '' INT TERM;",
+        _ => return,
+    };
+    let script = format!(
+        "{script} echo $$ > \"$SCRATCH/staged\"; mv \"$SCRATCH/staged\" \"$SCRATCH/blocked\"
+         for i in $(seq 20); do sleep 1; done; touch \"$SCRATCH/survived\""
+    );
+    Command::new("sh").args(["-c", &script]).status().unwrap();
+}
+"##;
+
+/// A test harness that can block while nextest lists its tests. It has none.
+const HARNESS: &str = r##"fn main() {
+    if std::env::var("MODE").unwrap() == "blocked listing" {
+        let scratch = std::path::PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+        // Nextest starts two of these at once.
+        let staged = scratch.join(std::process::id().to_string());
+        std::fs::write(&staged, std::process::id().to_string()).unwrap();
+        std::fs::rename(staged, scratch.join("blocked")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        std::fs::write(scratch.join("survived"), "").unwrap();
+    }
+}
 "##;
 
 /// A small workspace without Git, ignore rules, lockfile, or build output.
@@ -162,35 +205,75 @@ impl Project {
         self.environment.insert(name.into(), value.into());
     }
 
-    fn run(&self, root: &Path, args: &[&str]) -> Output {
-        Command::new(RIPPLE)
+    fn command(&self, root: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(RIPPLE);
+        command
             .args(args)
             .current_dir(root)
             .env_clear()
-            .envs(&self.environment)
-            .output()
-            .unwrap()
+            .envs(&self.environment);
+        command
+    }
+
+    fn run(&self, root: &Path, args: &[&str]) -> Output {
+        self.command(root, args).output().unwrap()
     }
 
     fn collect_with(&self, args: &[&str]) -> (Json, Output) {
         let args = [&["ripple", "collect", "--full", "--json"], args].concat();
         let output = self.run(&self.root(), &args);
+        (self.report(&output), output)
+    }
+
+    fn report(&self, output: &Output) -> Json {
         let report: Json = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error}: {output:?}"));
         assert_eq!(report["report"], "collect");
         assert_eq!(report["version"], 1);
-        // Whatever happened, nothing private stays behind.
+        self.assert_no_private_files();
+        report
+    }
+
+    /// Whatever happened, nothing private stays behind.
+    fn assert_no_private_files(&self) {
         let private = fs::read_dir(self.root().join("target/ripple"));
         for entry in private.into_iter().flatten() {
             let name = entry.unwrap().file_name();
             assert!(!name.to_string_lossy().starts_with("collect-"), "{name:?}");
         }
-        (report, output)
     }
 
     /// Collect into a directory of its own outside the workspace.
     fn collect(&self) -> (Json, Output) {
-        self.collect_with(&["--baseline", "../store/baseline.sqlite"])
+        self.collect_suite(&[])
+    }
+
+    fn collect_suite(&self, suite: &[&str]) -> (Json, Output) {
+        self.collect_with(&[&["--baseline", "../store/baseline.sqlite", "--"], suite].concat())
+    }
+
+    /// Start a collection and wait until a process of the fixture blocks it. Returns the ID of
+    /// that process.
+    fn blocked(&mut self, mode: &str) -> (Child, u32) {
+        self.set("MODE", mode);
+        let marker = self.base.join("blocked");
+        let _ = fs::remove_file(&marker);
+        let args = [
+            "collect",
+            "--full",
+            "--json",
+            "--baseline",
+            "../store/baseline.sqlite",
+        ];
+        let ripple = self
+            .command(&self.root(), &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_until("the fixture blocks the collection", || marker.exists());
+        let pid = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+        (ripple, pid)
     }
 
     fn collected(&self) -> Json {
@@ -209,39 +292,87 @@ impl Project {
     /// Neither may change the directory of the baseline.
     fn refused(&mut self, mode: &str, cause: &str) -> Json {
         self.set("MODE", mode);
+        self.refused_suite(&[], cause)
+    }
+
+    fn refused_suite(&self, suite: &[&str], cause: &str) -> Json {
+        let stopped = |previous| {
+            let (report, output) = self.collect_suite(suite);
+            assert_stopped(&report, &output, cause, previous);
+            report
+        };
         let aside = self.base.join("aside");
         fs::rename(self.store(), &aside).unwrap();
-        self.stopped(cause, "absent");
+        stopped("absent");
         assert!(!self.store().exists());
         fs::rename(aside, self.store()).unwrap();
 
         let before = listing(&self.store());
         assert!(!before.is_empty());
-        let report = self.stopped(cause, "intact");
+        let report = stopped("intact");
         assert_eq!(before, listing(&self.store()));
         report
     }
 
-    /// The outcome, the exit status, and the cause must agree with the contract.
     fn stopped(&self, cause: &str, previous: &str) -> Json {
         let (report, output) = self.collect();
-        let (outcome, status) = match cause {
-            "tests-failed" => ("tests-failed", 3),
-            "dirty-checkout"
-            | "missing-results"
-            | "changed-inputs"
-            | "no-usable-coverage"
-            | "replaced-baseline"
-            | "unreadable-baseline" => ("refused", 2),
-            _ => ("error", 1),
-        };
-        assert_eq!(report["cause"], cause, "{report}");
-        assert_eq!(report["result"], "not-stored");
-        assert_eq!(report["outcome"], outcome);
-        assert_eq!(output.status.code(), Some(status));
-        assert_eq!(report["failure"]["previous_baseline"], previous);
+        assert_stopped(&report, &output, cause, previous);
         report
     }
+}
+
+/// The outcome, the exit status, and the cause must agree with the contract. Every list is there.
+fn assert_stopped(report: &Json, output: &Output, cause: &str, previous: &str) {
+    let (outcome, status) = match cause {
+        "tests-failed" => ("tests-failed", 3),
+        "dirty-checkout"
+        | "missing-results"
+        | "changed-inputs"
+        | "no-tests"
+        | "conflicting-report"
+        | "no-usable-coverage"
+        | "replaced-baseline"
+        | "unreadable-baseline" => ("refused", 2),
+        _ => ("error", 1),
+    };
+    assert_eq!(report["cause"], cause, "{report}");
+    assert_eq!(report["result"], "not-stored");
+    assert_eq!(report["outcome"], outcome);
+    assert_eq!(output.status.code(), Some(status));
+    assert_eq!(report["failure"]["previous_baseline"], previous);
+    let lists = [
+        ("paths", &["dirty-checkout", "changed-inputs"][..]),
+        ("inputs", &["changed-inputs"]),
+        ("failed", &["tests-failed"]),
+        ("missing", &["missing-results"]),
+        ("unexpected", &["missing-results"]),
+        ("unaccounted", &["missing-results"]),
+    ];
+    for (list, causes) in lists {
+        let list = report[list].as_array().unwrap();
+        assert!(list.is_empty() || causes.contains(&cause), "{report}");
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < end, "{what}: not within a minute");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether a process still runs. One that only waits for its parent does not.
+fn runs(pid: u32) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+    stat.is_ok_and(|stat| {
+        let (_, state) = stat.rsplit_once(") ").unwrap();
+        !state.starts_with(['Z', 'X'])
+    })
+}
+
+fn signal(ripple: &Child, signal: Signal) {
+    kill_process(Pid::from_child(ripple), signal).unwrap();
 }
 
 fn test(name: &str) -> TestId {
@@ -443,11 +574,6 @@ fn the_nextest_arguments_choose_the_suite() {
     assert_eq!(status["state"], "usable", "{status}");
     assert_eq!(status["identity"], report["identity"]);
 
-    // An empty plan succeeds.
-    let (report, output) = project.collect_with(&args(&["-E", "none()"]));
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(report["tests"], 0);
-
     let before = listing(&project.store());
     for option in ["--no-run", "--archive-file=a", "--rerun=latest"] {
         let (report, output) = project.collect_with(&args(&[option]));
@@ -530,7 +656,9 @@ fn a_disturbed_run_leaves_the_previous_baseline_untouched() {
     assert_eq!(report["unaccounted"], json!([named("disturbed")]));
     assert_failure(&report, "app::cases disturbed", "collect again");
 
-    let report = project.refused("no report", "run-failed");
+    // Nextest stops before it runs a test.
+    project.set("MODE", "");
+    let report = project.refused_suite(&["--test-threads", "none"], "run-failed");
     assert_failure(&report, "reported no test results", "collect again");
 
     project.write("ws/notes.txt", "original");
@@ -673,24 +801,303 @@ fn a_baseline_that_changed_during_the_run_is_kept() {
     assert!(!project.root().join("target").exists());
 }
 
-/// The signal goes to Ripple alone, while a test runs.
+/// The signal goes to Ripple alone, as `kill` sends it.
 // @mara verifies REQ-PUBLISH-BASELINE
 // @mara verifies ADR-INTERRUPTION
 #[test]
-fn an_interrupted_collection_stops_its_tests_and_cleans_up() {
+fn an_interrupted_collection_stops_every_tool_and_cleans_up() {
     let mut project = workspace();
+    project.write("ws/build.rs", BUILD_SCRIPT);
+    project.write("ws/tests/harness.rs", HARNESS);
+    let harness = "\n[[test]]\nname = \"harness\"\nharness = false\n";
+    project.write("ws/Cargo.toml", &format!("{MANIFEST}{harness}"));
+    project.set("MODE", "");
     project.collected();
-    for signal in ["SIGTERM", "SIGINT"] {
-        let report = project.refused(signal, "interrupted");
-        assert_failure(&report, signal, "Collect again");
+    let before = listing(&project.store());
+    for (mode, name, number) in [
+        ("blocked build", "SIGINT", Signal::INT),
+        ("stubborn build", "SIGTERM", Signal::TERM),
+        ("blocked listing", "SIGINT", Signal::INT),
+        ("blocked listing", "SIGTERM", Signal::TERM),
+        ("blocked test", "SIGINT", Signal::INT),
+        ("blocked test", "SIGTERM", Signal::TERM),
+    ] {
+        let (ripple, pid) = project.blocked(mode);
+        signal(&ripple, number);
+        let output = ripple.wait_with_output().unwrap();
+        assert!(!runs(pid), "{mode}: {name} left the process behind");
         let survived = project.base.join("survived");
-        assert!(!survived.exists(), "nothing stopped the test");
-        let pid = fs::read_to_string(project.base.join("pid")).unwrap();
         assert!(
-            !Path::new("/proc").join(pid).exists(),
-            "the test still runs"
+            !survived.exists(),
+            "{mode}: {name} did not stop the process"
         );
+        let report = project.report(&output);
+        assert_stopped(&report, &output, "interrupted", "intact");
+        assert_failure(&report, name, "Collect again");
+        assert_eq!(before, listing(&project.store()));
     }
     project.set("MODE", "");
     assert_eq!(project.collected()["result"], "unchanged-coverage");
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn an_interruption_cancels_a_collection_that_waits_for_another_writer() {
+    let mut project = workspace();
+    project.collected();
+    let before = listing(&project.store());
+    // A new gap would change the baseline.
+    project.set("MODE", "lost");
+    let path = project.store().join("baseline.sqlite.lock");
+    let lock = File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let args = [
+        "collect",
+        "--full",
+        "--json",
+        "--baseline",
+        "../store/baseline.sqlite",
+    ];
+    let mut command = project.command(&project.root(), &args);
+    let ripple = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let files = format!("/proc/{}/fd", ripple.id());
+    wait_until("the collection opens the lock file", || {
+        let files = fs::read_dir(&files).unwrap().flatten();
+        files
+            .filter_map(|file| fs::read_link(file.path()).ok())
+            .any(|file| file == path)
+    });
+    signal(&ripple, Signal::TERM);
+    lock.unlock().unwrap();
+    let output = ripple.wait_with_output().unwrap();
+    let report = project.report(&output);
+    assert_stopped(&report, &output, "interrupted", "intact");
+    assert_eq!(before, listing(&project.store()));
+}
+
+/// The collection fails at once, and nobody reads its result.
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn a_signal_ends_ripple_again_after_the_collection() {
+    let mut project = Project::new();
+    project.write(
+        "bin/cargo",
+        "#!/bin/sh\ntouch \"$SCRATCH/started\"\nexit 1\n",
+    );
+    let cargo = project.base.join("bin/cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    project.set("CARGO", cargo.to_str().unwrap());
+    let (_reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let full = loop {
+        if let Err(error) = writer.write(&[0; 1 << 10]) {
+            break error;
+        }
+    };
+    assert_eq!(full.kind(), ErrorKind::WouldBlock);
+    writer.set_nonblocking(false).unwrap();
+    let mut command = project.command(&project.base, &["collect", "--full", "--json"]);
+    let command = command.stdout(OwnedFd::from(writer)).stderr(Stdio::null());
+    let mut ripple = command.spawn().unwrap();
+    let started = project.base.join("started");
+    wait_until("the collection starts", || started.exists());
+    // Ripple ignores a signal that comes before the collection has ended.
+    wait_until("the signal ends Ripple", || {
+        signal(&ripple, Signal::TERM);
+        ripple.try_wait().unwrap().is_some()
+    });
+}
+
+/// The test ends as well, since one that outlives nextest can write there later.
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn a_killed_nextest_leaves_the_previous_baseline_untouched() {
+    let mut project = workspace();
+    project.collected();
+    let before = listing(&project.store());
+    project.set("MODE", "nextest dies");
+    let args = ["--baseline", "../store/baseline.sqlite", "--", "disturbed"];
+    let args = [&["collect", "--full", "--json"], &args[..]].concat();
+    let output = project.run(&project.root(), &args);
+    let pid = fs::read_to_string(project.base.join("blocked")).unwrap();
+    let pid = pid.parse().unwrap();
+    wait_until("the test ends", || !runs(pid));
+    let report = project.report(&output);
+    assert_stopped(&report, &output, "run-failed", "intact");
+    assert_failure(&report, "reported no test results", "collect again");
+    assert_eq!(before, listing(&project.store()));
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_suite_without_tests_never_replaces_a_baseline() {
+    let project = workspace();
+    project.collected();
+    for suite in [
+        &["typo_filter"][..],
+        &["--no-tests=pass", "-E", "none()"],
+        &["--no-tests=fail", "typo_filter"],
+    ] {
+        let report = project.refused_suite(suite, "no-tests");
+        assert_failure(&report, "no test to run", "Correct the filters");
+    }
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn nextest_never_writes_its_report_over_the_baseline() {
+    let project = workspace();
+    project.collected();
+    symlink(project.store(), project.base.join("link")).unwrap();
+    for (path, refused) in [
+        ("../../../../store/baseline.sqlite", true),
+        ("../../../../store/baseline.sqlite.lock", true),
+        ("../../../../store/missing/../baseline.sqlite", true),
+        ("../../../../link/baseline.sqlite", true),
+        ("../../../../store/other.sqlite", false),
+    ] {
+        let config = format!("[profile.default.junit]\npath = \"{path}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        if refused {
+            // Without the directory, the link leads nowhere yet.
+            let report = project.refused_suite(&[], "conflicting-report");
+            assert_failure(&report, "profile `default`", "`junit.path`");
+            assert_failure(&report, "baseline.sqlite", "`--baseline`");
+        } else {
+            project.collected();
+            assert!(project.store().join("other.sqlite").exists());
+        }
+    }
+}
+
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies REQ-REFRESH-OUTCOME
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_commit_during_the_collection_is_a_change() {
+    let mut project = checkout();
+    project.collected();
+    let root = project.root();
+    commit(&root);
+    let before = listing(&project.store());
+    let assert_refused = |project: &Project| {
+        let start = git(&root, &["rev-parse", "HEAD"]);
+        let report = project.stopped("changed-inputs", "intact");
+        assert_ne!(start, git(&root, &["rev-parse", "HEAD"]));
+        assert_eq!(report["inputs"], json!(["revision"]), "{report}");
+        assert_eq!(report["paths"], json!([]));
+        assert_failure(&report, "revision", "Collect again");
+        assert_eq!(before, listing(&project.store()));
+    };
+
+    // While the tests run.
+    project.set("MODE", "commit");
+    assert_refused(&project);
+
+    // Between the first look at the checkout and the snapshot, where Cargo resolves the
+    // dependencies. The new commit leaves the checkout clean.
+    project.set("MODE", "");
+    let cargo = project.environment.get(OsStr::new("CARGO")).cloned();
+    let cargo = cargo.map_or("cargo".into(), |cargo| cargo.into_string().unwrap());
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *--all-features*)\n\
+         echo moved > notes.txt\n\
+         git -c user.name=Test -c user.email=test@example.com commit -qam moved;;\n\
+         esac\nexec '{cargo}' \"$@\"\n"
+    );
+    project.write("bin/cargo", &script);
+    let program = project.base.join("bin/cargo");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    project.set("CARGO", program.to_str().unwrap());
+    assert_refused(&project);
+}
+
+/// Two readers of a request must not take it for two different workspaces.
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies REQ-EXIT-STATUS
+#[test]
+fn an_ambiguous_request_reads_and_writes_no_workspace() {
+    let project = workspace();
+    for path in ["Cargo.toml", "src/lib.rs", "src/main.rs", "tests/cases.rs"] {
+        let source = fs::read_to_string(project.root().join(path)).unwrap();
+        project.write(&format!("other/{path}"), &source);
+    }
+    let roots = [project.root(), project.base.join("other")];
+    for root in &roots {
+        let output = project.run(root, &["collect", "--full"]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let stored = || {
+        roots
+            .each_ref()
+            .map(|root| listing(&root.join("target/ripple")))
+    };
+    let before = stored();
+    let other = "../other/Cargo.toml";
+    for (request, option) in [
+        (
+            &["--manifest-path", other, "--manifest-path"][..],
+            "--manifest-path",
+        ),
+        (
+            &["--manifest-path", other, "--manifest-path=Cargo.toml"],
+            "--manifest-path",
+        ),
+        (&["--manifest-path="], "--manifest-path"),
+        (&["--manifest-path", other, "--features"], "--features"),
+        (
+            &["--manifest-path", other, "-P", "a", "--profile=b"],
+            "--profile",
+        ),
+    ] {
+        for command in [
+            &["collect", "--full", "--json", "--"][..],
+            &["status", "--json", "--"],
+        ] {
+            let output = project.run(&project.root(), &[command, request].concat());
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["report"], "usage", "{report}");
+            assert_eq!(report["outcome"], "invalid-request");
+            assert_failure(&report, option, "cargo nextest run --help");
+        }
+        assert_eq!(before, stored());
+    }
+}
+
+/// The exit status then says nothing about the baseline, so the message has to.
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_result_that_nobody_reads_still_tells_that_the_baseline_is_new() {
+    let mut project = workspace();
+    let file = project.store().join("baseline.sqlite");
+    let lost = |project: &Project, json: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let args = ["collect", "--full", "--baseline", file.to_str().unwrap()];
+        let mut command = project.command(&project.root(), &[&args, json].concat());
+        let output = command.stdout(writer).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for json in [&["--json"][..], &[]] {
+        let message = lost(&project, json);
+        let published = format!("the new baseline was published at {}", file.display());
+        assert!(message.contains(&published), "{message}");
+        load(&file).unwrap().unwrap();
+        fs::remove_file(&file).unwrap();
+    }
+    project.set("MODE", "failure");
+    let message = lost(&project, &["--json"]);
+    assert!(message.contains("cannot write the result"), "{message}");
+    assert!(!message.contains("was published"), "{message}");
+    assert!(!file.exists());
 }
