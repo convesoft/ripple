@@ -34,3 +34,5 @@ Ruled out:
 - One `-E` option for a large plan. Linux rejects an argument of 128 KiB or more.
 - Reapplying the user's filters at execution. A partition would drop planned tests.
 - Nextest's libtest JSON as test evidence. It drops the binary kind and leaves backslashes unescaped.
+
+Review found three gaps. A second listing could lose a case, a plan could run under another profile, and replacing the filters could discard `--nocapture`. Each regression failed against the original implementation. Discovery now checks both inventories, except for cases hidden by an explicit nextest skip. `TestPlan::run_command` uses the request that established eligibility and preserves the test harness capture option. `pnpm run checks` passed all 14 tests on nextest 0.9.152.

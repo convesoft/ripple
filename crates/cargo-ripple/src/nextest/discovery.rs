@@ -24,8 +24,8 @@ pub struct Nextest {
     /// Options for every call. They choose packages, targets, features, the Cargo profile, the
     /// nextest profile, and configuration files. Never include a test filter.
     pub common_args: Vec<OsString>,
-    /// Options that only narrow or widen the eligible tests. They include filtersets, test names,
-    /// partitions, `--run-ignored`, `--ignore-default-filter`, and anything after `--`.
+    /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
+    /// and the test binary arguments starting with `--`.
     pub filter_args: Vec<OsString>,
 }
 
@@ -55,14 +55,11 @@ pub enum Presence {
     Absent,
 }
 
-/// Eligible tests to run. Only [`TestSuite::plan`] creates one.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TestPlan(BTreeSet<TestId>);
-
-impl TestPlan {
-    pub fn tests(&self) -> &BTreeSet<TestId> {
-        &self.0
-    }
+/// Eligible tests and the invocation that established their eligibility.
+#[derive(Clone, Debug)]
+pub struct TestPlan<'suite> {
+    nextest: &'suite Nextest,
+    tests: BTreeSet<TestId>,
 }
 
 impl Nextest {
@@ -88,15 +85,21 @@ impl Nextest {
             return Err(DiscoveryError::Incomplete(incomplete));
         }
 
+        let mut filtered = self.list(&[], &self.filter_args)?;
         let mut eligible = BTreeSet::new();
-        for (id, suite) in self.list(&[], &self.filter_args)? {
-            let Some(binary) = binaries.get(&id).filter(|b| b.path == suite.binary_path) else {
-                return Err(DiscoveryError::Changed(id));
+        for (id, binary) in &binaries {
+            let Some(suite) = filtered.remove(id).filter(|s| s.binary_path == binary.path) else {
+                return Err(DiscoveryError::Changed(id.clone()));
             };
+            // Only a skipped binary can omit its cases. A listed binary retains mismatches.
+            if suite.status != ListStatus::Listed && suite.testcases.is_empty() {
+                continue;
+            }
+            if suite.status != ListStatus::Listed || suite.testcases.keys().ne(binary.cases.iter())
+            {
+                return Err(DiscoveryError::Changed(id.clone()));
+            }
             for (name, case) in suite.testcases {
-                if !binary.cases.contains(&name) {
-                    return Err(DiscoveryError::Changed(id));
-                }
                 if case.matches() {
                     eligible.insert(TestId {
                         binary: id.clone(),
@@ -104,6 +107,9 @@ impl Nextest {
                     });
                 }
             }
+        }
+        if let Some((id, _)) = filtered.pop_first() {
+            return Err(DiscoveryError::Changed(id));
         }
         Ok(TestSuite {
             nextest: self.clone(),
@@ -156,6 +162,26 @@ impl Nextest {
             .args(&self.common_args);
         command
     }
+
+    // Nextest accepts one execution option among the libtest filters after `--`.
+    fn no_capture(&self) -> bool {
+        let mut args = self
+            .filter_args
+            .iter()
+            .skip_while(|arg| *arg != "--")
+            .skip(1);
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--") => break,
+                Some("--skip") => {
+                    args.next();
+                }
+                Some("--nocapture" | "--no-capture") => return true,
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 impl TestSuite {
@@ -183,24 +209,34 @@ impl TestSuite {
     }
 
     /// Keep the selected tests that are eligible. Drop excluded and stale identities.
-    pub fn plan<'a>(&self, selected: impl IntoIterator<Item = &'a TestId>) -> TestPlan {
-        let selected = selected.into_iter();
-        TestPlan(
-            selected
+    pub fn plan<'a>(&self, selected: impl IntoIterator<Item = &'a TestId>) -> TestPlan<'_> {
+        TestPlan {
+            nextest: &self.nextest,
+            tests: selected
+                .into_iter()
                 .filter(|test| self.eligible.contains(test))
                 .cloned()
                 .collect(),
-        )
+        }
+    }
+}
+
+impl TestPlan<'_> {
+    pub fn tests(&self) -> &BTreeSet<TestId> {
+        &self.tests
     }
 
     /// The `cargo nextest run` command for exactly this plan. The caller can append options that
     /// do not filter tests. For an empty plan, nextest runs nothing and exits with status 4.
     // @mara implements ADR-EXACT-EXECUTION
     // @mara implements ADR-TWO-INVENTORIES
-    pub fn run_command(&self, plan: &TestPlan) -> Command {
+    pub fn run_command(&self) -> Command {
         let mut command = self.nextest.command("run");
         command.args(["--ignore-default-filter", "--run-ignored", "all"]);
-        for filterset in filtersets(&plan.0) {
+        if self.nextest.no_capture() {
+            command.arg("--no-capture");
+        }
+        for filterset in filtersets(&self.tests) {
             command.args(["-E", &filterset]);
         }
         command

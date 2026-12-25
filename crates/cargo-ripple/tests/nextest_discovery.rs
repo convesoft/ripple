@@ -162,7 +162,7 @@ fn eligible_tests_and_their_plan_match_direct_nextest_runs() {
         assert_eq!(expected.len(), count, "{common:?} {filters:?}");
         assert_eq!(names(suite.eligible()), expected, "{common:?} {filters:?}");
 
-        let planned = suite.run_command(&suite.plan(suite.eligible()));
+        let planned = suite.plan(suite.eligible()).run_command();
         assert_eq!(executed(&dir, planned), expected, "{common:?} {filters:?}");
     }
 }
@@ -201,15 +201,80 @@ fn a_plan_runs_only_its_eligible_identities() {
 
     let plan = suite.plan(&selected);
     assert_eq!(plan.tests(), &selected[..3].iter().cloned().collect());
-    let run = suite.run_command(&plan);
+    let run = plan.run_command();
     assert_eq!(executed(&dir, run), names(&selected[..3]));
 
-    let empty = suite
-        .run_command(&suite.plan(&selected[3..]))
-        .output()
-        .unwrap();
+    let empty = suite.plan(&selected[3..]).run_command().output().unwrap();
     assert_eq!(empty.status.code(), Some(4), "{}", stderr(&empty));
     assert!(stderr(&empty).contains("Starting 0 tests"));
+}
+
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn losing_a_case_between_listings_invalidates_discovery() {
+    let dir = workspace();
+    let manifest = dir.path().join("first/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[[test]]\nname = \"changing\"\nharness = false\n");
+    fs::write(manifest, text).unwrap();
+    fs::write(
+        dir.path().join("first/tests/changing.rs"),
+        r#"fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") && !args.iter().any(|a| a == "--ignored") {
+        println!("stable: test");
+        if std::fs::File::create_new("first-listing").is_ok() {
+            println!("transient: test");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let result = nextest(&dir, &["--test", "changing"], &[]).discover();
+    assert!(
+        matches!(result, Err(DiscoveryError::Changed(id)) if id.nextest_id == "first::changing")
+    );
+}
+
+// @mara verifies ADR-EXACT-EXECUTION
+#[test]
+fn each_plan_runs_under_its_own_profile() {
+    let dir = workspace();
+    let default = nextest(&dir, &[], &[]).discover().unwrap();
+    let quick = nextest(&dir, &["-P", "quick"], &[]).discover().unwrap();
+    let read = test("second", "second::cases", "read");
+    let perf = test("second", "second::perf", "read");
+    let all = default.plan([&read, &perf]);
+    let limited = quick.plan(all.tests());
+    assert_eq!(executed(&dir, limited.run_command()), names([&read]));
+    assert_eq!(executed(&dir, all.run_command()), names([&read, &perf]));
+}
+
+// @mara verifies ADR-EXACT-EXECUTION
+#[test]
+fn planned_runs_preserve_nextests_capture_mode() {
+    let dir = workspace();
+    fs::write(
+        dir.path().join("first/src/lib.rs"),
+        "#[test] fn read() { println!(\"visible output\"); }",
+    )
+    .unwrap();
+    for args in [
+        &["--", "--nocapture"][..],
+        &["--", "--no-capture", "read"],
+        &["--", "--skip", "--nocapture"],
+    ] {
+        let request = nextest(&dir, &["-p", "first", "--lib"], args);
+        let suite = request.discover().unwrap();
+        let direct = direct(&request, "run", &[]).output().unwrap();
+        let planned = suite.plan(suite.eligible()).run_command().output().unwrap();
+        assert!(direct.status.success(), "{}", stderr(&direct));
+        assert!(planned.status.success(), "{}", stderr(&planned));
+        let printed =
+            |run: &Output| String::from_utf8_lossy(&run.stdout).contains("visible output");
+        assert_eq!(printed(&planned), printed(&direct), "{args:?}");
+    }
 }
 
 // @mara verifies REQ-TEST-SCOPE
@@ -255,10 +320,10 @@ fn a_skipped_binary_stays_in_the_inventory_and_a_renamed_one_leaves_it() {
     assert_eq!(after.presence(&skipped[0]), Presence::Excluded);
 
     // Nextest rejects the stale ID. The current plan omits it and keeps the live test.
-    let stale = before.run_command(&before.plan([&old])).output().unwrap();
+    let stale = before.plan([&old]).run_command().output().unwrap();
     assert_eq!(stale.status.code(), Some(94));
     assert!(stderr(&stale).contains("didn't match any binary IDs"));
-    let run = after.run_command(&after.plan([&old, &new]));
+    let run = after.plan([&old, &new]).run_command();
     assert_eq!(executed(&dir, run), names([&new]));
 }
 
@@ -343,11 +408,11 @@ fn a_plan_can_name_unusual_and_very_many_tests() {
 
     let unusual = ["a b", "p(q), r", "back\\slash", "é/x", " lead"]
         .map(|name| test("second", "second::custom", name));
-    let run = suite.run_command(&suite.plan(&unusual));
+    let run = suite.plan(&unusual).run_command();
     assert_eq!(executed(&dir, run), names(&unusual));
 
     // Leave one test out so an unrestricted run would differ.
     let many: BTreeSet<_> = suite.eligible().iter().skip(1).cloned().collect();
-    let run = suite.run_command(&suite.plan(&many));
+    let run = suite.plan(&many).run_command();
     assert_eq!(executed(&dir, run), names(&many));
 }
