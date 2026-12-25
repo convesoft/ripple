@@ -474,7 +474,7 @@ fn replace(
     let mut list = || {
         let reserved = config.reserve().map_err(Stop::Setup)?;
         let output = config.build(&parts.build).map_err(Stop::Build)?;
-        let declared = workspace.configuration.runtime_paths(&base.root);
+        let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();
         let requested = requested.map(|path| nextest.working_directory.join(path));
         reserved.link(declared, requested).map_err(Stop::Setup)?;

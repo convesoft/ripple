@@ -6,6 +6,8 @@ The Rust library defines shared types for source items, tests, and build artifac
 
 If a test finds a file by its place beside a built program, such as `target/tool-1.0/tool` from `target/debug/app`, declare the file under `runtime` in `[workspace.metadata.ripple]`. A collection then links it to the same place beside its own programs. It refuses to start the tests if the build writes something there itself. [ADR-RUNTIME-LINKS](docs/collection.mara.md) has the details.
 
+Ripple compares a `runtime` file, so any change to it leads to the full suite. If your workspace builds the file from the code under test, as Mara builds its Node addon `target/debug/libmara_node.so`, declare it under `built` instead. Ripple then links the file but does not compare it, so a change that shows only in the file selects no test. Add a path rule that selects the tests of the file when its sources change, as Mara's rule selects the host tests for the sources of the addon. [ADR-BUILT-FILES](docs/collection.mara.md) shows both.
+
 [`@convesoft/ripple`](packages/ripple/README.md) gives Node programs the same reports. It is not on npm yet.
 
 - [docs/index.mara.md](docs/index.mara.md) is the entry to the documentation, kept with [Mara](https://github.com/convesoft/mara).

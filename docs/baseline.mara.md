@@ -222,7 +222,7 @@ A writer names the identity it started from, or states that there was no baselin
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
 
-The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own.
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own. So does a file declared under `built`, with the text value `declared`, because Ripple does not compare the file itself.
 
 Store a value as text only if Ripple knows the option or setting by name and knows that it holds no secret. These are the tool versions, host, target, packages, features, and the names of the Cargo and nextest profiles. So are the compiler, wrapper, and linker settings, which name one program each, and the known sources of compiler flags, which must hold no secret. Everything else is a digest:
 

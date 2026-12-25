@@ -1,4 +1,4 @@
-//! Links declared runtime files into the private build directory, where the tests of a collection
+//! Links declared files into the private build directory, where the tests of a collection
 //! look for them.
 
 use std::collections::BTreeSet;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::BuildConfig;
 use super::wrapper::{LINK_NAME, PLAN_NAME};
 use crate::baseline::store::{StoreError, overwrites};
-use crate::config::real;
+use crate::config::{place_below, real};
 use crate::process;
 
 const LOCK_NAME: &str = "collection.lock";
@@ -217,11 +217,13 @@ impl BuildConfig {
 impl Reserved<'_> {
     /// Link every declared file that lies below an ordinary output directory and exists. Call this
     /// after the build, so that it meets what the build put there. Nothing is ever replaced.
+    /// Each file comes with the key that declares it and its name there.
     // @mara implements REQ-RUNTIME-FILES
     // @mara implements ADR-RUNTIME-LINKS
+    // @mara implements ADR-BUILT-FILES
     pub(crate) fn link<'a>(
         &self,
-        declared: impl IntoIterator<Item = (&'a String, PathBuf)>,
+        declared: impl IntoIterator<Item = (&'static str, &'a String, PathBuf)>,
         requested: Option<PathBuf>,
     ) -> io::Result<()> {
         let counterparts = self.config.counterparts(requested);
@@ -229,8 +231,7 @@ impl Reserved<'_> {
             version: RECORD_VERSION,
             ..Record::default()
         };
-        for (name, path) in declared {
-            let is_file = is_file(&path)?;
+        for (key, name, path) in declared {
             for Counterpart { ordinary, private } in &counterparts {
                 let Some(below) = below(ordinary, &path) else {
                     continue;
@@ -238,15 +239,15 @@ impl Reserved<'_> {
                 let link = Path::new(private).join(&below);
                 if let Some(place) = self.config.obstacle(&link)? {
                     return Err(io::Error::other(format!(
-                        "the tests need the declared runtime path `{name}` at {}, but {} exists \
-                         there already. If the build makes it, remove `{name}` from `runtime`. \
+                        "the tests need the declared path `{name}` at {}, but {} exists \
+                         there already. If the build makes it, remove `{name}` from `{key}`. \
                          Otherwise remove {}",
                         self.config.root.join(&link).display(),
                         place.display(),
                         place.display()
                     )));
                 }
-                if is_file {
+                if is_file(key, name, &path)? {
                     record.links.insert(Link {
                         path: link,
                         target: ordinary.join(&below),
@@ -287,10 +288,14 @@ impl Reserved<'_> {
     }
 }
 
-/// A directory that appears here during the build gets no link. The context refuses it later.
-fn is_file(path: &Path) -> io::Result<bool> {
+/// Whether the declared file exists. Anything else in its place is an error.
+fn is_file(key: &str, name: &str, path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
-        Ok(found) => Ok(found.is_file()),
+        Ok(found) if found.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "`{key}` names `{name}`, but {} is no regular file. Declare each file by its own path",
+            path.display()
+        ))),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(false)
         }
@@ -301,12 +306,8 @@ fn is_file(path: &Path) -> io::Result<bool> {
 /// The place of a declared file below the canonical `directory`. It follows the text of `path` where
 /// that leads down from there, and otherwise the directory that the system finds the file in.
 fn below(directory: &Path, path: &Path) -> Option<PathBuf> {
-    let mut above = path.ancestors().skip(1);
-    if let Some(above) = above.find(|above| real(above) == directory) {
-        let below = path.strip_prefix(above).ok()?;
-        if !below.components().any(|part| part == Component::ParentDir) {
-            return Some(below.into());
-        }
+    if let Some(below) = place_below(directory, path) {
+        return Some(below);
     }
     let parent = path.parent()?.canonicalize().ok()?;
     let below = parent.strip_prefix(directory).ok()?;

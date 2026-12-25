@@ -1,10 +1,8 @@
 ---
 title: Keep a baseline usable when a declared runtime file is rebuilt
-status: todo
+status: in-progress
 type: bug
 priority: critical
-tags:
-  - maintainer
 parent: rpl-9ybw0t
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-25T22:21:08Z
@@ -34,7 +32,26 @@ Recommendation: let a project declare a file that Ripple links and does not put 
 
 Alternative: treat a changed `runtime` file as a changed path, and let a rule name its tests. The digest differs even between two builds of one commit, so `mara::hosts` would then run on nearly every selection.
 
-- [ ] Decide how a project declares a file that the workspace builds.
-- [ ] Record the contract in Mara, then link such a file without a context input.
-- [ ] Test an edit with a rebuilt file, a rebuilt file without an edit, and a missing file.
+- [x] Decide how a project declares a file that the workspace builds.
+- [x] Record the contract in Mara, then link such a file without a context input.
+- [x] Test an edit with a rebuilt file, a rebuilt file without an edit, and a missing file.
 - [ ] Repeat the first four rows of the table in Mara.
+
+## Summary of Changes
+
+The maintainer decided that a project can declare a file that Ripple links but does not compare. The key is `built` in the `ripple` table, beside `runtime`. [ADR-BUILT-FILES](../docs/collection.mara.md) holds the contract.
+
+- A collection links a `built` file with the mechanism of `runtime`. Its content, its absence, and a rebuild change no answer.
+- The declaration is the context input `built:<path>` with the value `declared`, so a change to the list makes a baseline incompatible.
+- A path outside the target directory, or one that `runtime` names too, is an error in the configuration.
+- A declared path that turns out to be a directory after the build now ends the collection with `setup-failed` before the tests. For `runtime`, the context refused it after the tests.
+
+Proof: six new tests in `crates/cargo-ripple/tests/runtime_files.rs` drive the built binary on disposable projects. All six failed before the change, because the key was unknown. `pnpm run checks` passes with the change.
+
+Ruled out:
+
+- Leaving the list out of the context, as for path rules. The tests of a baseline collected before the change could have taken another way through the code.
+- Checking the paths while finding the context. `status` and `select` would then accept a wrong path until a baseline exists.
+- Following links to the place of a `built` file, as for `runtime`. The answer would depend on what exists in the target directory, so a fresh worktree could refuse a path that the collection accepted.
+
+Open: the table must be repeated in Mara after the merge. The lead arranges that, so the issue stays in progress.

@@ -125,6 +125,11 @@ impl CurrentInputs {
             let value = request.runtime(name)?;
             inputs.insert(InputName::Runtime(name.clone()), value);
         }
+        // @mara implements ADR-BUILT-FILES
+        for name in &workspace.configuration.built {
+            let value = Value::Text("declared".into());
+            inputs.insert(InputName::Built(name.clone()), value);
+        }
         inputs.insert(InputName::Options, request.options()?);
         // Whatever is left.
         let mut rest = request.settings.take(|_| true);
