@@ -70,9 +70,11 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 
 For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests.
 
-Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal.
+Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal. Neither can a request that builds other packages or targets than the baseline. Ripple then looks for the test in the whole workspace.
 
-If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. Respect the user's exclusions in both cases.
+If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. An incompatible baseline requires one too, and the report then names the inputs that differ. Respect the user's exclusions in both cases. Every stored test needs a refresh in a full collection, so refuse it if the request excludes one of them.
+
+If no test needs a refresh, run none and advance the comparison point.
 
 Advance the comparison point for the whole baseline only after every affected test has a result and all checks pass. If the baseline is missing, unreadable, or in an unsupported format, refuse the update. Preserve existing data and explain how to collect in full.
 

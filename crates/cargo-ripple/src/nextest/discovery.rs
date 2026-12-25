@@ -10,6 +10,7 @@ use std::process::{Command, ExitStatus};
 use serde::Deserialize;
 use target_spec::summaries::PlatformSummary;
 
+use super::options::Options;
 use super::{Nextest, TestBinaryId, TestId};
 use crate::PackageName;
 use crate::process;
@@ -81,7 +82,7 @@ impl Nextest {
         }
 
         let (filtered, _) = self.list(&[], &self.filter_args)?;
-        let eligible = matching_cases(&binaries, filtered)?;
+        let eligible = matching_cases(&binaries, filtered, self.omits_binaries())?;
         Ok(TestSuite {
             nextest: self.clone(),
             binaries,
@@ -125,6 +126,13 @@ impl Nextest {
             .args(["nextest", subcommand])
             .args(&self.common_args);
         command
+    }
+
+    /// Whether the filtered listing can lack whole binaries of the complete one.
+    fn omits_binaries(&self) -> bool {
+        let end = self.filter_args.iter().position(|arg| arg == "--");
+        let options = &self.filter_args[..end.unwrap_or(self.filter_args.len())];
+        Options::parse(options).has("--platform-filter")
     }
 
     // Nextest accepts one execution option among the libtest filters after `--`.
@@ -198,9 +206,19 @@ impl TestSuite {
         let (filtered, _) = self
             .nextest
             .list(&scope, &["-E".into(), filterset.into()])?;
-        let mut tests = matching_cases(&self.binaries, filtered)?;
+        let mut tests = matching_cases(&self.binaries, filtered, false)?;
         tests.retain(|test| self.eligible.contains(test));
         Ok(tests)
+    }
+
+    /// The same suite as if the request did not exclude these tests. Absent tests stay absent.
+    // @mara implements ADR-TWO-INVENTORIES
+    pub(crate) fn including<'a>(&self, tests: impl IntoIterator<Item = &'a TestId>) -> Self {
+        let mut suite = self.clone();
+        let tests = tests.into_iter();
+        let excluded = tests.filter(|test| self.presence(test) == Presence::Excluded);
+        suite.eligible.extend(excluded.cloned());
+        suite
     }
 
     /// Keep the selected tests that are eligible. Drop excluded and stale identities.
@@ -242,16 +260,21 @@ impl TestPlan<'_> {
     }
 }
 
-/// The cases that a filtered listing of the same build matches.
+/// The cases that a filtered listing of the same build matches. A missing binary is an error unless
+/// the listing `omits_binaries`.
 fn matching_cases(
     binaries: &BTreeMap<TestBinaryId, TestBinary>,
     mut filtered: BTreeMap<TestBinaryId, ListedSuite>,
+    omits_binaries: bool,
 ) -> Result<BTreeSet<TestId>, DiscoveryError> {
     let mut matching = BTreeSet::new();
     for (id, binary) in binaries {
-        let Some(suite) = filtered
-            .remove(id)
-            .filter(|s| s.binary_path == binary.path && s.binary_name == binary.name)
+        let found = filtered.remove(id);
+        if found.is_none() && omits_binaries {
+            continue;
+        }
+        let Some(suite) =
+            found.filter(|s| s.binary_path == binary.path && s.binary_name == binary.name)
         else {
             return Err(DiscoveryError::Changed(id.clone()));
         };

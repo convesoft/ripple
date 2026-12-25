@@ -199,8 +199,7 @@ fn explain_fallback(
         }
         Fallback::UnboundedChange => {
             let changes = changes.into_iter().flatten();
-            let unbounded =
-                changes.filter(|(_, (_, found))| matches!(found.effect, Effect::Unbounded { .. }));
+            let unbounded = changes.filter(|(_, (_, found))| found.is_unbounded());
             let paths = listed(unbounded.map(|(path, _)| text(path)));
             (
                 format!("Ripple cannot tell which tests these changes affect: {paths}"),

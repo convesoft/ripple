@@ -163,6 +163,8 @@ pub(crate) struct Parts {
     pub build: Vec<OsString>,
     /// For every nextest command, without the options above.
     pub suite: Vec<OsString>,
+    /// As `suite`, but for every package and target of the workspace. The features stay.
+    pub whole: Vec<OsString>,
     /// Which of the built tests are eligible.
     pub filters: Vec<OsString>,
     /// Only for `cargo nextest run`.
@@ -275,6 +277,7 @@ impl Options {
     pub fn parts(self) -> Result<Parts, OsString> {
         let mut parts = Parts {
             filters: self.words,
+            whole: vec!["--workspace".into(), "--all-targets".into()],
             ..Parts::default()
         };
         for Other { name, values } in self.other {
@@ -286,6 +289,9 @@ impl Options {
             if *option == "-Z" {
                 parts.global.push(arg);
             } else {
+                if *option == "--ignore-rust-version" {
+                    parts.whole.push(arg.clone());
+                }
                 parts.build.push(arg.clone());
                 parts.suite.push(arg);
             }
@@ -296,33 +302,41 @@ impl Options {
                 "--config" | "--frozen" | "--locked" | "--offline" => parts.global.push(arg),
                 // [`Nextest::manifest_path`](super::Nextest::manifest_path) gives it to every part.
                 "--manifest-path" => {}
-                "--package"
-                | "--exclude"
-                | "--workspace"
-                | "--all"
-                | "--features"
+                "--package" | "--exclude" | "--workspace" | "--all" => {
+                    parts.build.push(arg.clone());
+                    parts.suite.push(arg);
+                }
+                "--features"
                 | "--all-features"
                 | "--no-default-features"
                 | "--release"
                 | "--target" => {
                     parts.build.push(arg.clone());
+                    parts.whole.push(arg.clone());
                     parts.suite.push(arg);
                 }
                 // Nextest gave its own meaning to the names that Cargo uses.
                 "--cargo-profile" => {
                     parts.build.push(joined("--profile", value.as_ref()));
+                    parts.whole.push(arg.clone());
                     parts.suite.push(arg);
                 }
                 "--build-jobs" => {
                     parts.build.push(joined("--jobs", value.as_ref()));
+                    parts.whole.push(arg.clone());
                     parts.suite.push(arg);
                 }
                 "--profile"
                 | "--config-file"
                 | "--tool-config-file"
-                | "--platform-filter"
-                | "--override-version-check" => parts.suite.push(arg),
-                "--filterset"
+                | "--override-version-check" => {
+                    parts.whole.push(arg.clone());
+                    parts.suite.push(arg);
+                }
+                // Nextest leaves the binaries of the other platform out of a listing without
+                // saying so. Among the common options, it would make them look deleted.
+                "--platform-filter"
+                | "--filterset"
                 | "--filter-expr"
                 | "--ignore-default-filter"
                 | "--partition"

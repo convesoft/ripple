@@ -131,7 +131,7 @@ Use one comparison point for the whole baseline. In Git, use the revision of the
 
 Before advancing the comparison point, account for every test in the baseline's scope. Rerun affected tests and retain valid evidence for unaffected tests. A filter that hides a test cannot establish that the test was unaffected.
 
-If an input change makes incremental reuse unsafe, Ripple chooses a full collection and names the paths that caused it. Publish the comparison point and coverage together. A failure leaves both intact.
+If an input change makes incremental reuse unsafe, Ripple chooses a full collection and names the paths that caused it. If the context or the path base differs, it names those inputs instead. Publish the comparison point and coverage together. A failure leaves both intact.
 
 Comparing all paths against old collection revisions can bring back a change that a refresh already handled. Rewriting every test's collection revision would falsely suggest that each test ran again.
 

@@ -40,6 +40,7 @@ pub struct Comparison<'a> {
 /// What the second step needs from the requested build.
 #[derive(Clone, Debug)]
 pub struct Listing {
+    /// The tests to judge. A refresh adds the stored tests that the request excludes.
     pub eligible: BTreeSet<TestId>,
     /// From [`Configuration::matches`] with every changed path.
     ///
@@ -74,6 +75,12 @@ pub struct PathEffect<'a> {
     pub covering: BTreeSet<&'a TestId>,
     /// Every program that those tests ran.
     pub programs: BTreeSet<&'a ArtifactId>,
+}
+
+impl PathEffect<'_> {
+    pub fn is_unbounded(&self) -> bool {
+        matches!(self.effect, Effect::Unbounded { .. })
+    }
 }
 
 /// From the narrowest to the widest. The two widest have at least one cause.
@@ -178,8 +185,7 @@ pub fn select<'a, E>(
     list: impl FnOnce() -> Result<Listing, E>,
 ) -> Result<Selection<'a>, Unlisted<'a, E>> {
     let Effects { paths, differing } = Effects::of(comparison);
-    let unbounded = |path: &PathEffect| matches!(path.effect, Effect::Unbounded { .. });
-    let answer = if paths.values().any(unbounded) {
+    let answer = if paths.values().any(PathEffect::is_unbounded) {
         Answer::FullSuite
     } else {
         let Listing { eligible, rules } = match list() {

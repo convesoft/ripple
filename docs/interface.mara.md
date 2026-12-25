@@ -313,19 +313,36 @@ If a baseline exists and Ripple cannot find out the current inputs, the outcome 
 | Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
 | Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
 
-The field `result` of the `collect` report is `new-coverage`, `unchanged-coverage`, or `not-stored`. The first two mean that the baseline was replaced. They come with the fields that `status` reports about a baseline, the number of tests, and the reason for each loss of coverage. Coverage is unchanged if the same tests have the same hits and gaps as in the previous baseline. The refresh point advances either way.
+The field `result` of the `collect` report is `new-coverage`, `unchanged-coverage`, or `not-stored`. The first two mean that the baseline was replaced. They come with the fields that `status` reports about a baseline. Coverage is unchanged if the same tests have the same hits and gaps as in the previous baseline. The refresh point advances either way.
+
+The report adds these fields. A list that does not apply is empty.
+
+| Field | Results | Content |
+| --- | --- | --- |
+| `tests` | Stored | The number of tests in the baseline. |
+| `ran` | Stored | The number of tests that ran in this collection. |
+| `retained` | Stored | The number of tests that kept their earlier evidence. |
+| `removed` | Stored | The stored tests that no longer exist. Their evidence is gone from the baseline. |
+| `losses` | Stored | The reason for each loss of coverage in a test that ran. |
+| `fallback_paths` | All | The changed paths with the effect `unbounded`. They made `collect --diff` run the full eligible suite. |
+| `reasons` | All | Why the baseline does not fit, as `select` reports it. This too made `collect --diff` run the full eligible suite. |
+| `hidden` | `not-stored` | The stored tests that need a refresh but that the request excludes. |
+
+`fallback_paths` and `reasons` are also there if the full collection fails or is refused. They are empty for `collect --full` and if the collection stops before Ripple has compared the workspace with the baseline.
 
 With `not-stored`, the field `cause` holds one of these codes. An error before Ripple knows the place of the baseline has no `result`.
 
 | Outcome | Causes |
 | --- | --- |
-| `refused` | `dirty-checkout`, `conflicting-report`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline` |
+| `refused` | `dirty-checkout`, `conflicting-report`, `no-tests`, `changed-inputs`, `missing-results`, `no-usable-coverage`, `replaced-baseline`, `unreadable-baseline`, `missing-baseline`, `hidden-tests` |
 | `tests-failed` | `tests-failed` |
 | `error` | `invalid-workspace`, `unreadable-checkout`, `setup-failed`, `unknown-inputs`, `build-failed`, `discovery-failed`, `run-failed`, `storage-failed`, `interrupted` |
 
 A run with a failed test is `tests-failed` even if other tests have no result, because nextest cancels the rest after a failure by default. It stores nothing.
 
-A collection that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. The nextest option `--no-tests` has no effect.
+A `collect --full` that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. `collect --diff` needs no such refusal, because a filter cannot remove a stored test. The nextest option `--no-tests` has no effect.
+
+`missing-baseline` and `hidden-tests` come only from `collect --diff`. Without a baseline there is nothing to refresh, so the recovery is `cargo ripple collect --full`.
 
 `conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, its temporary file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. It checks before the build, and again right before nextest starts, since a build script can change the configuration. The second check uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
 

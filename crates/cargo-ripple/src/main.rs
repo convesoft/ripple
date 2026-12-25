@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cargo_ripple::capabilities::capabilities;
-use cargo_ripple::collect::{Collected, collect};
+use cargo_ripple::collect::{Collected, Mode, collect};
 use cargo_ripple::nextest::Nextest;
 use cargo_ripple::report::{Content, Report, Usage};
 use cargo_ripple::select::select;
 use cargo_ripple::status::status;
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 
 /// Run only the tests a change affects.
 #[derive(Debug, Parser)]
@@ -26,6 +26,7 @@ use clap::{Parser, Subcommand};
         cargo ripple capabilities\n  \
         cargo ripple capabilities --json\n  \
         cargo ripple collect --full\n  \
+        cargo ripple collect --diff\n  \
         cargo ripple select\n  \
         cargo ripple status"
 )]
@@ -47,15 +48,21 @@ enum Command {
         cargo ripple capabilities --json | jq -r .build")]
     Capabilities,
     /// Run the suite with coverage and store what each test ran as the baseline
+    #[command(group = ArgGroup::new("mode").args(["full", "diff"]).required(true))]
     #[command(after_help = "Examples:\n  \
         Collect the whole suite:\n    \
         cargo ripple collect --full\n  \
+        Refresh only the tests that the changes since then affect:\n    \
+        cargo ripple collect --diff\n  \
         Collect a suite with a feature and read the result in a script:\n    \
         cargo ripple collect --full --json -- --features slow | jq -r .result")]
     Collect {
         /// Run every eligible test and replace the whole baseline
-        #[arg(long, required = true)]
+        #[arg(long)]
         full: bool,
+        /// Run the affected tests and keep the stored coverage of the others
+        #[arg(long)]
+        diff: bool,
         /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
         #[arg(long, value_name = "PATH")]
         baseline: Option<PathBuf>,
@@ -107,13 +114,18 @@ fn main() -> ExitCode {
     let printed = match Cli::try_parse_from(&args) {
         Ok(cli) => match cli.command {
             Command::Capabilities => print(&capabilities(), cli.json),
-            // The parser requires `--full`, the only mode so far.
+            // The parser accepts exactly one of the two modes.
             Command::Collect {
                 full: _,
+                diff,
                 baseline,
                 nextest_args,
             } => match request(nextest_args) {
-                Ok(nextest) => print_collected(&collect(&nextest, baseline.as_deref()), cli.json),
+                Ok(nextest) => {
+                    let mode = if diff { Mode::Diff } else { Mode::Full };
+                    let report = collect(&nextest, baseline.as_deref(), mode);
+                    print_collected(&report, cli.json)
+                }
                 Err(usage) => print(&usage, cli.json),
             },
             Command::Select {
