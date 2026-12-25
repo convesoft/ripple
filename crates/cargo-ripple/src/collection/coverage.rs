@@ -18,7 +18,7 @@ use super::runner::Profiles;
 use crate::build::{ArtifactId, BuildOutput};
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
-use crate::nextest::{Platforms, TestBinaryId, TestId};
+use crate::nextest::{Platforms, TestBinaryId, TestSuite};
 
 /// What a test process and its instrumented descendants ran.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -95,20 +95,17 @@ const CODE_REGION: u64 = 0;
 
 impl Export {
     /// A test can replace itself with the same binary running a different test.
-    /// Even the PID and build ID agree then. A zero count for the named test
-    /// shows that its profile is missing. A custom harness may have no such symbol.
-    fn missed_test(&self, test: &str) -> bool {
-        let mut found = false;
-        for function in self.data.iter().flat_map(|data| &data.functions) {
-            let name = format!("{:#}", rustc_demangle::demangle(&function.name));
-            if name.split_once("::").is_some_and(|(_, path)| path == test) {
-                if function.count > 0 {
-                    return false;
-                }
-                found = true;
-            }
-        }
-        found
+    /// Even the PID and build ID agree then. Keep the crate name so a hit in a
+    /// child cannot stand in for the test. If several symbols share the full
+    /// name, a zero count on any of them makes the evidence ambiguous.
+    fn missed_test(&self, qualified_test: &str) -> bool {
+        self.data
+            .iter()
+            .flat_map(|data| &data.functions)
+            .filter(|function| function.count == 0)
+            .any(|function| {
+                format!("{:#}", rustc_demangle::demangle(&function.name)) == qualified_test
+            })
     }
 }
 
@@ -165,6 +162,7 @@ impl Mapper {
     /// Map every attempt, several at a time.
     pub fn map(
         &self,
+        suite: &TestSuite,
         attempts: &BTreeMap<AttemptId, Profiles>,
     ) -> io::Result<BTreeMap<AttemptId, AttemptCoverage>> {
         let queue = Mutex::new(attempts.iter());
@@ -175,7 +173,11 @@ impl Mapper {
                 let Some((attempt, profiles)) = next else {
                     return Ok(mapped);
                 };
-                mapped.push((attempt.clone(), self.attempt(&attempt.test, profiles)?));
+                let test = &attempt.test;
+                let target = &suite.binaries()[&test.binary].name;
+                let function = format!("{}::{}", target.replace('-', "_"), test.name);
+                let coverage = self.attempt(&test.binary, &function, profiles)?;
+                mapped.push((attempt.clone(), coverage));
             }
         };
         let workers = std::thread::available_parallelism()?.get();
@@ -193,7 +195,12 @@ impl Mapper {
     }
 
     // @mara implements REQ-ATTRIBUTION
-    fn attempt(&self, test: &TestId, attempt: &Profiles) -> io::Result<AttemptCoverage> {
+    fn attempt(
+        &self,
+        binary: &TestBinaryId,
+        function: &str,
+        attempt: &Profiles,
+    ) -> io::Result<AttemptCoverage> {
         let directory = &attempt.directory;
         let mut profiles = Vec::new();
         let mut empty = false;
@@ -257,7 +264,7 @@ impl Mapper {
                 return Ok(unusable(&exported));
             }
             let export: Export = serde_json::from_slice(&exported.stdout)?;
-            missed_test = export.missed_test(&test.name);
+            missed_test = export.missed_test(function);
             self.add_hits(&mut coverage, &export);
         }
 
@@ -266,13 +273,10 @@ impl Mapper {
             "a program outside the instrumented build also wrote a profile".to_owned()
         } else if empty {
             "a process left an empty profile".to_owned()
-        } else if !self.has_test_profile(&test.binary, attempt, &profiles, &objects)? {
+        } else if !self.has_test_profile(binary, attempt, &profiles, &objects)? {
             "the test process left no profile".to_owned()
         } else if missed_test {
-            format!(
-                "the profile contains no hits for test function {}",
-                test.name
-            )
+            format!("the profile contains a zero count for test function {function}")
         } else {
             return Ok(AttemptCoverage::Recorded(coverage));
         };

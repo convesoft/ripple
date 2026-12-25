@@ -266,6 +266,19 @@ fn child_then_replaced() {
 fn helper() {}
 
 #[test]
+fn read() {
+    // The child hits app::read. The replacement loses calls::read.
+    start(env!("CARGO_BIN_EXE_app"), "read");
+    self_exec();
+}
+
+#[test]
+fn rename() {
+    // The test hits calls::rename. The child never runs app::rename.
+    start(env!("CARGO_BIN_EXE_app"), "read");
+}
+
+#[test]
 fn self_exec() {
     assert_eq!(engine::in_library(), 1);
     // The replacement keeps both the PID and the build ID.
@@ -417,6 +430,8 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         "garbled_profile",
         "library",
         "outdated_program",
+        "read",
+        "rename",
         "replaced",
         "retried",
         "same_binary_child_then_replaced",
@@ -504,6 +519,21 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
     assert!(reason.contains("self_exec"), "{reason}");
     assert!(known.items.contains(&item(CALLS, "helper")));
     assert!(!known.items.contains(&item(CALLS, "self_exec")));
+
+    let [AttemptCoverage::Incomplete { known, reason }] = attempts("read") else {
+        panic!("{:?}", attempts("read"))
+    };
+    assert!(reason.contains("calls::read"), "{reason}");
+    assert!(known.items.contains(&item(MAIN, "read")));
+    assert!(known.items.contains(&item(CALLS, "helper")));
+    assert!(!known.items.contains(&item(CALLS, "read")));
+
+    let [rename] = attempts("rename") else {
+        panic!("one attempt")
+    };
+    let hits = &recorded(rename).items;
+    assert!(hits.contains(&item(CALLS, "rename")));
+    assert!(!hits.contains(&item(MAIN, "rename")));
 
     let stray = fs::read_dir(built.root.join("app"))
         .unwrap()

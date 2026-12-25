@@ -34,6 +34,8 @@ pub struct Nextest {
 /// One test binary with all its cases, including ignored and excluded ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestBinary {
+    /// Cargo target name as reported by nextest. A library may differ from its package.
+    pub name: String,
     pub path: PathBuf,
     pub cases: BTreeSet<String>,
 }
@@ -80,6 +82,7 @@ impl Nextest {
                 continue;
             }
             let binary = TestBinary {
+                name: suite.binary_name,
                 path: suite.binary_path,
                 cases: suite.testcases.into_keys().collect(),
             };
@@ -92,7 +95,10 @@ impl Nextest {
         let (mut filtered, _) = self.list(&[], &self.filter_args)?;
         let mut eligible = BTreeSet::new();
         for (id, binary) in &binaries {
-            let Some(suite) = filtered.remove(id).filter(|s| s.binary_path == binary.path) else {
+            let Some(suite) = filtered
+                .remove(id)
+                .filter(|s| s.binary_path == binary.path && s.binary_name == binary.name)
+            else {
                 return Err(DiscoveryError::Changed(id.clone()));
             };
             // Only a skipped binary can omit its cases. A listed binary retains mismatches.
@@ -443,6 +449,7 @@ pub(crate) struct LibraryDirectory {
 #[serde(rename_all = "kebab-case")]
 struct ListedSuite {
     package_name: String,
+    binary_name: String,
     binary_path: PathBuf,
     status: ListStatus,
     testcases: BTreeMap<String, Case>,

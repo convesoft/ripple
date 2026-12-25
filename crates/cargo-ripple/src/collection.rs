@@ -95,7 +95,7 @@ pub fn collect(
         return Err(CollectError::Mismatch(Box::new(mismatch)));
     }
 
-    let coverage = mapper.map(&attempts.profiles)?;
+    let coverage = mapper.map(plan.suite(), &attempts.profiles)?;
     let mut tests: BTreeMap<_, _> = results
         .into_iter()
         .map(|(test, result)| {
