@@ -17,18 +17,20 @@ See [REQ-WORKSPACE-CHANGES](../docs/selection.mara.md) and [ADR-BASELINE-VALUE](
 
 ## Summary of Changes
 
-`BaselineFiles` in `baseline/store.rs` owns the names that belong to a baseline: the file, `.lock`, the SQLite side files, `.partial-*`, and every link that leads to one of them. The check for `conflicting-report` uses the same list of files. `WorkspaceSnapshot::capture` takes it and leaves these files out, with or without Git and even if Git tracks them. `collect` also ignores them when it checks that the checkout is clean. Otherwise a second collection with `--baseline` inside the checkout would be refused.
+`BaselineFiles` in `baseline/store.rs` owns the names that belong to a baseline: the file, `.lock`, the SQLite side files, and the exact temporary names that the store generates. It compares paths as text and follows no link. The check for `conflicting-report` still follows links. `WorkspaceSnapshot::capture` takes it and leaves these files out, with or without Git and even if Git tracks them. `collect` also ignores them when it checks that the checkout is clean. Otherwise a second collection with `--baseline` inside the checkout would be refused.
 
 A baseline stored before this fix can list such a path. `capture` records each listed or known path that it left out in `baseline_files`, and `changes_to` skips those paths. The database and the reports are unchanged.
 
 Limits:
 
 - Ripple recognizes only the baseline in use. An old baseline that lists itself and is then read from another path below the root still reports the old path as removed.
+- A symbolic or hard link that leads to the baseline is an input. If `--baseline` names the file through a link, the file under its real path is an input too.
+- `Cargo.toml` and `Cargo.lock` always count. With `--baseline Cargo`, Ripple still locks `Cargo.lock`, but no longer leaves it out.
 - A baseline that Git tracks inside a submodule still marks the submodule as changed for the clean check.
 
 Ruled out:
 
 - Filtering the inputs when a baseline is loaded: its identity covers them, so the check against the stored identity would fail.
-- Matching paths only by text: a link in the checkout has the content of the baseline and changes with it.
+- Following links, or matching the bare `.partial-` prefix: the first version did both. A review showed that it hid the target of a side-file link, an input replaced by a link to the lock file, and ordinary files with a similar name.
 
-Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks` passed with 192 cases. `a_baseline_inside_the_tree_is_not_an_input` and `a_baseline_inside_the_checkout_does_not_make_it_dirty` fail when `BaselineFiles::contains` always returns false.
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks` passed with 196 cases. `a_baseline_inside_the_tree_is_not_an_input` and `a_baseline_inside_the_checkout_does_not_make_it_dirty` fail when `BaselineFiles::contains` always returns false. `a_file_beside_the_baseline_still_makes_a_checkout_dirty`, `an_input_that_becomes_a_link_to_a_baseline_file_is_a_change`, and `a_path_that_only_resembles_or_reaches_the_baseline_is_an_input` fail with the first version.

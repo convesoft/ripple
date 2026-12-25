@@ -314,6 +314,8 @@ A collection reads its inputs once Cargo has resolved the dependencies and befor
 
 In Git, the checkout must match its commit first. An edited tracked file, a changed submodule, and an untracked input each count as a difference. Ignored files, cache directories, and the files of the baseline in use do not. Ripple checks again after it reads the inputs, and accepts only a lockfile that was missing before. The next collection refuses that lockfile until the user commits or ignores it.
 
+Ripple recognizes the files of the baseline by the text of their paths and follows no link to find them. A symbolic or hard link elsewhere that leads to the baseline counts as an input. If `--baseline` names the file through a link, the file under its real path counts as well. `Cargo.toml` and `Cargo.lock` always count, even if Ripple also uses `Cargo.lock` as the lock file of a baseline named `Cargo`.
+
 After the run, Ripple reads the inputs and the context again. If one differs, the hits can belong to another version of a file, so nothing is stored. This includes a file that a test writes into the workspace, unless an ignore rule covers it. Ripple reads the revision with each snapshot. A commit during the collection counts as a changed input too, since the baseline would otherwise name one commit for tests that ran the code of another.
 
 Collection assumes that nobody edits the workspace while it runs. It detects what two snapshots and the revision can show. A change that is undone before the second snapshot goes unnoticed. So does a change to a file outside the snapshot, such as an ignored file or one outside the root that `include!` reads.
@@ -322,6 +324,7 @@ Ripple marks the `target` directory as a cache if it creates it, as Cargo does. 
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
 - Leaving the lockfile out of the comparison would hide a change to a dependency.
+- Leaving out what a link leads to, or each link that leads to the baseline, can hide an edit to a file that the build reads.
 
 ---
 

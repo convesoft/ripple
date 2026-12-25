@@ -117,6 +117,10 @@ fn disturbed() {
             assert!(Command::new("git").args(identity).args(commit).status().unwrap().success());
         }
         "edit" => std::fs::write("notes.txt", "changed").unwrap(),
+        "link" => {
+            std::fs::remove_file("notes.txt").unwrap();
+            std::os::unix::fs::symlink("coverage.sqlite.lock", "notes.txt").unwrap();
+        }
         "replace" => std::fs::rename(scratch("other.sqlite"), baseline).unwrap(),
         "remove" => std::fs::remove_file(baseline).unwrap(),
         "blocked test" => {
@@ -910,6 +914,51 @@ fn a_baseline_inside_the_checkout_does_not_make_it_dirty() {
         let path = path.as_path().to_str().unwrap();
         path.contains("coverage.sqlite")
     }));
+}
+
+/// The names of the baseline neither hide a file that one of them links to nor one with a longer
+/// name.
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_file_beside_the_baseline_still_makes_a_checkout_dirty() {
+    let project = checkout();
+    let root = project.root();
+    let collect = || project.collect_with(&["--baseline", "coverage.sqlite"]);
+    let similar = ".coverage.sqlite.partial-settings.txt";
+    project.write(
+        "ws/src/lib.rs",
+        "pub fn shared() -> u32 { include_str!(\"../settings.txt\").len() as u32 }\n",
+    );
+    project.write("ws/settings.txt", "1");
+    project.write(&format!("ws/{similar}"), "1");
+    symlink("settings.txt", root.join("coverage.sqlite-shm")).unwrap();
+    commit(&root);
+    assert_eq!(collect().0["result"], "new-coverage");
+    let baseline = load(&root.join("coverage.sqlite")).unwrap().unwrap();
+    let inputs = baseline.inputs.keys().map(|path| path.as_path());
+    let inputs: BTreeSet<_> = inputs.collect();
+    commit(&root);
+    for name in ["settings.txt", similar] {
+        assert!(inputs.contains(Path::new(name)), "{name}");
+        project.write(&format!("ws/{name}"), "2");
+        let (report, output) = collect();
+        assert_stopped(&report, &output, "dirty-checkout", "intact");
+        assert_eq!(report["paths"], json!([name]));
+        project.write(&format!("ws/{name}"), "1");
+    }
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn an_input_that_becomes_a_link_to_a_baseline_file_is_a_change() {
+    let mut project = checkout();
+    project.set("MODE", "link");
+    let (report, output) = project.collect_with(&["--baseline", "coverage.sqlite"]);
+    assert_stopped(&report, &output, "changed-inputs", "absent");
+    assert_eq!(report["paths"], json!(["notes.txt"]));
+    assert!(!project.root().join("coverage.sqlite").exists());
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE

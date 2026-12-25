@@ -85,8 +85,8 @@ pub struct PathBaseMismatch {
 
 impl WorkspaceSnapshot {
     /// Read the inputs of the Cargo workspace at `workspace`. Pass the snapshot to compare with
-    /// as `known`. Its paths stay inputs even if this listing would leave them out. Only the files
-    /// of `baseline`, the one in use, are never inputs.
+    /// as `known`. Its paths stay inputs even if this listing would leave them out. Only the paths
+    /// of `baseline`, the one in use, are never inputs. No link is followed to find them.
     // @mara implements ADR-OPTIONAL-GIT
     // @mara implements REQ-WORKSPACE-CHANGES
     pub fn capture(
