@@ -39,6 +39,11 @@ pub enum StoreError {
         path: PathBuf,
         reason: String,
     },
+    /// Another program left changes beside the baseline that the file itself does not show.
+    Unsettled {
+        path: PathBuf,
+        beside: PathBuf,
+    },
     /// The new baseline could not be stored.
     Write {
         path: PathBuf,
@@ -58,7 +63,9 @@ pub fn read_header(path: &Path) -> Result<Option<Header>, StoreError> {
     let Some(connection) = open(path)? else {
         return Ok(None);
     };
-    tables::header(&connection).map(Some).map_err(damaged(path))
+    tables::header(&connection)
+        .map(Some)
+        .map_err(unreadable(path))
 }
 
 /// Load a whole baseline and check it against its identity. `None` when no file exists.
@@ -68,18 +75,23 @@ pub fn load(path: &Path) -> Result<Option<Baseline>, StoreError> {
         return Ok(None);
     };
     let checked = || {
-        let stored = tables::identity(&connection)?;
+        let stored = tables::header(&connection)?;
         let baseline = tables::baseline(&connection)?;
-        let computed = baseline.identity();
-        if computed == stored {
-            Ok(baseline)
-        } else {
-            Err(Fault(format!(
-                "it names the identity {stored}, but its content has {computed}"
+        let computed = baseline.header();
+        if computed.identity != stored.identity {
+            Err(Fault::Damage(format!(
+                "it names the identity {}, but its content has {}",
+                stored.identity, computed.identity
             )))
+        } else if computed != stored {
+            Err(Fault::Damage(
+                "its header does not match its content".to_owned(),
+            ))
+        } else {
+            Ok(baseline)
         }
     };
-    checked().map(Some).map_err(damaged(path))
+    checked().map(Some).map_err(unreadable(path))
 }
 
 /// Replace the baseline at `path` if it still has the identity that the writer started from.
@@ -91,11 +103,7 @@ pub fn publish(
     baseline: &Baseline,
     started_from: Option<Identity>,
 ) -> Result<Identity, StoreError> {
-    // A rename over a symbolic link would replace the link and leave its target behind.
-    let path = &match fs::canonicalize(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => path.to_path_buf(),
-        resolved => resolved.map_err(io_error(path))?,
-    };
+    let path = &resolve(path)?;
     let Some(name) = path.file_name() else {
         return Err(io_error(path)(ErrorKind::IsADirectory.into()));
     };
@@ -107,10 +115,8 @@ pub fn publish(
 
     // Closing the file releases the lock, so it must live until the rename.
     let _lock = lock(&path.with_file_name(joined(&[name, OsStr::new(".lock")])))?;
-    let current = match open(path)? {
-        Some(connection) => Some(tables::identity(&connection).map_err(damaged(path))?),
-        None => None,
-    };
+    // The stored identity alone does not show that the evidence is intact.
+    let current = load(path)?.map(|baseline| baseline.identity());
     if current != started_from {
         return Err(StoreError::Stale {
             path: path.clone(),
@@ -120,7 +126,6 @@ pub fn publish(
     }
 
     let prefix = joined(&[OsStr::new("."), name, OsStr::new(".partial-")]);
-    remove_leftovers(directory, &prefix);
     let partial = tempfile::Builder::new()
         .prefix(&prefix)
         // The default allows only the owner to read it. This leaves the choice to the umask.
@@ -128,9 +133,12 @@ pub fn publish(
         .tempfile_in(directory)
         .map_err(io_error(directory))?;
     let identity = baseline.identity();
-    write(&partial, baseline, identity).map_err(|Fault(reason)| StoreError::Write {
+    write(&partial, baseline, identity).map_err(|fault| StoreError::Write {
         path: path.clone(),
-        reason,
+        reason: match fault {
+            Fault::Damage(reason) => reason,
+            Fault::Access(error) => error.to_string(),
+        },
     })?;
     // Without this, a power loss after the rename could leave an empty file.
     partial.as_file().sync_all().map_err(io_error(path))?;
@@ -152,8 +160,8 @@ fn write(file: &NamedTempFile, baseline: &Baseline, identity: Identity) -> Resul
     // Never replace a good baseline with one that no reader accepts.
     match load(file.path()) {
         Ok(_) => Ok(()),
-        Err(StoreError::Damaged { reason, .. }) => Err(Fault(reason)),
-        Err(error) => Err(Fault(error.to_string())),
+        Err(StoreError::Damaged { reason, .. }) => Err(Fault::Damage(reason)),
+        Err(error) => Err(Fault::Damage(error.to_string())),
     }
 }
 
@@ -169,12 +177,20 @@ fn lock(path: &Path) -> Result<File, StoreError> {
     Ok(file)
 }
 
-/// Remove what interrupted writers left. Call this only under the lock. A file that stays does
-/// no harm.
-fn remove_leftovers(directory: &Path, prefix: &OsStr) {
-    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
-        if entry.file_name().as_bytes().starts_with(prefix.as_bytes()) {
-            let _ = fs::remove_file(entry.path());
+/// Follow symbolic links to the file they name, even if it does not exist yet. A rename over a link
+/// would replace the link, and SQLite looks for its journals beside the target.
+fn resolve(path: &Path) -> Result<PathBuf, StoreError> {
+    let mut target = path.to_path_buf();
+    loop {
+        match fs::canonicalize(&target) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            // This also ends a circle of links.
+            resolved => return resolved.map_err(io_error(path)),
+        }
+        match fs::read_link(&target) {
+            Ok(next) => target = target.parent().unwrap_or(Path::new("")).join(next),
+            // Nothing is there, or something that is not a link has just appeared.
+            Err(_) => return Ok(target),
         }
     }
 }
@@ -182,6 +198,7 @@ fn remove_leftovers(directory: &Path, prefix: &OsStr) {
 /// Open a published file and check its format.
 // @mara implements REQ-READ-ONLY
 fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
+    refuse_unsettled(path)?;
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(StoreError::NotABaseline(path.to_path_buf())),
@@ -205,7 +222,7 @@ fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
         if error.sqlite_error_code() == Some(ErrorCode::NotADatabase) {
             StoreError::NotABaseline(path.to_path_buf())
         } else {
-            damaged(path)(error.into())
+            unreadable(path)(error.into())
         }
     })?;
     if application != APPLICATION_ID {
@@ -218,6 +235,35 @@ fn open(path: &Path) -> Result<Option<Connection>, StoreError> {
         });
     }
     Ok(Some(connection))
+}
+
+/// Refuse a file that another program changed through a write-ahead log or a rollback journal.
+///
+/// Such a file can hold a commit that the database lacks, or undo changes that the database shows.
+/// SQLite has to write to settle them. It would also apply them to a new baseline at this path.
+/// Ripple itself never leaves one. An empty file decides nothing.
+fn refuse_unsettled(path: &Path) -> Result<(), StoreError> {
+    let target = resolve(path)?;
+    for suffix in ["-wal", "-journal"] {
+        let beside = PathBuf::from(joined(&[target.as_os_str(), OsStr::new(suffix)]));
+        match fs::metadata(&beside) {
+            Ok(metadata) if metadata.len() > 0 => {
+                let path = path.to_path_buf();
+                return Err(StoreError::Unsettled { path, beside });
+            }
+            // A name that is too long for this file is too long for SQLite's as well.
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidFilename
+                ) =>
+            {
+                return Err(io_error(&beside)(error));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `immutable` stops SQLite from locking the file and from looking for a journal beside it.
@@ -244,9 +290,12 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StoreError {
     move |source| StoreError::Io { path, source }
 }
 
-fn damaged(path: &Path) -> impl FnOnce(Fault) -> StoreError {
+fn unreadable(path: &Path) -> impl FnOnce(Fault) -> StoreError {
     let path = path.to_path_buf();
-    move |Fault(reason)| StoreError::Damaged { path, reason }
+    move |fault| match fault {
+        Fault::Damage(reason) => StoreError::Damaged { path, reason },
+        Fault::Access(error) => io_error(&path)(io::Error::other(error)),
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -275,6 +324,13 @@ impl fmt::Display for StoreError {
                 "the baseline at {} is damaged: {reason}. Copy it again, or move it away and \
                  collect again",
                 path.display()
+            ),
+            Self::Unsettled { path, beside } => write!(
+                f,
+                "another program left changes to the baseline at {} in {}. Close that program and \
+                 try again. If the second file stays, move both away and collect again",
+                path.display(),
+                beside.display()
             ),
             Self::Write { path, reason } => write!(
                 f,

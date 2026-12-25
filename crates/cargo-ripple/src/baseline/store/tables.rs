@@ -6,12 +6,12 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Row, Transaction, params};
+use rusqlite::{Connection, ErrorCode, Row, Transaction, params};
 
 use crate::PackageName;
 use crate::baseline::{
-    Baseline, Context, Gap, Header, Hits, Identity, Refresh, Revision, TestCoverage, TestEvidence,
-    Value,
+    Baseline, Context, Gap, Gaps, Header, Hits, Identity, Refresh, Revision, TestCoverage,
+    TestEvidence, Value,
 };
 use crate::build::ArtifactId;
 use crate::items::rust::{Function, Positions, Reach, RustItems, RustSource};
@@ -65,11 +65,29 @@ CREATE TABLE file_hit (
 ";
 
 /// Why the rows could not be written or read.
-pub(super) struct Fault(pub String);
+pub(super) enum Fault {
+    /// The content is wrong.
+    Damage(String),
+    /// SQLite could not get at the content, which can be sound.
+    Access(rusqlite::Error),
+}
 
 impl From<rusqlite::Error> for Fault {
     fn from(error: rusqlite::Error) -> Self {
-        Self(error.to_string())
+        match error.sqlite_error_code() {
+            // Without a code, a value has the wrong type or a row is missing. `Unknown` stands
+            // for a missing table or column.
+            None
+            | Some(
+                ErrorCode::Unknown
+                | ErrorCode::DatabaseCorrupt
+                | ErrorCode::NotADatabase
+                | ErrorCode::ConstraintViolation
+                | ErrorCode::TypeMismatch
+                | ErrorCode::TooBig,
+            ) => Self::Damage(error.to_string()),
+            Some(_) => Self::Access(error),
+        }
     }
 }
 
@@ -197,13 +215,12 @@ fn write_tests(transaction: &Transaction, tests: &BTreeMap<TestId, TestEvidence>
     let mut items: HashMap<(&ItemId, Option<&ItemHash>), usize> = HashMap::new();
     let mut programs: HashMap<&ArtifactId, usize> = HashMap::new();
 
-    let no_gaps = BTreeSet::new();
     let no_hits = Hits::default();
     for (test, (id, evidence)) in tests.iter().enumerate() {
         let (coverage, hits, gaps) = match &evidence.coverage {
-            TestCoverage::Complete(hits) => ("complete", hits, &no_gaps),
-            TestCoverage::Incomplete { known, gaps } => ("incomplete", known, gaps),
-            TestCoverage::Missing { gaps } => ("missing", &no_hits, gaps),
+            TestCoverage::Complete(hits) => ("complete", hits, None),
+            TestCoverage::Incomplete { known, gaps } => ("incomplete", known, Some(gaps)),
+            TestCoverage::Missing { gaps } => ("missing", &no_hits, Some(gaps)),
         };
         insert.execute(params![
             test,
@@ -213,7 +230,7 @@ fn write_tests(transaction: &Transaction, tests: &BTreeMap<TestId, TestEvidence>
             coverage,
             evidence.origin.as_ref().map(Revision::as_str),
         ])?;
-        for gap in gaps {
+        for gap in gaps.into_iter().flat_map(Gaps::as_set) {
             insert_gap.execute(params![test, gap_code(*gap)])?;
         }
         for (item, hashes) in &hits.items {
@@ -255,7 +272,7 @@ fn write_tests(transaction: &Transaction, tests: &BTreeMap<TestId, TestEvidence>
 pub(super) fn identity(connection: &Connection) -> Result<Identity> {
     let text: String =
         connection.query_row("SELECT identity FROM snapshot", [], |row| row.get(0))?;
-    Identity::from_hex(&text).ok_or_else(|| Fault(format!("{text:?} is no identity")))
+    Identity::from_hex(&text).ok_or_else(|| Fault::Damage(format!("{text:?} is no identity")))
 }
 
 pub(super) fn header(connection: &Connection) -> Result<Header> {
@@ -265,13 +282,21 @@ pub(super) fn header(connection: &Connection) -> Result<Header> {
         origins.extend(revision(row.get(0)?)?);
         Ok(())
     })?;
-    let mut gaps: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-    let with_gaps = "SELECT package, binary, name, code FROM gap JOIN test ON test.id = gap.test";
+    let mut lost: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let with_gaps =
+        "SELECT package, binary, name, code FROM test LEFT JOIN gap ON gap.test = test.id
+                     WHERE coverage <> 'complete'";
     each(connection, with_gaps, |row| {
-        let test = test_id(row, 0)?;
-        gaps.entry(test).or_default().insert(gap(row.get(3)?)?);
+        let codes = lost.entry(test_id(row, 0)?).or_default();
+        if let Some(code) = row.get(3)? {
+            codes.insert(gap(code)?);
+        }
         Ok(())
     })?;
+    let mut gaps = BTreeMap::new();
+    for (test, codes) in lost {
+        gaps.insert(test, some_gap(codes)?);
+    }
     Ok(Header {
         identity: identity(connection)?,
         path_base,
@@ -316,11 +341,11 @@ fn context(connection: &Connection) -> Result<Context> {
             let value = match (row.get(1)?, row.get(2)?) {
                 (Some(text), None) => Value::Text(text),
                 (None, Some(digest)) => Value::Digest(digest),
-                _ => return Err(Fault(format!("the input {name} needs one value"))),
+                _ => return Err(Fault::Damage(format!("the input {name} needs one value"))),
             };
             let name = name
                 .parse()
-                .map_err(|_| Fault(format!("{name:?} is no context input")))?;
+                .map_err(|_| Fault::Damage(format!("{name:?} is no context input")))?;
             context.0.insert(name, value);
             Ok(())
         },
@@ -410,7 +435,7 @@ impl StoredFunction {
             qualified_name: self.name,
         };
         let item = SourceItem::new(id, self.hash, self.start..self.end)
-            .ok_or_else(|| Fault("a function has no source range".to_owned()))?;
+            .ok_or_else(|| Fault::Damage("a function has no source range".to_owned()))?;
         Ok(Function {
             item,
             reach: self.reach,
@@ -439,10 +464,27 @@ fn tests(connection: &Connection) -> Result<BTreeMap<TestId, TestEvidence>> {
         let gaps = gaps.remove(&id).unwrap_or_default();
         let coverage: String = row.get(4)?;
         let coverage = match coverage.as_str() {
+            "complete" if !gaps.is_empty() => {
+                return Err(Fault::Damage(
+                    "a test with complete coverage has a gap".into(),
+                ));
+            }
+            "missing" if known != Hits::default() => {
+                return Err(Fault::Damage("a test without coverage has hits".into()));
+            }
             "complete" => TestCoverage::Complete(known),
-            "incomplete" => TestCoverage::Incomplete { known, gaps },
-            "missing" => TestCoverage::Missing { gaps },
-            _ => return Err(Fault(format!("{coverage:?} is no kind of coverage"))),
+            "incomplete" => TestCoverage::Incomplete {
+                known,
+                gaps: some_gap(gaps)?,
+            },
+            "missing" => TestCoverage::Missing {
+                gaps: some_gap(gaps)?,
+            },
+            _ => {
+                return Err(Fault::Damage(format!(
+                    "{coverage:?} is no kind of coverage"
+                )));
+            }
         };
         let evidence = TestEvidence {
             coverage,
@@ -470,7 +512,7 @@ fn hits(connection: &Connection) -> Result<HashMap<i64, Hits>> {
         },
     )?;
     let programs = programs(connection)?;
-    let unknown = || Fault("a hit names an unknown row".to_owned());
+    let unknown = || Fault::Damage("a hit names an unknown row".to_owned());
 
     let mut hits: HashMap<i64, Hits> = HashMap::new();
     each(connection, "SELECT test, item FROM item_hit", |row| {
@@ -509,7 +551,7 @@ fn programs(connection: &Connection) -> Result<HashMap<i64, ArtifactId>> {
                 }),
                 "executable" => ArtifactId::Executable { package, target },
                 "example" => ArtifactId::Example { package, target },
-                _ => return Err(Fault(format!("{kind:?} is no kind of program"))),
+                _ => return Err(Fault::Damage(format!("{kind:?} is no kind of program"))),
             };
             programs.insert(row.get(0)?, program);
             Ok(())
@@ -551,18 +593,23 @@ fn positions(row: &Row, first: usize) -> Result<Positions> {
 }
 
 fn revision(id: Option<String>) -> Result<Option<Revision>> {
-    id.map(|id| Revision::new(&id).ok_or_else(|| Fault(format!("{id:?} is no revision"))))
+    id.map(|id| Revision::new(&id).ok_or_else(|| Fault::Damage(format!("{id:?} is no revision"))))
         .transpose()
 }
 
 fn gap(code: String) -> Result<Gap> {
     GAPS.into_iter()
         .find(|gap| gap_code(*gap) == code)
-        .ok_or_else(|| Fault(format!("{code:?} is no gap")))
+        .ok_or_else(|| Fault::Damage(format!("{code:?} is no gap")))
+}
+
+fn some_gap(gaps: BTreeSet<Gap>) -> Result<Gaps> {
+    Gaps::new(gaps)
+        .ok_or_else(|| Fault::Damage("a test without complete coverage has no gap".to_owned()))
 }
 
 fn hash(bytes: Vec<u8>) -> Result<ItemHash> {
-    ItemHash::new(bytes).ok_or_else(|| Fault("a digest is empty".to_owned()))
+    ItemHash::new(bytes).ok_or_else(|| Fault::Damage("a digest is empty".to_owned()))
 }
 
 fn path_bytes(path: &Path) -> &[u8] {
@@ -573,5 +620,5 @@ fn source_path(bytes: Vec<u8>) -> Result<SourcePath> {
     let path = Path::new(OsStr::from_bytes(&bytes));
     SourcePath::new(path)
         .filter(|kept| kept.as_path().as_os_str() == path.as_os_str())
-        .ok_or_else(|| Fault(format!("{path:?} is no path below the root")))
+        .ok_or_else(|| Fault::Damage(format!("{path:?} is no path below the root")))
 }

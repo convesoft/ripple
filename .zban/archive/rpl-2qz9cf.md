@@ -21,7 +21,7 @@ Store `baseline::Baseline` as [ADR-BASELINE-VALUE and ADR-EVIDENCE-IDENTITY](../
 
 ## Summary of Changes
 
-`crates/cargo-ripple/src/baseline/store.rs` has `read_header`, `load`, and `publish`. `baseline/store/tables.rs` holds the SQL. A writer locks `<baseline>.lock`, compares the identity, writes and loads back a temporary file, flushes it, and renames it over the baseline. Readers use SQLite's immutable mode. The identity and the model are unchanged. `Function` needed no constructor, since its private digests are already visible inside the crate.
+`crates/cargo-ripple/src/baseline/store.rs` has `read_header`, `load`, and `publish`. `baseline/store/tables.rs` holds the SQL. A writer locks `<baseline>.lock`, loads the current baseline and compares its identity, writes and loads back a temporary file, flushes it, and renames it over the baseline. Readers use SQLite's immutable mode. The identity and the model are unchanged. `Function` needed no constructor, since its private digests are already visible inside the crate.
 
 Proof: `pnpm run checks` passed with 79 nextest cases, 11 of them in `baseline_store`, and Mara and zban validation reported no problems. The tests kill a writer at three sizes, limit its file size, race eight writers, and read and copy during replacements. Removing the lock, the load-back, the identity check, or the rename each failed a matching test.
 
@@ -37,3 +37,22 @@ Ruled out:
 Requirements stay in Draft until collection and the commands use the store. A baseline that no ignore rule covers counts as an input. rpl-9159me tracks that.
 
 Mara IDs: ADR-PUBLISH-RENAME, ADR-BASELINE-VALUE, ADR-EVIDENCE-IDENTITY, ADR-BASELINE, REQ-PATH-BASE, REQ-PUBLISH-BASELINE, REQ-BASELINE-IDENTITY, REQ-READ-ONLY, REQ-FORMAT-VERSIONS.
+
+## Review fixes
+
+Two reviews of PR 13 found cases where a write could harm another file or a reader could trust the wrong state.
+
+- A writer removes only its own temporary file. A killed writer's file now stays until someone deletes it.
+- `publish` loads the whole current baseline under the lock, so it refuses to replace a damaged one.
+- A dangling link stays, and the first publication creates its target.
+- `Gaps` cannot be empty, so incomplete or missing coverage always names a gap. Loading rejects a header that disagrees with the tests. Identities are unchanged.
+- An access failure in SQLite is an `Io` error and no longer counts as damage.
+- Reading and publishing refuse a baseline that has a `-wal` or `-journal` file with content beside it.
+- The readers in the replacement test stop when a publication panics.
+
+Proof: each new store test failed before its fix. An injected panic made the reader test hang without its guard and fail at once with it. `pnpm run checks` passed.
+
+Ruled out:
+
+- Letting SQLite read the write-ahead log. It needs a `-shm` file, and rolling back a journal changes the database.
+- Deleting leftovers by name. A user's file can match the pattern.

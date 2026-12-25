@@ -13,7 +13,8 @@ use std::{env, thread};
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::store::{DEFAULT_PATH, StoreError, load, publish, read_header};
 use cargo_ripple::baseline::{
-    Baseline, Context, Gap, Hits, InputName, Refresh, Revision, TestCoverage, TestEvidence, Value,
+    Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision, TestCoverage,
+    TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::items::rust::RustSource;
@@ -117,14 +118,14 @@ fn baseline(digit: char) -> Baseline {
             "incomplete",
             TestCoverage::Incomplete {
                 known: fewer,
-                gaps: gaps.into(),
+                gaps: Gaps::new(gaps).unwrap(),
             },
             Some(revision(40)),
         ),
         (
             "missing",
             TestCoverage::Missing {
-                gaps: [Gap::NoProfile].into(),
+                gaps: Gaps::new([Gap::NoProfile]).unwrap(),
             },
             Some(revision(64)),
         ),
@@ -265,6 +266,7 @@ fn a_file_of_another_format_is_neither_read_nor_replaced() {
 }
 
 // @mara verifies ADR-EVIDENCE-IDENTITY
+// @mara verifies ADR-PUBLISH-RENAME
 #[test]
 fn loading_rejects_content_that_does_not_match_the_identity() {
     let (_directory, file) = directory();
@@ -289,6 +291,7 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         // The header needs none of the damaged rows.
         let header = read_header(&file).unwrap().unwrap();
         assert_eq!(header.identity, original.identity());
+        refuses_to_replace(&file, header.identity);
     }
 
     // A copy that stopped halfway.
@@ -298,6 +301,14 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
     fs::write(&file, &whole[..whole.len() / 2]).unwrap();
     let error = load(&file).unwrap_err();
     assert!(matches!(error, StoreError::Damaged { .. }), "{error:?}");
+    refuses_to_replace(&file, baseline('a').identity());
+}
+
+fn refuses_to_replace(damaged: &Path, started_from: Identity) {
+    let before = fs::read(damaged).unwrap();
+    let error = publish(damaged, &baseline('b'), Some(started_from)).unwrap_err();
+    assert!(matches!(error, StoreError::Damaged { .. }), "{error:?}");
+    assert_eq!(fs::read(damaged).unwrap(), before);
 }
 
 fn git(directory: &Path, arguments: &[&str]) {
@@ -451,18 +462,19 @@ fn an_interrupted_write_keeps_the_previous_baseline() {
     let identity = publish(&file, &baseline('a'), None).unwrap();
     let before = fs::read(&file).unwrap();
     let test = "an_interrupted_write_keeps_the_previous_baseline";
-    for blocks in [1, 100, 400] {
+    for (killed, blocks) in [1, 100, 400].into_iter().enumerate() {
         // The kernel kills the child at the first write past the limit.
         let output = publish_with_little_space(test, &file, "", blocks);
         assert!(output.status.signal().is_some(), "{output:?}");
         assert_eq!(fs::read(&file).unwrap(), before);
         assert!(load(&file).unwrap().is_some());
-        // Each writer removes what the one before it left.
-        assert_eq!(leftovers(&file).len(), 1);
+        // No later writer can tell such a file from one that the user keeps.
+        assert_eq!(leftovers(&file).len(), killed + 1);
     }
     // The dead writers hold no lock.
+    let kept = leftovers(&file);
     publish(&file, &baseline('b'), Some(identity)).unwrap();
-    assert_eq!(leftovers(&file), [PathBuf::new(); 0]);
+    assert_eq!(leftovers(&file), kept);
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE
@@ -524,6 +536,15 @@ fn one_of_several_competing_writers_wins() {
     }
 }
 
+/// Also takes effect when a panic unwinds.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 // @mara verifies REQ-PUBLISH-BASELINE
 #[test]
 fn readers_and_copies_see_one_complete_baseline() {
@@ -533,6 +554,8 @@ fn readers_and_copies_see_one_complete_baseline() {
     publish(&file, &published[0], None).unwrap();
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
+        // Without this, the readers of a failed run would never stop.
+        let _finish = SetOnDrop(&done);
         let read = |copy: Option<PathBuf>| {
             let (file, done) = (&file, &done);
             move || {
@@ -556,7 +579,6 @@ fn readers_and_copies_see_one_complete_baseline() {
             let next = &published[(round + 1) % 2];
             publish(&file, next, Some(identities[round % 2])).unwrap();
         }
-        done.store(true, Ordering::Relaxed);
     });
 }
 
@@ -569,4 +591,163 @@ fn publishing_through_a_link_replaces_its_target() {
     let replaced = publish(&link, &baseline('b'), Some(identity)).unwrap();
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn publishing_leaves_every_other_file_alone() {
+    let (_directory, file) = directory();
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    let backup = file.with_file_name(".baseline.sqlite.partial-backup");
+    fs::write(&backup, "kept by hand").unwrap();
+    let mut unwritable = baseline('b');
+    unwritable.refresh.at = u64::MAX;
+    publish(&file, &unwritable, Some(identity)).unwrap_err();
+    assert_eq!(fs::read(&backup).unwrap(), b"kept by hand");
+    publish(&file, &baseline('b'), Some(identity)).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"kept by hand");
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn publishing_through_a_dangling_link_creates_its_target() {
+    let (directory, file) = directory();
+    // The second link names its target relative to its own directory.
+    let links = [directory.path().join("outer"), directory.path().join("sub")];
+    fs::create_dir(&links[1]).unwrap();
+    let inner = links[1].join("inner");
+    symlink(&inner, &links[0]).unwrap();
+    symlink(Path::new("..").join(DEFAULT_PATH), &inner).unwrap();
+    assert!(load(&links[0]).unwrap().is_none());
+
+    let identity = publish(&links[0], &baseline('a'), None).unwrap();
+    for link in [&links[0], &inner] {
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+    assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+    // Both names lead to the same lock.
+    assert_eq!(
+        names(file.parent().unwrap()),
+        ["baseline.sqlite", "baseline.sqlite.lock"]
+    );
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn an_unreachable_baseline_is_not_called_damaged() {
+    let (directory, file) = directory();
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    // SQLite accepts 512 bytes. Linux accepts 4096.
+    let mut deep = directory.path().to_path_buf();
+    deep.extend(["d".repeat(200), "d".repeat(200), "d".repeat(200)]);
+    fs::create_dir_all(&deep).unwrap();
+    let deep = deep.join("baseline.sqlite");
+    fs::rename(&file, &deep).unwrap();
+    let before = fs::read(&deep).unwrap();
+    for error in [
+        read_header(&deep).unwrap_err(),
+        load(&deep).unwrap_err(),
+        publish(&deep, &baseline('b'), Some(identity)).unwrap_err(),
+    ] {
+        assert!(matches!(error, StoreError::Io { .. }), "{error:?}");
+    }
+    assert_eq!(fs::read(&deep).unwrap(), before);
+}
+
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn a_baseline_with_changes_beside_it_is_refused() {
+    let (_directory, file) = directory();
+    let original = large('a');
+    let identity = publish(&file, &original, None).unwrap();
+    let wal = "PRAGMA journal_mode = WAL; PRAGMA user_version = 2;";
+    // The small cache makes SQLite change the file before the transaction ends.
+    let journal = "PRAGMA cache_size = 1; BEGIN; DELETE FROM input;";
+    for (sql, suffix) in [(wal, "-wal"), (journal, "-journal")] {
+        let source = TempDir::new().unwrap();
+        let source = source.path().join("baseline.sqlite");
+        fs::copy(&file, &source).unwrap();
+        let writer = Connection::open(&source).unwrap();
+        writer.execute_batch(sql).unwrap();
+
+        // The state that a writer leaves when it is killed.
+        let left = TempDir::new().unwrap();
+        let copy = left.path().join("baseline.sqlite");
+        let beside = |path: &Path| path.with_file_name(format!("baseline.sqlite{suffix}"));
+        fs::copy(&source, &copy).unwrap();
+        fs::copy(beside(&source), beside(&copy)).unwrap();
+        drop(writer);
+        let state = || (fs::read(&copy).unwrap(), fs::read(beside(&copy)).unwrap());
+        let before = (names(left.path()), state());
+
+        let refused = |error: StoreError| {
+            let text = error.to_string();
+            assert!(text.contains(&format!("baseline.sqlite{suffix}")), "{text}");
+        };
+        refused(read_header(&copy).unwrap_err());
+        refused(load(&copy).unwrap_err());
+        assert_eq!((names(left.path()), state()), before);
+        refused(publish(&copy, &baseline('b'), Some(identity)).unwrap_err());
+        assert_eq!(state(), before.1);
+
+        // SQLite looks beside the target of a link, and so must Ripple.
+        let elsewhere = TempDir::new().unwrap();
+        let link = elsewhere.path().join("link.sqlite");
+        symlink(&copy, &link).unwrap();
+        refused(load(&link).unwrap_err());
+
+        // SQLite would apply what is left to whatever file comes next.
+        fs::remove_file(&copy).unwrap();
+        refused(publish(&copy, &baseline('b'), None).unwrap_err());
+        assert!(!copy.exists());
+    }
+
+    // A database in WAL mode without such a file holds everything itself.
+    let writer = Connection::open(&file).unwrap();
+    writer.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+    writer.close().unwrap();
+    let before = names(file.parent().unwrap());
+    assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+    assert_eq!(read_header(&file).unwrap().unwrap(), original.header());
+    assert_eq!(names(file.parent().unwrap()), before);
+}
+
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_header_that_contradicts_the_tests_is_damage() {
+    assert!(Gaps::new([]).is_none());
+    let no_reason = "DELETE FROM gap WHERE test = (SELECT id FROM test WHERE name = 'missing')";
+    let edits = [
+        (no_reason, true),
+        // The identity covers none of these rows, since no test can hold them.
+        (
+            "INSERT INTO gap SELECT id, 'lost-hits' FROM test WHERE name = 'empty'",
+            false,
+        ),
+        (
+            "INSERT INTO file_hit SELECT id, x'6275696c642e7273' FROM test WHERE name = 'missing'",
+            false,
+        ),
+        (
+            "INSERT INTO program VALUES (99, 'example', 'io', 'never-ran')",
+            false,
+        ),
+    ];
+    for (edit, in_header) in edits {
+        let (_directory, file) = directory();
+        let identity = publish(&file, &baseline('a'), None).unwrap();
+        let changed = Connection::open(&file).unwrap().execute(edit, []).unwrap();
+        assert_eq!(changed, 1, "{edit}");
+        if in_header {
+            let error = read_header(&file).unwrap_err();
+            assert!(matches!(error, StoreError::Damaged { .. }), "{error:?}");
+        }
+        let error = load(&file).unwrap_err();
+        assert!(
+            matches!(error, StoreError::Damaged { .. }),
+            "{edit}: {error:?}"
+        );
+        refuses_to_replace(&file, identity);
+    }
 }
