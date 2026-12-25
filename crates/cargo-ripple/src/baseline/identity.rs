@@ -1,13 +1,12 @@
 //! One digest over the evidence of a snapshot, in an order that no machine changes.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{Baseline, FORMAT_VERSION, Gap, Hits, Revision, TestCoverage, Value};
+use super::{Baseline, FORMAT_VERSION, Gap, Gaps, Hits, Revision, TestCoverage, Value};
 use crate::build::ArtifactId;
 use crate::items::rust::{Positions, Reach, RustSource};
 use crate::items::workspace::Input;
@@ -67,7 +66,8 @@ impl Encoder {
         self.bytes(bytes.unwrap_or_default());
     }
 
-    fn gaps(&mut self, gaps: &BTreeSet<Gap>) {
+    fn gaps(&mut self, gaps: &Gaps) {
+        let gaps = gaps.as_set();
         self.number(gaps.len());
         for gap in gaps {
             self.number(match gap {

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
-    Baseline, Context, Gap, Hits, Identity, InputName, Mismatch, Refresh, Revision, TestCoverage,
-    TestEvidence, Value,
+    Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Mismatch, Refresh, Revision,
+    TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::collection::{AttemptCoverage, Coverage};
@@ -184,7 +184,7 @@ fn each_kind_of_evidence_changes_the_identity() {
     });
     change("gap", &|b| {
         b.tests.get_mut(&test_id("reads")).unwrap().coverage = TestCoverage::Missing {
-            gaps: [Gap::NoProfile].into(),
+            gaps: Gaps::new([Gap::NoProfile]).unwrap(),
         };
     });
     change("test", &|b| {
@@ -290,17 +290,17 @@ fn the_attempts_of_a_test_combine_into_one_outcome() {
     let TestCoverage::Incomplete { gaps, .. } = retried else {
         panic!("a lost attempt cannot give complete coverage");
     };
-    assert_eq!(gaps, [Gap::NoProfile].into());
+    assert_eq!(gaps, Gaps::new([Gap::NoProfile]).unwrap());
 
     let recovered = TestCoverage::of(&[read, partial], &snapshot);
     assert_eq!(items(&recovered), [item("read"), item("write")]);
     let TestCoverage::Incomplete { gaps, .. } = recovered else {
         panic!("a truncated profile cannot give complete coverage");
     };
-    assert_eq!(gaps, [Gap::LostHits].into());
+    assert_eq!(gaps, Gaps::new([Gap::LostHits]).unwrap());
 
     let lost = TestCoverage::of(&[AttemptCoverage::Missing, unusable], &snapshot);
-    let gaps = BTreeSet::from([Gap::NoProfile, Gap::UnusableProfile]);
+    let gaps = Gaps::new([Gap::NoProfile, Gap::UnusableProfile]).unwrap();
     assert_eq!(lost, TestCoverage::Missing { gaps });
     // The diagnostic names a profile by process ID. It differs on each run.
     let again = AttemptCoverage::Unusable("12345-0.profraw: malformed".into());
@@ -337,7 +337,7 @@ fn stored_hits_name_no_local_directory() {
     let TestCoverage::Incomplete { gaps, .. } = &stored else {
         panic!("a hit outside the root was dropped: {stored:?}");
     };
-    assert_eq!(*gaps, [Gap::OutsideRoot].into());
+    assert_eq!(*gaps, Gaps::new([Gap::OutsideRoot]).unwrap());
 
     let inside = Coverage {
         unmapped: [PathBuf::from("/home/a/project/build.rs")].into(),
@@ -355,7 +355,7 @@ fn stored_hits_name_no_local_directory() {
     let TestCoverage::Incomplete { known, gaps } = &stored else {
         panic!("an unresolved hit was taken for evidence: {stored:?}");
     };
-    assert_eq!(*gaps, [Gap::UnresolvedSource].into());
+    assert_eq!(*gaps, Gaps::new([Gap::UnresolvedSource]).unwrap());
     assert!(!known.files.contains(&path("copy/io.rs")));
 }
 
@@ -391,8 +391,8 @@ fn the_header_summarizes_what_status_reports() {
     assert_eq!(header.origins, [revision('a'), revision('b')].into());
     assert_eq!(header.programs, [program()].into());
     let gaps = BTreeMap::from([
-        (test_id("exits"), BTreeSet::from([Gap::NoProfile])),
-        (test_id("writes"), BTreeSet::from([Gap::NoProfile])),
+        (test_id("exits"), Gaps::new([Gap::NoProfile]).unwrap()),
+        (test_id("writes"), Gaps::new([Gap::NoProfile]).unwrap()),
     ]);
     assert_eq!(header.gaps, gaps);
 }

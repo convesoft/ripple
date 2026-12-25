@@ -3,6 +3,7 @@
 
 mod context;
 mod identity;
+pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -54,7 +55,7 @@ pub struct Header {
     /// The revisions of the collections that supplied the coverage of at least one test.
     pub origins: BTreeSet<Revision>,
     /// The tests without complete coverage, each with what is known to be lost.
-    pub gaps: BTreeMap<TestId, BTreeSet<Gap>>,
+    pub gaps: BTreeMap<TestId, Gaps>,
     /// Every program that at least one test ran.
     pub programs: BTreeSet<ArtifactId>,
 }
@@ -92,12 +93,28 @@ pub enum TestCoverage {
     /// These hits are real, but others are known to be lost.
     Incomplete {
         known: Hits,
-        gaps: BTreeSet<Gap>,
+        gaps: Gaps,
     },
     /// No attempt left a usable profile.
     Missing {
-        gaps: BTreeSet<Gap>,
+        gaps: Gaps,
     },
+}
+
+/// The reasons why a test lacks complete coverage. There is always at least one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Gaps(BTreeSet<Gap>);
+
+impl Gaps {
+    /// `None` without a gap.
+    pub fn new(gaps: impl IntoIterator<Item = Gap>) -> Option<Self> {
+        let gaps: BTreeSet<_> = gaps.into_iter().collect();
+        (!gaps.is_empty()).then_some(Self(gaps))
+    }
+
+    pub fn as_set(&self) -> &BTreeSet<Gap> {
+        &self.0
+    }
 }
 
 /// Why hits are lost. The same loss gives the same value on every machine. A diagnostic that
@@ -173,9 +190,6 @@ impl TestCoverage {
         let mut known = Hits::default();
         let mut usable = false;
         let mut gaps = BTreeSet::new();
-        if attempts.is_empty() {
-            gaps.insert(Gap::NoProfile);
-        }
         for attempt in attempts {
             let coverage = match attempt {
                 AttemptCoverage::Recorded(coverage) => coverage,
@@ -200,10 +214,14 @@ impl TestCoverage {
                 gaps.insert(Gap::OutsideRoot);
             }
         }
-        match (usable, gaps.is_empty()) {
-            (true, true) => Self::Complete(known),
-            (true, false) => Self::Incomplete { known, gaps },
-            (false, _) => Self::Missing { gaps },
+        match (usable, Gaps::new(gaps)) {
+            (true, None) => Self::Complete(known),
+            (true, Some(gaps)) => Self::Incomplete { known, gaps },
+            (false, Some(gaps)) => Self::Missing { gaps },
+            // There was no attempt.
+            (false, None) => Self::Missing {
+                gaps: Gaps([Gap::NoProfile].into()),
+            },
         }
     }
 }

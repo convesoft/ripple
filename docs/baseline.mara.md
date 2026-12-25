@@ -159,7 +159,7 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
-A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. Store each gap as a fixed code. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
+A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. Store each gap as a fixed code. Incomplete or missing coverage always names at least one gap, and the model cannot hold it without one. Otherwise a test could count as incomplete with no reason to report. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
 
 Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. It also lists the retained collection revisions, the tests with gaps, and the observed programs, which is everything `status` reports. SQL stays inside the store.
 
@@ -214,3 +214,31 @@ Digest each manifest after parsing it and removing its `metadata` tables. Cargo 
 
 - A field for each input would change the schema, the report, and the comparison whenever an input is added.
 - One digest of all inputs could not say which input differs.
+
+---
+
+<a id="01MAPBNWWZR7MX02QESFA8HXSA"></a>
+
+## Replace the baseline with a rename under a lock
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-PUBLISH-RENAME |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
+| Justifies | [REQ-READ-ONLY](#01MAN0892VPGBYFAW1ZZRW3PVH) |
+| Justifies | [REQ-FORMAT-VERSIONS](interface.mara.md#01MAN08Z91Y1A71A8BTV44AY25) |
+
+A writer takes an exclusive lock on `<baseline>.lock`, loads the whole current baseline, and compares its identity with the one it started from. The stored identity alone would let a writer replace a baseline whose evidence is damaged. It then writes a new database under a temporary name in the same directory, loads it back, flushes it, and renames it over the baseline. The lock file stays. The kernel releases the lock when the writer exits, even after a crash. A writer removes only the temporary file it created. One that is killed leaves its file behind, and no later writer removes it, because its name cannot prove that Ripple wrote it. If the path is a symbolic link, the writer publishes to the file the link names, even if that file does not exist yet.
+
+A published file never changes, so readers take no lock. They open it in SQLite's immutable mode, which creates no journal, `-wal`, or `-shm` file. Immutable mode ignores a write-ahead log or a rollback journal, so a reader could miss a commit or see half of one. Ripple leaves neither beside a baseline. If another program left a `-wal` or `-journal` file with content there, reading and publishing refuse and name that file. The error tells the user to close that program, or to move both files away and collect again. Ripple looks for these files before and after each read and again just before the rename. A program that writes to the baseline between those checks can still go unnoticed, since it takes no part in the lock.
+
+A reader or a copy that started before the rename keeps the previous file.
+
+Refuse to replace a file that is damaged, has another format version, or is not a Ripple database. It has no identity that the writer could have started from, and it can belong to a newer Ripple or another program. The error tells the user to move it away or name another path. A file that SQLite cannot open or read, for example because its path is too long, is reported as an access failure and never as damage.
+
+The lock makes the comparison and the rename one step for every other writer, and the rename is the only step a reader can see. Tests with competing writers and interrupted writes cover the remaining orders, so there is no formal model. Reconsider one if a writer updates a published file, publishes without the lock, or shares the directory through a file system without working locks. Removing the lock file during a publication, for example with `cargo clean`, also removes the guard against a second writer.
+
+- A transaction in the published database needs a journal beside it. A copy made during the transaction could miss the journal.
+- A lock on the baseline itself stops working once a rename replaces the file.
