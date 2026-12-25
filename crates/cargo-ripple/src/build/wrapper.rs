@@ -32,6 +32,8 @@ pub(super) struct Plan {
     /// Packages under `external_roots` that can still compile local code.
     pub instrumented_externals: BTreeSet<PathBuf>,
     pub user_wrapper: Option<PathBuf>,
+    /// Whether a setting of the user names the compiler. It can be a script that adds flags.
+    pub user_compiler: bool,
 }
 
 impl Plan {
@@ -101,6 +103,7 @@ fn compiler(build_root: &Path, args: &[OsString]) -> io::Result<Command> {
             package,
             // Nothing shows what another program adds.
             renames_paths: plan.user_wrapper.is_some()
+                || plan.user_compiler
                 || !is_toolchain_compiler(rustc)
                 || arguments.can_rename_paths(),
         };

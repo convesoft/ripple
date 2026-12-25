@@ -53,7 +53,17 @@ A review of 4896c77 found six edits that a test noticed and Ripple did not. Each
 
 Two more edits turned up while listing the conditions. Both selected nothing on this branch before the fix: one to a source that Git ignores, and one to a thread-local variable in an included file without the extension `rs`. Both keep the gap now and have a test.
 
-Proof: `cargo nextest run -p cargo-ripple --test standard_library` passes 13 tests. `pnpm run checks` passes. The original reproduction leaves no gap, also with the variable inside a function.
+A second review of 108515c measured seven more misses. The yardstick is a test without a gap: a test with a thread local must be as safe as the same test without one on `main`. Fixed here, each with a test in `standard_library.rs` that fails at 108515c:
+
+- `RUSTC`, `CARGO_BUILD_RUSTC`, or `build.rustc` can name a script that renames paths. Any of them keeps the gap now.
+- The record of an older build stood in for a missing one. Each artifact of the current build now needs its own record, matched by the file that Cargo reports.
+- A source with an em space in its name was dropped. Ripple now splits rustc's dependency file only at plain spaces, and a listed file that does not exist keeps the gap.
+- `use std::thread_local as format;` hid the macro behind a trusted name. A local file that can give such a name to another macro keeps the gap for the whole build.
+- A compiler that reports no commit no longer makes its installed sources count.
+
+`main` has the other three without a thread local, so they are separate issues with both measurements: `rpl-1daw9m` (constant in an included file), `rpl-y45s6q` (input of a build script), and `rpl-0y4z4e` (evidence lost in a refresh). `rpl-2q5gf8` tracks the macro name for tests without a thread local.
+
+Proof: `cargo nextest run -p cargo-ripple --test standard_library` passes 18 tests. `pnpm run checks` passes. The original reproduction leaves no gap, also with the variable inside a function, and an unchanged tree selects nothing.
 
 Ruled out:
 
@@ -63,9 +73,11 @@ Ruled out:
 
 Limits:
 
-- An edit to an input outside the root of a build script that generates a thread-local variable goes unnoticed.
+- User code disguised as the standard library on purpose, for example by a toolchain whose compiler is a script, goes unnoticed.
+- A macro of another crate under a trusted name, such as `format`, that declares a thread-local variable goes unnoticed.
+- `#[macro_use] extern crate` of any crate but the standard ones keeps the gap of every test that uses `thread_local!`, as does a local macro under a trusted name.
 - After a build with a path-renaming flag, the gaps stay until `cargo clean`, even without the flag.
 - A line shift anywhere above code outside the functions of a file with a module-level `thread_local!` selects the package and its dependents.
-- With a compiler wrapper such as sccache, every test that uses `thread_local!` keeps its gap.
+- With a compiler wrapper such as sccache, or a setting that names the compiler, every test that uses `thread_local!` keeps its gap.
 
 Mara: ADR-BASELINE-VALUE changed. The collection of Mara is still open.

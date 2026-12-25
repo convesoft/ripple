@@ -621,7 +621,7 @@ fn settle(mapped: Vec<(AttemptId, Mapping)>) -> BTreeMap<AttemptId, AttemptCover
 /// Without `rust-src`, the compiler uses `/rustc/<commit>/library`. With it, it uses the installed
 /// files. An installation under `root` could change with the workspace, so it does not count.
 ///
-/// Empty if the compiler of the toolchain does not answer. Fails only after a signal.
+/// Empty if the compiler of the toolchain does not report its commit. Fails only after a signal.
 fn standard_library(host: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
     let Some(sysroot) = host.ancestors().nth(3) else {
         return Ok(Vec::new());
@@ -632,13 +632,15 @@ fn standard_library(host: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     };
     let text = String::from_utf8_lossy(&version.stdout);
-    let commit = text
+    let Some(commit) = text
         .lines()
         .find_map(|line| line.strip_prefix("commit-hash: "))
         // Some distributions build a compiler that reports `unknown`.
-        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
-    let named = commit.map(|commit| Path::new("/rustc").join(commit).join("library"));
-    let mut directories = Vec::from_iter(named);
+        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut directories = vec![Path::new("/rustc").join(commit).join("library")];
     let installed = sysroot.join("lib/rustlib/src/rust/library");
     if let Ok(real) = installed.canonicalize()
         && !real.starts_with(root)

@@ -80,7 +80,7 @@ impl Project {
     }
 
     /// Write `<directory>/bin/rustc`, which runs the real compiler with the sysroot at `sysroot`.
-    /// Both directories look like a toolchain.
+    /// Both directories look like a toolchain, and rustup accepts the path of one.
     fn sysroot(&self, directory: &str) -> PathBuf {
         let (host, real) = (field("host"), rustc("--print=sysroot"));
         let sysroot = self.base.join("sysroot");
@@ -91,6 +91,23 @@ impl Project {
         let (real, sysroot) = (real.display(), sysroot.display());
         let text = format!("exec '{real}/bin/rustc' --sysroot '{sysroot}' \"$@\"");
         self.script(&format!("{directory}/bin/rustc"), &text)
+    }
+
+    /// What the compiler wrapper noted about each crate.
+    fn records(&self) -> BTreeSet<PathBuf> {
+        let mut records = BTreeSet::new();
+        let mut pending = vec![self.base.join("ws/target/ripple")];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|end| end == "ripple-unit") {
+                    records.insert(path);
+                }
+            }
+        }
+        records
     }
 
     fn selected(&self) -> BTreeSet<String> {
@@ -163,8 +180,8 @@ fn thread_local_variables_leave_no_gap_with_installed_sources() {
     let mut project = package();
     let sysroot = project.base.join("sysroot");
     project.write("sysroot/lib/rustlib/src/rust/library/std/src/lib.rs", "");
-    let compiler = project.sysroot("sysroot");
-    project.set("RUSTC", compiler);
+    project.sysroot("sysroot");
+    project.set("RUSTUP_TOOLCHAIN", &sysroot);
 
     assert_eq!(project.collect(), BTreeMap::new());
     assert_eq!(project.selected(), set(&[]));
@@ -177,6 +194,25 @@ fn thread_local_variables_leave_no_gap_with_installed_sources() {
     let gaps = project.collect();
     assert_eq!(
         gaps.keys().cloned().collect::<BTreeSet<_>>(),
+        set(&["tests::constant", "tests::lazy"])
+    );
+}
+
+/// Without its commit, nothing shows that the compiler belongs to these sources.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn installed_sources_of_a_compiler_without_a_commit_keep_the_gap() {
+    let mut project = package();
+    project.write("sysroot/lib/rustlib/src/rust/library/std/src/lib.rs", "");
+    let compiler = project.sysroot("sysroot");
+    project.set("RUSTUP_TOOLCHAIN", project.base.join("sysroot"));
+    let script = fs::read_to_string(&compiler).unwrap();
+    let version = rustc("-vV").replace(&field("commit-hash"), "unknown");
+    let answer = format!("#!/bin/sh\nif [ \"$*\" = -vV ]; then echo '{version}'; exit; fi\n");
+    fs::write(&compiler, script.replace("#!/bin/sh\n", &answer)).unwrap();
+    let gaps = project.collect();
+    assert_eq!(
+        gaps.into_keys().collect::<BTreeSet<_>>(),
         set(&["tests::constant", "tests::lazy"])
     );
 }
@@ -531,9 +567,9 @@ fn code_in_a_file_with_another_extension_keeps_the_gap() {
 #[test]
 fn an_unusable_compiler_in_the_sysroot_keeps_the_gap() {
     let mut project = package();
-    let compiler = project.sysroot("compiler");
+    project.sysroot("compiler");
     let inner = project.sysroot("sysroot");
-    project.set("RUSTC", compiler);
+    project.set("RUSTUP_TOOLCHAIN", project.base.join("compiler"));
     // The other two cases differ from this one only in the program that Ripple asks.
     assert_eq!(project.collect(), BTreeMap::new());
 
@@ -546,4 +582,113 @@ fn an_unusable_compiler_in_the_sysroot_keeps_the_gap() {
     fs::set_permissions(&inner, fs::Permissions::from_mode(0o644)).unwrap();
     let gaps = project.collect();
     assert_eq!(gaps.into_keys().collect::<BTreeSet<_>>(), expected);
+}
+
+/// The setting can name a script that adds flags, even in a directory that looks like a toolchain.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_compiler_that_the_user_names_keeps_the_gap() {
+    let compiler = rustc("--print=sysroot").trim().to_owned() + "/bin/rustc";
+    let expected = set(&["tests::constant", "tests::lazy"]);
+    for variable in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+        let mut project = package();
+        project.set(variable, &compiler);
+        let gaps = project.collect();
+        assert_eq!(
+            gaps.into_keys().collect::<BTreeSet<_>>(),
+            expected,
+            "{variable}"
+        );
+    }
+    let project = package();
+    let settings = format!("[build]\nrustc = {compiler:?}\n");
+    project.write("ws/.cargo/config.toml", &settings);
+    let gaps = project.collect();
+    assert_eq!(gaps.into_keys().collect::<BTreeSet<_>>(), expected);
+}
+
+/// A cache can restore the outputs of Cargo without the record beside them. The record of an older
+/// build of the same crate says nothing about them.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_crate_without_its_own_record_keeps_the_gap() {
+    let mut project = package();
+    assert_eq!(project.collect(), BTreeMap::new());
+    let before = project.records();
+    project.set("CARGO_PROFILE_DEV_OPT_LEVEL", "1");
+    assert_eq!(project.collect(), BTreeMap::new());
+    let records = project.records();
+    let added: Vec<_> = records.difference(&before).collect();
+    assert!(!before.is_empty() && !added.is_empty(), "{records:?}");
+    for record in added {
+        fs::remove_file(record).unwrap();
+    }
+    let gaps = project.collect();
+    assert_eq!(
+        gaps.into_keys().collect::<BTreeSet<_>>(),
+        set(&["tests::constant", "tests::lazy"])
+    );
+}
+
+/// rustc escapes only the plain space in the names of a crate's sources.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_source_with_an_unusual_space_in_its_name_is_found() {
+    let project = Project::new();
+    project.write("ws/Cargo.toml", &manifest("app", ""));
+    let read = "#[test] fn reads() { assert_eq!(slot::CONSTANT.get(), 1); }\n";
+    let names = ["slot\u{2003}x.rs", "slot x.rs"];
+    for name in names {
+        project.write(&format!("ws/src/{name}"), SLOTS);
+        let source = format!("#[path = \"{name}\"] mod slot;\n{read}");
+        project.write("ws/src/lib.rs", &source);
+        assert_eq!(project.collect(), BTreeMap::new(), "{name:?}");
+    }
+    // Git ignores the file, so no baseline knows its content.
+    for name in names {
+        let project = Project::new();
+        project.write("ws/Cargo.toml", &manifest("app", ""));
+        project.write("ws/src/.gitignore", "slot*\n");
+        project.write(&format!("ws/src/{name}"), SLOTS);
+        let source = format!("#[path = \"{name}\"] mod slot;\n{read}");
+        project.write("ws/src/lib.rs", &source);
+        let gaps = project.collect();
+        let expected = BTreeMap::from([("reads".to_owned(), json!(["unresolved-source"]))]);
+        assert_eq!(gaps, expected, "{name:?}");
+    }
+}
+
+/// Ripple trusts some macros by name not to observe their position. `thread_local!` can take such
+/// a name, also for the other files of the crate.
+// @mara verifies ADR-BASELINE-VALUE
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_thread_local_variable_behind_a_trusted_macro_name_keeps_the_gap() {
+    let slot = "#[track_caller] const fn here() -> u32 { std::panic::Location::caller().line() }\n\
+        format! { static X: u32 = const { here() }; }\n\
+        #[test] fn reads() { X.with(|v| assert_eq!(*v, LINE)); }\n";
+    let alias = "use std::thread_local as format;\n";
+    let wrapper = "macro_rules! format { ($($t:tt)*) => { thread_local! { $($t)* } } }\n";
+    let child = "#[path = \"slot.rs\"] mod slot;\n";
+    for (root, file, line) in [
+        (format!("{alias}{slot}"), String::new(), "3"),
+        (
+            format!("{alias}{child}"),
+            format!("use super::format;\n{slot}"),
+            "3",
+        ),
+        (format!("{wrapper}{child}"), slot.to_owned(), "2"),
+    ] {
+        let project = Project::new();
+        project.write("ws/Cargo.toml", &manifest("app", ""));
+        project.write("ws/src/lib.rs", &root.replace("LINE", line));
+        project.write("ws/src/slot.rs", &file.replace("LINE", line));
+        let gaps = project.collect();
+        let tests: Vec<_> = gaps.values().collect();
+        assert_eq!(tests, [&json!(["unresolved-source"])], "{root}");
+        let edited = if file.is_empty() { "lib" } else { "slot" };
+        let selected =
+            project.selected_after(&format!("ws/src/{edited}.rs"), "format! {", "\nformat! {");
+        assert_eq!(selected, gaps.into_keys().collect(), "{root}");
+    }
 }

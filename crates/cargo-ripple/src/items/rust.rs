@@ -574,6 +574,62 @@ pub(crate) fn can_invoke_macros(text: &str) -> bool {
     text.parse().is_ok_and(found)
 }
 
+/// Whether this text can bind the name of a standard macro to another one, here or in another file.
+/// `None` if it does not split into Rust tokens.
+///
+/// An import under the original name does not count. It names the standard macro itself, one whose
+/// definition counts, or one of another crate, which this cannot tell apart from a module.
+pub(crate) fn can_replace_standard_macros(text: &str) -> Option<bool> {
+    fn is_known(token: Option<&TokenTree>) -> bool {
+        let Some(TokenTree::Ident(name)) = token else {
+            return false;
+        };
+        let name = name.to_string();
+        let name = name.strip_prefix("r#").unwrap_or(&name);
+        name == "line" || name == "column" || POSITION_FREE_MACROS.contains(&name)
+    }
+    fn names(tokens: TokenStream, word: &str) -> bool {
+        tokens.into_iter().any(|token| match token {
+            TokenTree::Ident(ident) => ident == word,
+            TokenTree::Group(group) => names(group.stream(), word),
+            _ => false,
+        })
+    }
+    fn found(tokens: TokenStream) -> bool {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        // An attribute `macro_use` precedes the current item.
+        let mut macro_use = false;
+        tokens.iter().enumerate().any(|(index, token)| {
+            let rest = &tokens[index + 1..];
+            match token {
+                TokenTree::Ident(ident) if ident == "as" || ident == "macro" => {
+                    is_known(rest.first())
+                }
+                TokenTree::Ident(ident) if ident == "macro_rules" => is_known(rest.get(1)),
+                TokenTree::Ident(ident) if ident == "extern" && macro_use => {
+                    let standard = ["std", "core", "alloc"];
+                    matches!(rest, [TokenTree::Ident(word), TokenTree::Ident(name), ..]
+                        if word == "crate" && !standard.iter().any(|known| name == known))
+                }
+                TokenTree::Group(group) if is_attribute(&tokens[..index], group) => {
+                    macro_use |= names(group.stream(), "macro_use");
+                    false
+                }
+                TokenTree::Group(group) => {
+                    macro_use &= group.delimiter() != Delimiter::Brace;
+                    found(group.stream())
+                }
+                TokenTree::Punct(punct) => {
+                    macro_use &= punct.as_char() != ';';
+                    false
+                }
+                _ => false,
+            }
+        })
+    }
+    text.parse().ok().map(found)
+}
+
 fn is_keyword(ident: &Ident) -> bool {
     syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err()
 }
@@ -737,3 +793,35 @@ const BUILT_IN_ATTRIBUTES: &[&str] = &[
     "warn",
     "windows_subsystem",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::can_replace_standard_macros;
+
+    // @mara verifies ADR-BASELINE-VALUE
+    #[test]
+    fn a_new_meaning_of_a_standard_macro_name_is_found() {
+        for text in [
+            "use std::thread_local as format;",
+            "fn f() { use a::{b, c as r#vec}; }",
+            "macro_rules! assert { () => {} }",
+            "macro print() {}",
+            "#[macro_use] #[allow(unused)] extern crate other;",
+            "#[cfg_attr(a, macro_use)] extern crate other;",
+            "use a::b as line;",
+        ] {
+            assert_eq!(can_replace_standard_macros(text), Some(true), "{text}");
+        }
+        for text in [
+            "use std::{env, fmt as f, panic}; use crate::format;",
+            "macro_rules! own { ($a:expr, $t:ty) => { $a as $t } }",
+            "#[macro_use] extern crate std; extern crate other;",
+            "#[macro_use] mod macros; extern crate other;",
+            "#[macro_use] mod macros { } extern crate other;",
+            "fn f() -> u8 { format!(\"{}\", 1 as u8) }",
+        ] {
+            assert_eq!(can_replace_standard_macros(text), Some(false), "{text}");
+        }
+        assert_eq!(can_replace_standard_macros("an open ( bracket"), None);
+    }
+}
