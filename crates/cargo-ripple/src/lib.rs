@@ -2,10 +2,12 @@
 
 pub mod baseline;
 pub mod build;
+pub mod capabilities;
 pub mod collection;
 pub mod config;
 pub mod items;
 pub mod nextest;
+pub mod report;
 
 /// The workspace package name. Cargo's full package ID can contain a checkout path.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
