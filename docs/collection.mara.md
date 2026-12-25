@@ -58,17 +58,20 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 
 <a id="01MAN07Q56SNJGRH3M0TEGD9B7"></a>
 
-## Refresh only tests that need new coverage
+## Refresh the whole baseline while reusing valid coverage
 
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-DIFF-COLLECTION |
 | Status | Draft |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 
-With a compatible baseline, `collect --diff` collects the selected tests, including new tests and those with known coverage gaps. Keep the original hashes and coverage for untouched tests. Drop a test only when the inventory confirms its removal. Exclusion by a filter does not establish removal.
+For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests. Drop a test only when the inventory confirms its removal. Exclusion by a filter does not establish removal.
 
-If the baseline cannot support an incremental refresh, refuse the update and explain how to collect in full.
+If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. Respect the user's exclusions in both cases.
+
+Advance the comparison point for the whole baseline only after every affected test has a result and all checks pass. If the baseline is missing, unreadable, or in an unsupported format, refuse the update. Preserve existing data and explain how to collect in full.
 
 ---
 
@@ -143,3 +146,42 @@ Never publish a baseline with no usable coverage for a nonempty suite. Refuse th
 | Threatens | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 A process can discard `LLVM_PROFILE_FILE`, replace itself with `exec`, or die before it writes a profile. Its parent can still leave valid coverage. Ripple cannot infer every missing child from those profiles. Mara's signal tests need a name filter even when other processes in the same test report coverage.
+
+---
+
+<a id="01MAP10ZWWEBGXWE2T5MHMD5NK"></a>
+
+## Keep the selection within the requested nextest suite
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-EXACT-EXECUTION |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-TEST-SCOPE](selection.mara.md#01MAN06ZBRWNE7Q7225458V7JV) |
+| Justifies | [REQ-COLLECTION-RESULTS](#01MAN07Q6HV25N7DW6KYCTXSMC) |
+| Justifies | [REQ-RUN-PLAN](selection.mara.md#01MAN06ZCKEKQ5B22QH9RX7SWJ) |
+| Justifies | [REQ-EXECUTED-SET](#01MAP154GYZHCS0TBTJ73SC56G) |
+
+Let nextest determine the eligible suite under the active profile and user filters. A full collection runs that suite. A refresh or ordinary run intersects Ripple's selection with the eligible tests.
+
+Pass the resulting identities as one exact restriction to nextest. A named profile can override a generated default filter. Adding another `-E` to the user's expressions can widen the run. Matching test names alone can include a test from another binary.
+
+Check the identities that ran against the plan, even when both sets have the same size. A runner that silently substitutes one test for another can leave a passing test report and incomplete coverage.
+
+---
+
+<a id="01MAP154GYZHCS0TBTJ73SC56G"></a>
+
+## Reject a run that differs from its plan
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-EXECUTED-SET |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Mitigates | [RISK-PROFILE-OVERRIDE](background.mara.md#01MAP10F2WXG4H8WCEKT6PSHJD) |
+
+For `collect` and `run`, compare the plan with the test results reported by nextest. Identify each test by package, nextest binary ID, and test name. Count a retried test once for this comparison and keep its attempts separate for coverage.
+
+Fail on missing or unexpected tests, even when the totals match. Name the missing and unexpected cases. A mismatch or an incomplete execution report prevents publication of a new baseline. Preserve any test failures in the result.

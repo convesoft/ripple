@@ -59,8 +59,11 @@ Compare each item's normalized hash with the hash recorded for the test that ran
 | ID | REQ-WORKSPACE-CHANGES |
 | Status | Draft |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 
-Selection compares the current workspace with the baseline, including additions, edits, deletions, and both paths of a rename. In Git this includes intervening commits, staged and unstaged changes, and untracked inputs. Without Git, selection and incremental collection work from the saved input identities and content.
+Compare the current workspace with the inputs at the last successful refresh. Include additions, edits, deletions, and both paths of a rename. In Git this includes intervening commits, staged and unstaged changes, and untracked inputs. Without Git, use the saved input paths and content.
+
+A change handled by a successful refresh cannot widen later selections unless that input changes again. Retained coverage from an older revision does not move the comparison point back.
 
 ---
 
@@ -74,8 +77,11 @@ Selection compares the current workspace with the baseline, including additions,
 | Status | Draft |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
+| Mitigates | [RISK-PROFILE-OVERRIDE](background.mara.md#01MAP10F2WXG4H8WCEKT6PSHJD) |
 
 The eligible tests are those nextest would run for the requested packages, targets, profile, filters, and ignored-test settings. Within that set, include matches from coverage or path rules, new tests, and tests with missing or known incomplete coverage. Identify a test by package, nextest binary ID, and test name.
+
+A profile or explicit filterset can exclude a binary from collection. Preserve that exclusion when refreshing the baseline. A later run that includes those tests must treat missing coverage conservatively.
 
 ---
 

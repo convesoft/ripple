@@ -104,7 +104,7 @@ When `run` falls back to the full suite, report the outcome of that run. A faile
 
 Inspect the baseline without building or listing tests. Report availability, identity, age, format, path base, collection context, and reasons for incompatibility. Name the tests with known gaps and the executables the baseline observed. The collector's ability to follow an executable does not prove that a test ran it.
 
-In Git, list each collection commit, its relation to the current revision, and its distance when known.
+Identify the inputs at the last successful refresh. In Git, report that revision separately from the retained collection commits. Give each commit's relation to the current revision and its distance when known.
 
 ---
 

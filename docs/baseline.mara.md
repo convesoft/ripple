@@ -89,7 +89,7 @@ The commands `status`, `select`, and `run` leave the baseline unchanged. They cr
 | Status | Draft |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
-Report the same baseline identity for the same published snapshot. A replacement that changes coverage, context, or executable evidence changes that identity, even at the same commit. A caller can compare the identity used for selection with the one it used for its cache key.
+Report the same baseline identity for the same published snapshot. A replacement that changes the comparison point, coverage, context, or executable evidence changes that identity, even at the same commit. A caller can compare the identity used for selection with the one it used for its cache key.
 
 ---
 
@@ -102,9 +102,35 @@ Report the same baseline identity for the same published snapshot. A replacement
 | ID | REQ-REFRESH-OUTCOME |
 | Status | Draft |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
 
-Report whether collection stored new evidence, completed unchanged, or refused to replace the baseline. If the evidence changed, report a write even when known gaps remain.
+Report whether collection stored new coverage, completed with unchanged coverage, or refused to replace the baseline. A write that updates some tests and leaves known gaps in others counts as new coverage.
 
-Report an unchanged refresh only when all scheduled tests passed and there is nothing to update. For example, a refresh can rerun only tests with known gaps and find the same gaps. A new loss of coverage cannot count as an unchanged refresh.
+Return success for an empty plan or a refresh that only confirms the same known gaps, provided every scheduled test passed. A new loss of coverage cannot count as unchanged. Coverage can stay unchanged while the comparison point advances.
 
-Report when the last successful refresh ran. In Git, distinguish the revision it checked from the revisions that supplied the retained coverage.
+Report when the last successful refresh ran and which inputs it checked. In Git, distinguish that revision from the revisions that supplied the retained coverage.
+
+---
+
+<a id="01MAP10ZTGPDVVWCQHT77XATTB"></a>
+
+## Compare changes from the last successful refresh
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-REFRESH-POINT |
+| Status | Accepted |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-DIFF-COLLECTION](collection.mara.md#01MAN07Q56SNJGRH3M0TEGD9B7) |
+| Justifies | [REQ-REFRESH-OUTCOME](#01MAN08938BTGV3SSKN55W4D4B) |
+| Justifies | [REQ-WORKSPACE-CHANGES](selection.mara.md#01MAN06ZBG5DTM75EK74RT8V5W) |
+| Justifies | [REQ-STATUS](interface.mara.md#01MAN08ZA9WTAZCJ7N4VYMH8EY) |
+
+Use one comparison point for the whole baseline. In Git, use the revision of the last successful refresh. Without Git, use the corresponding snapshot of input paths and content. Keep each test's original collection revision and item hashes as evidence of what it ran.
+
+Before advancing the comparison point, account for every test in the baseline's scope. Rerun affected tests and retain valid evidence for unaffected tests. A filter that hides a test cannot establish that the test was unaffected.
+
+If an input change makes incremental reuse unsafe, Ripple chooses a full collection and names the paths that caused it. Publish the comparison point and coverage together. A failure leaves both intact.
+
+Comparing all paths against old collection revisions can bring back a change that a refresh already handled. Rewriting every test's collection revision would falsely suggest that each test ran again.

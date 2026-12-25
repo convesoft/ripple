@@ -88,3 +88,47 @@ A further candidate for a new project, from the maintainer on 2026-12-24:
 13. Select by file: run the tests that execute the files given as arguments, as if those files had changed, in place of reading the change from git. It would give Rust a `test:files` command (`set-up-project-commands`), which nextest cannot, since nextest selects by test name and filter and not by file. The database already holds the mapping, because a test executes its own function. Checked in Mara's baseline at 38fa1d6: `crates/mara/tests/programs/interrupt.rs` declares two tests, and exactly those two, `interrupt::` in `mara::programs`, have rows for that file. Given a source file it answers which tests run it: 404 tests have rows for `crates/mara/src/cli/read.rs`, more than the 67 that a one-line edit there selects, since it selects for the whole file.
     - It needs a baseline. A test file written since the last collection has no rows; the fallback is to map the file to its module path through the crate's module tree and to emit a nextest filter on that prefix.
     - It returns the tests that touch a file, which for a file of shared test helpers is more than the tests declared in it.
+
+---
+
+<a id="01MAP10F11CWP1BBWFG9S1DM5B"></a>
+
+## A handled change can keep forcing whole-crate runs
+
+| Type | Risk |
+| --- | --- |
+| ID | RISK-REPEATED-CHANGES |
+| Status | Accepted |
+| Kind | Operational |
+| Threatens | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Threatens | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+
+Mara reported this on 2026-12-25 with cargo-affected at `c21ef98` and nx-rust `1.0.0-rc.7`. A [diff collection](https://github.com/max-sixty/cargo-affected/blob/c21ef98769aa5b4d3b2d420293422c8a1e35c2b3/src/db.rs#L476-L495) updates only tests with new coverage. [Selection](https://github.com/max-sixty/cargo-affected/blob/c21ef98769aa5b4d3b2d420293422c8a1e35c2b3/src/selection.rs#L420-L484) combines paths changed since each retained revision. If coverage cannot explain a path, nx-rust can widen the run to the entire crate.
+
+As recorded in `mara-848c1a`, a refresh from `38fa1d6` to `5a8f61d` reran 764 tests. Mara reported 758 stored results in 4 min 4 s. Both revisions remained. The diff still included a comment added to `Cargo.toml`. The next affected run selected the entire crate. On [Mara PR 279](https://github.com/convesoft/mara/pull/279), the older baseline led to 717 tests and 644 s on x64.
+
+In [nx-rust PR 171](https://github.com/convesoft/nx-rust/pull/171), the plugin chose a full collection after identifying `Cargo.toml`, `programs.test.ts`, and `interrupted.rs`. The reported run stored 1,070 tests at one revision in 3 min 9 s. See `nxr-nnsh7d`.
+
+An [empty plan already succeeds](https://github.com/max-sixty/cargo-affected/blob/c21ef98769aa5b4d3b2d420293422c8a1e35c2b3/src/collect.rs#L245-L261). In `mara-5h6379`, six tests with known gaps ran and produced no usable mappings. The collector exited with status 1. Mara had to recognize both the refusal and the plugin's `stored nothing` message to keep using the baseline.
+
+---
+
+<a id="01MAP10F2WXG4H8WCEKT6PSHJD"></a>
+
+## A named nextest profile can replace a selection
+
+| Type | Risk |
+| --- | --- |
+| ID | RISK-PROFILE-OVERRIDE |
+| Status | Accepted |
+| Kind | Operational |
+| Threatens | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Threatens | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+
+The [pinned collector](https://github.com/max-sixty/cargo-affected/blob/c21ef98769aa5b4d3b2d420293422c8a1e35c2b3/src/collect.rs#L1043-L1070) writes its selection to `profile.default.default-filter`. Mara's `ci-affected` profile sets its own default filter to exclude `mara::performance`. That filter replaced the selection.
+
+On [Mara PR 285](https://github.com/convesoft/mara/pull/285), the collector planned [708 tests](https://github.com/convesoft/mara/actions/runs/51685692347) and then [6 tests](https://github.com/convesoft/mara/actions/runs/51687622743). Nextest ran 1,016 each time. The collector exported function maps only for selected binaries. The second run reported missing maps and stored coverage for 264 tests.
+
+The nx-rust team later reproduced the override with cargo-affected 0.4.1 and `c21ef98`. In `nxr-t5cdax`, a fixture ran nine tests instead of four before the fix in nx-rust commit `128f888`. Filtering by name can still include a namesake in another binary. Nextest takes the union of repeated `-E` expressions. Adding another expression can widen a run.
+
+A separate check with nextest 0.9.152 used two binaries with a test named `read`. The first binary also had a `rename` test. A named profile excluded a third, performance-only binary. The profile override and two separate `-E` expressions each ran three cases. One expression, `binary_id(=fixture::first) & test(=read)`, ran only the intended case and preserved the profile exclusion.
