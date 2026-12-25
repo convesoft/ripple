@@ -115,7 +115,7 @@ Identify the inputs at the last successful refresh. In Git, report that revision
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-SELECTION-REPORT |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Report the baseline identity and changed paths. For each path, report the relevant coverage and observed executables. Distinguish a harmless edit from a change that requires a wider selection. Explain when the caller must widen the selection.
@@ -344,7 +344,7 @@ The options after `--` are those of `cargo nextest run`. Ripple passes each to t
 | Type | Decision |
 | --- | --- |
 | ID | ADR-SELECT-REPORT |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 | Justifies | [REQ-SELECTION-REPORT](#01MAN08ZAK65TW097YNKWT505E) |
