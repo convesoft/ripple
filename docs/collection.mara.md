@@ -174,6 +174,32 @@ Check the identities that ran against the plan, even when both sets have the sam
 
 ---
 
+<a id="01MAP58CXMVTDTY0ME5R9D4A6B"></a>
+
+## Compare the complete inventory with the eligible tests
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-TWO-INVENTORIES |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-TEST-SCOPE](selection.mara.md#01MAN06ZBRWNE7Q7225458V7JV) |
+
+Ask nextest for two inventories. The complete one omits the user's filters and ignores the profile's default filter. The eligible one applies both. Compare them to tell an excluded test from one that is no longer built. A filtered inventory alone lists no cases for a binary it skips.
+
+Both inventories cover the packages, targets, and features the caller requests. A test outside that build is absent, even if it still exists in the workspace. Before removing stored tests as deleted, list the whole workspace with the same features.
+
+At execution, replace the user's filters with the planned identities and include ignored tests. Discovery has already applied the profile and filters, and applying a partition again would drop planned tests. Keep the profile for its other settings.
+
+Linux limits one argument to 128 KiB. Split a large plan across several `-E` options. Nextest runs their union, which is the plan because no user expression remains.
+
+Rejected alternatives:
+
+- Combining the user's expressions with the plan requires parsing nextest's name filters, partitions, and ignored-test options.
+- Writing the plan to a profile's default filter lets another profile replace it.
+
+---
+
 <a id="01MAP154GYZHCS0TBTJ73SC56G"></a>
 
 ## Reject a run that differs from its plan
