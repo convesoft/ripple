@@ -13,12 +13,15 @@ use std::process::ExitStatus;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::PackageName;
 use crate::items::SourcePath;
 use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, message};
 use crate::process;
 
+mod packages;
 mod pattern;
 
+pub use packages::{LocalPackage, LocalPackages};
 use pattern::Pattern;
 
 /// The configuration format that this build reads.
@@ -32,9 +35,26 @@ pub struct Workspace {
     /// The packages, as `name@version`, that Cargo builds in the requested directory if no option
     /// names any.
     pub default_members: BTreeSet<String>,
-    /// The manifest of each member, with the directories of its path dependencies.
-    members: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// By manifest.
+    members: BTreeMap<PathBuf, Member>,
     pub configuration: Configuration,
+}
+
+/// A local package as Cargo describes it.
+#[derive(Clone, Debug)]
+struct Member {
+    name: PackageName,
+    /// The directories of its path dependencies of every kind.
+    dependencies: BTreeSet<PathBuf>,
+    /// Whether it also has a dependency from a registry or a Git repository.
+    has_remote: bool,
+}
+
+/// The manifests and packages that define local code. Every path is canonical.
+pub(crate) struct LocalCode {
+    pub manifests: BTreeSet<PathBuf>,
+    /// By directory.
+    pub packages: BTreeMap<PathBuf, LocalPackage>,
 }
 
 /// The `ripple` table. Without one, there are no rules and no declared inputs.
@@ -84,27 +104,29 @@ impl Workspace {
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
             configuration: Configuration::find(&metadata)?,
-            members: metadata.path_dependencies(),
+            members: metadata.members(),
             root: metadata.workspace_root,
         })
     }
 
-    /// The canonical path of every manifest that defines local code: the workspace, its members,
-    /// and the path dependencies outside it with the workspaces they inherit from. `extra` names
-    /// directories of more path dependencies.
+    /// Everything that defines local code: the workspace, its members, and the path dependencies
+    /// outside it with the workspaces they inherit from. `replacements` names the directories of
+    /// local packages that Cargo uses in place of remote ones.
     ///
     /// Cargo removes `..` from a path without looking at symbolic links. So keep the paths as Cargo
     /// writes them until the search is complete.
-    pub(crate) fn manifests(
+    pub(crate) fn local_code(
         &self,
         nextest: &Nextest,
-        extra: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<BTreeSet<PathBuf>, ConfigError> {
+        replacements: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<LocalCode, ConfigError> {
         let mut manifests = BTreeSet::from([self.root.join("Cargo.toml")]);
         let mut known = self.members.clone();
-        let mut pending: Vec<_> = extra
-            .into_iter()
-            .map(|path| without_dots(&path).join("Cargo.toml"))
+        let replacements = replacements.into_iter();
+        let replacements: BTreeSet<_> = replacements.map(|path| without_dots(&path)).collect();
+        let mut pending: Vec<_> = replacements
+            .iter()
+            .map(|path| path.join("Cargo.toml"))
             .collect();
         pending.extend(self.members.keys().cloned());
         let mut visited = BTreeSet::new();
@@ -115,18 +137,44 @@ impl Workspace {
             if !known.contains_key(&manifest) {
                 let metadata = Metadata::read(nextest, Some(manifest.as_os_str()))?;
                 manifests.insert(metadata.workspace_root.join("Cargo.toml"));
-                known.extend(metadata.path_dependencies());
+                known.extend(metadata.members());
             }
-            let Some(dependencies) = known.get(&manifest) else {
+            let Some(member) = known.get(&manifest) else {
                 return Err(ConfigError::Path {
                     path: manifest,
                     source: io::Error::other("Cargo reports no package there"),
                 });
             };
-            pending.extend(dependencies.iter().map(|path| path.join("Cargo.toml")));
+            let dependencies = member.dependencies.iter();
+            pending.extend(dependencies.map(|path| path.join("Cargo.toml")));
+        }
+
+        let mut packages = BTreeMap::new();
+        for manifest in &visited {
+            let (Some(member), Some(directory)) = (known.get(manifest), manifest.parent()) else {
+                continue;
+            };
+            // A remote dependency can lead to a replacement through other remote packages, which
+            // nothing here lists.
+            let replaced = member.has_remote.then_some(&replacements);
+            let dependencies = member
+                .dependencies
+                .iter()
+                .chain(replaced.into_iter().flatten());
+            let package = LocalPackage {
+                name: member.name.clone(),
+                dependencies: dependencies
+                    .map(|path| canonical(path))
+                    .collect::<Result<_, _>>()?,
+            };
+            packages.insert(canonical(directory)?, package);
         }
         manifests.append(&mut visited);
-        manifests.iter().map(|path| canonical(path)).collect()
+        let manifests = manifests.iter().map(|path| canonical(path));
+        Ok(LocalCode {
+            manifests: manifests.collect::<Result<_, _>>()?,
+            packages,
+        })
     }
 }
 
@@ -151,12 +199,19 @@ impl Metadata {
         serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)
     }
 
-    /// The manifest of each package, with the directories of its path dependencies.
-    fn path_dependencies(&self) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+    fn members(&self) -> BTreeMap<PathBuf, Member> {
         let packages = self.packages.iter().map(|package| {
             let dependencies = package.dependencies.iter();
             let paths = dependencies.filter_map(|found| found.path.clone());
-            (package.manifest_path.clone(), paths.collect())
+            let member = Member {
+                name: PackageName(package.name.clone()),
+                dependencies: paths.collect(),
+                has_remote: package
+                    .dependencies
+                    .iter()
+                    .any(|found| found.path.is_none()),
+            };
+            (package.manifest_path.clone(), member)
         });
         packages.collect()
     }
@@ -227,6 +282,16 @@ impl Configuration {
         })
     }
 
+    /// The changed paths that at least one rule names. This needs no build.
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub fn explained<'a>(
+        &self,
+        changed: impl IntoIterator<Item = &'a SourcePath>,
+    ) -> BTreeSet<SourcePath> {
+        let named = |path: &&SourcePath| self.rules.iter().any(|rule| rule.names(path));
+        changed.into_iter().filter(named).cloned().collect()
+    }
+
     /// The rules that name at least one of the changed paths, with the tests they add. Take the
     /// paths from [`WorkspaceSnapshot::changes_to`], which reports both sides of a rename.
     ///
@@ -244,7 +309,7 @@ impl Configuration {
         let mut paths = vec![BTreeSet::new(); self.rules.len()];
         for path in changed {
             for (rule, paths) in self.rules.iter().zip(&mut paths) {
-                if rule.paths.iter().any(|pattern| pattern.is_match(path)) {
+                if rule.names(path) {
                     paths.insert(path.clone());
                 }
             }
@@ -272,6 +337,10 @@ impl Configuration {
 }
 
 impl PathRule {
+    fn names(&self, path: &SourcePath) -> bool {
+        self.paths.iter().any(|pattern| pattern.is_match(path))
+    }
+
     fn parse(table: Table<'_>) -> Result<Self, ConfigError> {
         table.reject_unknown(&["paths", "filterset"])?;
 

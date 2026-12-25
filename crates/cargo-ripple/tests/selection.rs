@@ -1,0 +1,804 @@
+//! What a set of changes selects. All but the last tests use sources and evidence in memory.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::path::PathBuf;
+
+use cargo_ripple::PackageName;
+use cargo_ripple::baseline::{
+    Baseline, Context, CurrentInputs, Gap, Gaps, Hits, Refresh, TestCoverage, TestEvidence,
+};
+use cargo_ripple::build::ArtifactId;
+use cargo_ripple::collection::{AttemptCoverage, Coverage};
+use cargo_ripple::config::{LocalPackage, LocalPackages, RuleMatch, Workspace};
+use cargo_ripple::items::rust::RustSource;
+use cargo_ripple::items::workspace::{Input, InputChange, WorkspaceSnapshot};
+use cargo_ripple::items::{ItemHash, ItemId, SourcePath};
+use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
+use cargo_ripple::selection::{
+    Answer, Cause, Comparison, Effect, Listing, Reason, Selection, select,
+};
+
+#[path = "common/project.rs"]
+mod project;
+use project::Project;
+
+const LIB: &str = "crates/core/src/lib.rs";
+const SOURCE: &str = "pub fn read() -> u8 { 1 }\npub fn write() -> u8 { 2 }\n";
+
+fn path(text: &str) -> SourcePath {
+    SourcePath::new(text).unwrap()
+}
+
+fn paths(texts: &[&str]) -> BTreeSet<SourcePath> {
+    texts.iter().map(|text| path(text)).collect()
+}
+
+fn item(name: &str) -> ItemId {
+    ItemId {
+        source: path(LIB),
+        qualified_name: name.into(),
+    }
+}
+
+/// `core reads` is the test `reads` of the package `core`.
+fn test_id(text: &str) -> TestId {
+    let (package, name) = text.split_once(' ').unwrap();
+    TestId {
+        binary: TestBinaryId {
+            package: PackageName(package.into()),
+            nextest_id: package.into(),
+        },
+        name: name.into(),
+    }
+}
+
+fn snapshot(files: &BTreeMap<&str, &str>) -> WorkspaceSnapshot {
+    let input = |(name, text): (&&str, &&str)| {
+        let input = match name.ends_with(".rs") {
+            true => Input::Rust(RustSource::parse(path(name), text.as_bytes())),
+            false => Input::Other(ItemHash::new(text.as_bytes()).unwrap()),
+        };
+        (path(name), input)
+    };
+    WorkspaceSnapshot {
+        root: "/project".into(),
+        workspace: PathBuf::new(),
+        inputs: files.iter().map(input).collect(),
+    }
+}
+
+/// `app` depends on `core`. `tool` depends on neither, but one of its tests starts a program that
+/// runs `core::write`.
+struct World {
+    baseline: Baseline,
+    after: WorkspaceSnapshot,
+    changes: BTreeMap<SourcePath, InputChange>,
+    context_files: BTreeSet<SourcePath>,
+    explained: BTreeSet<SourcePath>,
+    packages: LocalPackages,
+    eligible: BTreeSet<TestId>,
+    rules: Vec<RuleMatch>,
+}
+
+impl World {
+    /// Start with `source` as the library of `core`. An edit without text removes the file.
+    fn new(source: &str, edits: &[(&str, Option<&str>)]) -> Self {
+        let mut files = BTreeMap::from([
+            (LIB, source),
+            ("crates/app/src/lib.rs", "pub fn main() {}\n"),
+            ("crates/core/table.txt", "1"),
+            ("crates/core/template.inc", "1"),
+            ("notes.txt", "1"),
+            ("Cargo.toml", "1"),
+        ]);
+        let before = snapshot(&files);
+        for (name, text) in edits {
+            match text {
+                Some(text) => drop(files.insert(name, text)),
+                None => drop(files.remove(name)),
+            }
+        }
+        let after = snapshot(&files);
+        let changes = before.changes_to(&after).unwrap();
+
+        let ran = |items: &[&str], unmapped: &[&str]| Coverage {
+            items: items.iter().map(|name| item(name)).collect(),
+            unmapped: unmapped.iter().map(|name| before.root.join(name)).collect(),
+            programs: [program()].into(),
+            ..Coverage::default()
+        };
+        let tests = [
+            ("core reads", ran(&["read"], &[])),
+            ("core writes", ran(&["write"], &[])),
+            ("core includes", ran(&[], &["crates/core/template.inc"])),
+            ("app idles", ran(&[], &[])),
+            ("tool idles", ran(&[], &[])),
+            ("tool starts", ran(&["write"], &[])),
+        ];
+        let tests: BTreeMap<_, _> = tests
+            .into_iter()
+            .map(|(name, coverage)| {
+                let coverage = TestCoverage::of(&[AttemptCoverage::Recorded(coverage)], &before);
+                assert!(matches!(coverage, TestCoverage::Complete(_)));
+                let origin = None;
+                (test_id(name), TestEvidence { coverage, origin })
+            })
+            .collect();
+
+        let package = |name: &str, dependencies: &[&str]| {
+            let package = LocalPackage {
+                name: PackageName(name.into()),
+                dependencies: dependencies.iter().map(Into::into).collect(),
+            };
+            (PathBuf::from("crates").join(name), package)
+        };
+        Self {
+            eligible: tests.keys().cloned().collect(),
+            baseline: Baseline {
+                path_base: PathBuf::new(),
+                context: Context::default(),
+                refresh: Refresh {
+                    at: 0,
+                    revision: None,
+                },
+                inputs: before.inputs,
+                tests,
+            },
+            after,
+            changes,
+            context_files: BTreeSet::new(),
+            explained: BTreeSet::new(),
+            packages: LocalPackages(BTreeMap::from([
+                package("core", &[]),
+                package("app", &["crates/core"]),
+                package("tool", &[]),
+            ])),
+            rules: vec![],
+        }
+    }
+
+    fn edit(source: &str, edited: &str) -> Self {
+        Self::new(source, &[(LIB, Some(edited))])
+    }
+
+    fn comparison(&self) -> Comparison<'_> {
+        Comparison {
+            baseline: &self.baseline,
+            current: &self.after.inputs,
+            changes: &self.changes,
+            context_files: &self.context_files,
+            explained: &self.explained,
+            packages: &self.packages,
+        }
+    }
+
+    fn select(&self) -> Selection<'_> {
+        let listing = Listing {
+            eligible: self.eligible.clone(),
+            rules: self.rules.clone(),
+        };
+        let selection = select(self.comparison(), || Ok::<_, Infallible>(listing)).unwrap();
+        assert!(selection.changes.keys().copied().eq(self.changes.keys()));
+        selection
+    }
+}
+
+fn program() -> ArtifactId {
+    ArtifactId::Executable {
+        package: PackageName("core".into()),
+        target: "server".into(),
+    }
+}
+
+/// The effect of one path, such as `packages app core: Unparsed`.
+fn effect(selection: &Selection<'_>, name: &str) -> String {
+    let causes = |causes: &BTreeSet<Cause>| {
+        assert!(!causes.is_empty());
+        let causes: Vec<_> = causes.iter().map(|cause| format!("{cause:?}")).collect();
+        causes.join(" ")
+    };
+    match &selection.changes[&path(name)].effect {
+        Effect::Harmless => "harmless".into(),
+        Effect::Tests => "tests".into(),
+        Effect::Packages {
+            causes: why,
+            packages,
+        } => {
+            let names: Vec<_> = packages.iter().map(|name| name.0.as_str()).collect();
+            format!("packages {}: {}", names.join(" "), causes(why))
+        }
+        Effect::Unbounded { causes: why } => format!("unbounded: {}", causes(why)),
+    }
+}
+
+/// One line for each selected test with all its reasons.
+fn selected(selection: &Selection<'_>) -> Vec<String> {
+    let Answer::Tests { tests, rules } = &selection.answer else {
+        panic!("{selection:?}")
+    };
+    let line = |reason: &Reason| match reason {
+        Reason::ChangedItem { path, items } => {
+            assert!(items.iter().all(|item| item.source == **path));
+            let names: Vec<_> = items.iter().map(|id| id.qualified_name.as_str()).collect();
+            format!("item {}", names.join(" "))
+        }
+        Reason::ChangedFile { path } => format!("file {}", path.as_path().display()),
+        Reason::UncertainChange { cause, .. } => format!("{cause:?}"),
+        Reason::PathRule { matched } => format!("rule {}", rules[*matched].rule),
+        Reason::NewTest => "new".into(),
+        Reason::CoverageGap { gaps } => format!("gap {:?}", gaps.as_set()),
+    };
+    let tests = tests.iter().map(|(test, reasons)| {
+        let reasons: Vec<_> = reasons.as_slice().iter().map(line).collect();
+        assert!(!reasons.is_empty());
+        format!("{test}: {}", reasons.join(", "))
+    });
+    tests.collect()
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-ITEM-CHANGES
+#[test]
+fn comments_and_formatting_select_nothing() {
+    let edited = "// Why.\npub fn read() -> u8 {\n    1\n}\n\npub fn write() -> u8 { 2 }\n";
+    let world = World::edit(SOURCE, edited);
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "harmless");
+    assert_eq!(selected(&selection), [""; 0]);
+    // The report still tells who ran the file.
+    let change = &selection.changes[&path(LIB)];
+    let covering = ["core reads", "core writes", "tool starts"].map(test_id);
+    assert!(change.covering.iter().copied().eq(&covering));
+    assert!(change.programs.iter().copied().eq(&[program()]));
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-ITEM-CHANGES
+#[test]
+fn a_changed_function_selects_exactly_the_tests_that_recorded_it() {
+    let removed = "pub fn write() -> u8 { 2 }\n";
+    let cases = [
+        // The body, a signature, an attribute, and a removal.
+        (SOURCE.replace("{ 1 }", "{ 3 }"), "tests"),
+        (SOURCE.replace("read() -> u8", "read() -> i8"), "tests"),
+        (
+            SOURCE.replace("pub fn read", "#[inline] pub fn read"),
+            "tests",
+        ),
+        (removed.into(), "tests"),
+    ];
+    for (edited, expected) in cases {
+        let world = World::edit(SOURCE, &edited);
+        let selection = world.select();
+        assert_eq!(effect(&selection, LIB), expected, "{edited}");
+        assert_eq!(selected(&selection), ["core reads: item read"], "{edited}");
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn an_ambiguous_function_selects_the_tests_of_every_candidate() {
+    let source = "#[cfg(unix)] pub fn read() -> u8 { 1 }\n\
+                  #[cfg(windows)] pub fn read() -> u8 { 3 }\n\
+                  pub fn write() -> u8 { 2 }\n";
+    let world = World::edit(source, &source.replace("{ 3 }", "{ 4 }"));
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    assert_eq!(selected(&selection), ["core reads: item read"]);
+
+    // Two bodies trade places, so the set of hashes stays the same.
+    let source = |unix, windows| {
+        format!(
+            "struct S;\n#[cfg(unix)] impl S {{ fn read() -> u8 {{ {unix} }} }}\n\
+             #[cfg(windows)] impl S {{ fn read() -> u8 {{ {windows} }} }}\n\
+             pub fn write() -> u8 {{ 2 }}\n"
+        )
+    };
+    let mut world = World::edit(&source(1, 3), &source(3, 1));
+    let before = WorkspaceSnapshot {
+        inputs: world.baseline.inputs.clone(),
+        ..world.after.clone()
+    };
+    let coverage = Coverage {
+        items: [item("<S>::read")].into(),
+        ..Coverage::default()
+    };
+    let evidence = world.baseline.tests.get_mut(&test_id("core reads"));
+    evidence.unwrap().coverage = TestCoverage::of(&[AttemptCoverage::Recorded(coverage)], &before);
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    assert_eq!(selected(&selection), ["core reads: item <S>::read"]);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn unchanged_code_that_observes_its_position_selects_the_tests_that_recorded_it() {
+    let cases = [
+        "pub fn read() -> u32 { line!() }\npub fn write() -> u8 { 2 }\n",
+        "pub fn read() -> u32 { unknown!() }\npub fn write() -> u8 { 2 }\n",
+    ];
+    for source in cases {
+        let world = World::edit(source, &format!("\n{source}"));
+        let selection = world.select();
+        assert_eq!(effect(&selection, LIB), "tests", "{source}");
+        assert_eq!(selected(&selection), ["core reads: item read"], "{source}");
+    }
+
+    // Moving a function past a macro definition can change what its macros mean.
+    let read = "pub fn read() { println!() }\n";
+    let write = "pub fn write() -> u8 { 2 }\n";
+    let rules = "macro_rules! println { () => {} }\n";
+    let world = World::edit(
+        &[read, rules, write].concat(),
+        &[rules, read, write].concat(),
+    );
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    assert_eq!(selected(&selection), ["core reads: item read"]);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_change_that_no_hit_can_bound_selects_the_package_and_its_dependents() {
+    let constant = format!("const LINE: u32 = line!();\n{SOURCE}");
+    let cases = [
+        (
+            SOURCE,
+            format!("{SOURCE}pub fn more() {{}}\n"),
+            "AddedFunction",
+        ),
+        (SOURCE, format!("mod more;\n{SOURCE}"), "OutsideFunctions"),
+        (SOURCE, format!("{SOURCE}}}"), "Unparsed"),
+        (&constant, format!("\n{constant}"), "Position"),
+    ];
+    for (source, edited, cause) in cases {
+        let world = World::edit(source, &edited);
+        let selection = world.select();
+        let expected = format!("packages app core: {cause}");
+        assert_eq!(effect(&selection, LIB), expected);
+        let selected = selected(&selection);
+        // `app` inlines code of `core`. The program that `tool starts` ran holds some too.
+        let tests: Vec<_> = selected
+            .iter()
+            .map(|line| line.split_once(':').unwrap().0)
+            .collect();
+        let expected = [
+            "app idles",
+            "core includes",
+            "core reads",
+            "core writes",
+            "tool starts",
+        ];
+        assert_eq!(tests, expected, "{edited}");
+        assert!(selected.iter().all(|line| line.ends_with(cause)));
+    }
+
+    // A function that differs can also reach further than its own tests.
+    let cases = [
+        ("pub const fn read() -> u8 { 1 }", "CompileTime"),
+        (
+            "#[other::rewrite] pub fn read() -> u8 { 1 }",
+            "AttributeMacro",
+        ),
+        (
+            "pub fn read() -> u8 { struct S; impl Drop for S { fn drop(&mut self) {} } 1 }",
+            "LocalDeclaration",
+        ),
+        ("pub fn read() -> u8 { 1 }", "Resolution"),
+    ];
+    for (source, cause) in cases {
+        let edited = match cause {
+            "Resolution" => source.replace("pub ", ""),
+            _ => source.replace(" 1 }", " 9 }"),
+        };
+        assert_ne!(edited, source);
+        let write = "\npub fn write() -> u8 { 2 }\n";
+        let world = World::edit(&(source.to_owned() + write), &(edited + write));
+        let selection = world.select();
+        let expected = format!("packages app core: {cause}");
+        assert_eq!(effect(&selection, LIB), expected);
+        let expected = [
+            format!("app idles: {cause}"),
+            format!("core includes: {cause}"),
+            format!("core reads: item read, {cause}"),
+            format!("core writes: {cause}"),
+            format!("tool starts: {cause}"),
+        ];
+        assert_eq!(selected(&selection), expected);
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_file_with_hits_outside_every_function_selects_the_tests_that_have_them() {
+    let name = "crates/core/template.inc";
+    let world = World::new(SOURCE, &[(name, Some("2"))]);
+    let selection = world.select();
+    assert_eq!(effect(&selection, name), "tests");
+    let expected = [format!("core includes: file {name}")];
+    assert_eq!(selected(&selection), expected);
+
+    // Such a hit does not tell what it depends on, so even a comment counts.
+    let mut world = World::edit(SOURCE, &format!("// Why.\n{SOURCE}"));
+    let includes = world.baseline.tests.get_mut(&test_id("core includes"));
+    let mut hits = Hits::default();
+    hits.files.insert(path(LIB));
+    includes.unwrap().coverage = TestCoverage::Complete(hits);
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    let expected = [format!("core includes: file {LIB}")];
+    assert_eq!(selected(&selection), expected);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn an_unexplained_path_selects_its_package_or_the_whole_suite() {
+    let name = "crates/core/table.txt";
+    let world = World::new(SOURCE, &[(name, Some("2"))]);
+    let selection = world.select();
+    assert_eq!(effect(&selection, name), "packages app core: Unexplained");
+    assert_eq!(
+        selected(&selection),
+        [
+            "app idles: Unexplained",
+            "core includes: Unexplained",
+            "core reads: Unexplained",
+            "core writes: Unexplained",
+        ]
+    );
+
+    // An unbounded change needs no list of tests, so nothing is built.
+    for (name, text, cause) in [
+        ("notes.txt", "2", "Unexplained"),
+        (
+            "build/gen.rs",
+            "fn main() {}",
+            "AddedFunction OutsideFunctions",
+        ),
+    ] {
+        let mut world = World::new(SOURCE, &[(name, Some(text)), (LIB, None)]);
+        let found = {
+            let refuse = || -> Result<Listing, Infallible> { panic!("built the tests") };
+            let selection = select(world.comparison(), refuse).unwrap();
+            assert!(matches!(selection.answer, Answer::FullSuite));
+            // Every other path still has its effect.
+            assert!(effect(&selection, LIB).starts_with("packages app core"));
+            effect(&selection, name)
+        };
+        let causes: BTreeSet<_> = cause.split(' ').collect();
+        let found = found.strip_prefix("unbounded: ").unwrap();
+        assert_eq!(found.split(' ').collect::<BTreeSet<_>>(), causes);
+        // With a package at the root, the same path has one.
+        let root = LocalPackage {
+            name: PackageName("root".into()),
+            dependencies: BTreeSet::new(),
+        };
+        world.packages.0.insert(PathBuf::new(), root);
+        assert!(effect(&world.select(), name).starts_with("packages root:"));
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_file_that_the_equal_context_read_is_harmless() {
+    let mut world = World::new(SOURCE, &[("Cargo.toml", Some("2"))]);
+    assert!(matches!(world.select().answer, Answer::FullSuite));
+    world.context_files = paths(&["Cargo.toml"]);
+    let selection = world.select();
+    assert_eq!(effect(&selection, "Cargo.toml"), "harmless");
+    assert_eq!(selected(&selection), [""; 0]);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_rule_explains_its_paths_and_adds_its_tests() {
+    let mut world = World::new(SOURCE, &[("notes.txt", Some("2"))]);
+    world.explained = paths(&["notes.txt"]);
+    let rule = |tests: &[&str]| RuleMatch {
+        rule: 7,
+        paths: paths(&["notes.txt"]),
+        tests: tests.iter().map(|test| test_id(test)).collect(),
+    };
+    world.rules = vec![rule(&["app idles"])];
+    let selection = world.select();
+    assert_eq!(effect(&selection, "notes.txt"), "tests");
+    assert_eq!(selected(&selection), ["app idles: rule 7"]);
+
+    // `none()` declares that the path affects no test.
+    world.rules = vec![rule(&[])];
+    let selection = world.select();
+    assert_eq!(effect(&selection, "notes.txt"), "tests");
+    assert_eq!(selected(&selection), [""; 0]);
+
+    // A rule adds tests. It does not narrow what a change to Rust code can reach.
+    let mut world = World::edit(SOURCE, &format!("mod more;\n{SOURCE}"));
+    world.explained = paths(&[LIB]);
+    let expected = "packages app core: OutsideFunctions";
+    assert_eq!(effect(&world.select(), LIB), expected);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn both_paths_of_a_rename_count() {
+    let moved = "crates/tool/src/moved.rs";
+    let world = World::new(SOURCE, &[(LIB, None), (moved, Some(SOURCE))]);
+    let selection = world.select();
+    assert_eq!(
+        effect(&selection, LIB),
+        "packages app core: OutsideFunctions"
+    );
+    assert_eq!(
+        effect(&selection, moved),
+        "packages tool: OutsideFunctions AddedFunction"
+    );
+    assert_eq!(
+        selected(&selection),
+        [
+            "app idles: OutsideFunctions",
+            "core includes: OutsideFunctions",
+            "core reads: item read, OutsideFunctions",
+            "core writes: item write, OutsideFunctions",
+            "tool idles: OutsideFunctions, AddedFunction",
+            "tool starts: item write, OutsideFunctions, OutsideFunctions, AddedFunction",
+        ]
+    );
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-TEST-SCOPE
+#[test]
+fn new_tests_and_gaps_are_selected_without_any_change() {
+    let mut world = World::new(SOURCE, &[]);
+    world.eligible.insert(test_id("app fresh"));
+    let gaps = |gap| Gaps::new([gap]).unwrap();
+    let reads = world.baseline.tests.get_mut(&test_id("core reads"));
+    let reads = reads.unwrap();
+    reads.coverage = TestCoverage::Incomplete {
+        known: reads.coverage.known().unwrap().clone(),
+        gaps: gaps(Gap::LostHits),
+    };
+    let writes = world.baseline.tests.get_mut(&test_id("core writes"));
+    writes.unwrap().coverage = TestCoverage::Missing {
+        gaps: gaps(Gap::NoProfile),
+    };
+    assert_eq!(
+        selected(&world.select()),
+        [
+            "app fresh: new",
+            "core reads: gap {LostHits}",
+            "core writes: gap {NoProfile}",
+        ]
+    );
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-TEST-SCOPE
+#[test]
+fn a_test_that_is_absent_or_excluded_gets_no_verdict() {
+    let mut world = World::edit(SOURCE, &SOURCE.replace("{ 2 }", "{ 3 }"));
+    let expected = ["core writes: item write", "tool starts: item write"];
+    assert_eq!(selected(&world.select()), expected);
+    world.eligible.remove(&test_id("core writes"));
+    let selection = world.select();
+    assert_eq!(selected(&selection), expected[1..]);
+    // It stays in the evidence of the path.
+    let covering = &selection.changes[&path(LIB)].covering;
+    assert!(covering.contains(&test_id("core writes")));
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-ITEM-CHANGES
+#[test]
+fn each_test_is_compared_with_the_version_that_it_ran() {
+    // A refresh kept the evidence of an excluded test. Its file has not changed since.
+    let edited = SOURCE.replace("{ 1 }", "{ 3 }");
+    let mut world = World::edit(SOURCE, &edited);
+    world.baseline.inputs = world.after.inputs.clone();
+    world.changes.clear();
+    let selection = world.select();
+    assert_eq!(selected(&selection), ["core reads: item read"]);
+
+    // An edit back to the version that the tests ran leaves nothing to run again.
+    let mut world = World::edit(SOURCE, SOURCE);
+    world.baseline.inputs = snapshot(&BTreeMap::from([(LIB, &*edited)])).inputs;
+    let before = WorkspaceSnapshot {
+        inputs: world.baseline.inputs.clone(),
+        ..world.after.clone()
+    };
+    world.after.inputs.retain(|name, _| *name == path(LIB));
+    world.changes = before.changes_to(&world.after).unwrap();
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    assert_eq!(selected(&selection), [""; 0]);
+}
+
+/// The request that the real Cargo and nextest answer in the workspace `ws`.
+fn request(project: &Project) -> Nextest {
+    let removed = std::env::vars_os().map(|(name, _)| (name, None));
+    let mut environment: BTreeMap<_, _> = removed.collect();
+    let given = project.environment.iter();
+    environment.extend(given.map(|(name, value)| (name.clone(), Some(value.clone()))));
+    Nextest {
+        working_directory: project.base.join("ws"),
+        environment,
+        common_args: vec![],
+        filter_args: vec![],
+    }
+}
+
+fn manifest(name: &str, dependencies: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{dependencies}\n"
+    )
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-TEST-SCOPE
+#[test]
+fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
+    let project = Project::new();
+    let root = project.base.join("ws");
+    let write = |path: &str, text: &str| project.write(&format!("ws/{path}"), text);
+    let rule = "[workspace.metadata.ripple]\nversion = 1\nruntime = [\"tools/schema\"]\n\
+                [[workspace.metadata.ripple.rule]]\npaths = [\"notes/**\"]\n\
+                filterset = \"none()\"\n";
+    let members = "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n";
+    write("Cargo.toml", &format!("{members}{rule}"));
+    for (name, dependencies) in [
+        ("a", ""),
+        ("b", "[dependencies]\na = { path = \"../a\" }"),
+        // Through a package outside the root.
+        ("c", "[dev-dependencies]\nout = { path = \"../../out\" }"),
+        ("d", "[build-dependencies]\nb = { path = \"../b\" }"),
+        ("e", ""),
+    ] {
+        write(&format!("{name}/Cargo.toml"), &manifest(name, dependencies));
+        write(&format!("{name}/src/lib.rs"), "#[test] fn runs() {}\n");
+    }
+    write("d/build.rs", "fn main() {}\n");
+    project.write(
+        "out/Cargo.toml",
+        &(manifest("out", "[dependencies]\na = { path = \"../ws/a\" }") + "[workspace]\n"),
+    );
+    project.write("out/src/lib.rs", "");
+    write(".cargo/config.toml", "[build]\njobs = 2\n");
+    write("extra.toml", "[term]\nverbose = false\n");
+    write("tools/schema", "1");
+    write("a/data.txt", "1");
+    write("notes/a.txt", "1");
+
+    let mut nextest = request(&project);
+    nextest.common_args = vec!["--config".into(), "extra.toml".into()];
+    let suite = nextest.discover().unwrap();
+    let read = || {
+        let workspace = Workspace::read(&nextest).unwrap();
+        let current = CurrentInputs::read(&nextest, &workspace, &root).unwrap();
+        (workspace, current)
+    };
+    let capture = |names: &[&str]| {
+        let mut inputs = BTreeMap::new();
+        for name in names {
+            let text = std::fs::read(root.join(name)).unwrap();
+            inputs.insert(path(name), Input::Other(ItemHash::new(text).unwrap()));
+        }
+        WorkspaceSnapshot {
+            root: root.clone(),
+            workspace: PathBuf::new(),
+            inputs,
+        }
+    };
+    let names = ["Cargo.toml", ".cargo/config.toml", "notes/a.txt"];
+    let (_, first) = read();
+    let expected = [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        // Nextest would read it if it existed.
+        ".config/nextest.toml",
+        "a/Cargo.toml",
+        "b/Cargo.toml",
+        "c/Cargo.toml",
+        "d/Cargo.toml",
+        "e/Cargo.toml",
+        "extra.toml",
+        "tools/schema",
+    ];
+    assert_eq!(first.files, paths(&expected));
+    let before = capture(&names);
+    let evidence = TestEvidence {
+        coverage: TestCoverage::of(&[AttemptCoverage::Recorded(Coverage::default())], &before),
+        origin: None,
+    };
+    let tests = suite.eligible().iter();
+    let mut baseline = Baseline {
+        path_base: PathBuf::new(),
+        context: first.context,
+        refresh: Refresh {
+            at: 0,
+            revision: None,
+        },
+        inputs: before.inputs.clone(),
+        tests: tests.map(|test| (test.clone(), evidence.clone())).collect(),
+    };
+
+    let selected_after = |baseline: &Baseline, after: &WorkspaceSnapshot| {
+        let (workspace, current) = read();
+        assert_eq!(baseline.context, current.context);
+        let before = WorkspaceSnapshot {
+            inputs: baseline.inputs.clone(),
+            ..after.clone()
+        };
+        let changes = before.changes_to(after).unwrap();
+        let configuration = &workspace.configuration;
+        let comparison = Comparison {
+            baseline,
+            current: &after.inputs,
+            changes: &changes,
+            context_files: &current.files,
+            explained: &configuration.explained(changes.keys()),
+            packages: &current.packages,
+        };
+        let list = || {
+            let rules = configuration.matches(&suite, changes.keys())?;
+            let eligible = suite.eligible().clone();
+            Ok::<_, cargo_ripple::config::RuleError>(Listing { eligible, rules })
+        };
+        let selection = select(comparison, list).unwrap();
+        let effects = selection.changes.keys();
+        let effects = effects.map(|path| effect(&selection, path.as_path().to_str().unwrap()));
+        (effects.collect::<Vec<_>>(), selected(&selection))
+    };
+
+    // Comments in the manifest and in Cargo's configuration leave the context equal.
+    write("Cargo.toml", &format!("# Why.\n{members}{rule}"));
+    write(".cargo/config.toml", "# Why.\n[build]\njobs = 2\n");
+    write("notes/a.txt", "2");
+    let (effects, tests) = selected_after(&baseline, &capture(&names));
+    assert_eq!(effects, ["harmless", "harmless", "tests"]);
+    assert_eq!(tests, [""; 0]);
+
+    baseline.inputs = capture(&["a/data.txt"]).inputs;
+    write("a/data.txt", "2");
+    let (effects, tests) = selected_after(&baseline, &capture(&["a/data.txt"]));
+    assert_eq!(effects, ["packages a b c d out: Unexplained"]);
+    assert_eq!(
+        tests,
+        ["a", "b", "c", "d"].map(|name| format!("{name} runs: Unexplained"))
+    );
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_replaced_remote_package_reaches_every_package_with_a_remote_dependency() {
+    let project = Project::new();
+    let root = project.base.join("ws");
+    let write = |path: &str, text: &str| project.write(&format!("ws/{path}"), text);
+    write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\"]\nexclude = [\"vendor\"]\n\
+         [patch.crates-io]\nfound = { path = \"vendor/found\" }\n",
+    );
+    write(
+        "a/Cargo.toml",
+        &manifest("a", "[dependencies]\nfound = \"0.1\""),
+    );
+    write("b/Cargo.toml", &manifest("b", ""));
+    write("vendor/found/Cargo.toml", &manifest("found", ""));
+    for name in ["a", "b", "vendor/found"] {
+        write(&format!("{name}/src/lib.rs"), "");
+    }
+    let nextest = request(&project);
+    let workspace = Workspace::read(&nextest).unwrap();
+    let current = CurrentInputs::read(&nextest, &workspace, &root).unwrap();
+    let changed = path("vendor/found/data.txt");
+    let directory = current.packages.directory_of(&changed).unwrap();
+    let names = current.packages.with_dependents(directory);
+    let names: Vec<_> = names.into_iter().map(|name| name.0.as_str()).collect();
+    assert_eq!(names, ["a", "found"]);
+}

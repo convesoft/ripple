@@ -9,7 +9,9 @@ pub use discovery::{DiscoveryError, Presence, TestBinary, TestPlan, TestSuite};
 pub use request::Nextest;
 
 pub(crate) use discovery::Platforms;
-pub(crate) use request::{ConfigLayer, message, open_file, origin_base, read_table, run};
+pub(crate) use request::{
+    ConfigLayer, message, open_file, origin_base, origin_file, read_table, run,
+};
 
 use std::fmt;
 

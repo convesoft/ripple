@@ -1,14 +1,14 @@
 //! Every Cargo setting that a baseline depends on: the merged configuration and the variables that
 //! can override it. A setting counts unless it is excluded here by name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
 use super::current::text_of;
-use crate::nextest::{Nextest, origin_base};
+use crate::nextest::{Nextest, origin_base, origin_file};
 
 /// Settings that change neither what a test compiles nor how it runs. An entry also covers the
 /// settings below it and their variables.
@@ -64,7 +64,11 @@ const NO_SETTINGS: [&str; 14] = [
 ];
 
 /// By the name of the variable, or by the name that Cargo prints for the setting.
-pub(super) struct Settings(BTreeMap<String, Json>);
+pub(super) struct Settings {
+    values: BTreeMap<String, Json>,
+    /// The files that Cargo merged into its configuration.
+    pub files: BTreeSet<PathBuf>,
+}
 
 /// Which part of a value can be a path that starts from the file it stands in.
 #[derive(Clone, Copy)]
@@ -119,19 +123,23 @@ impl Settings {
             }
             settings.insert(name, value);
         }
-        Ok(Self(settings))
+        let files = origins.lines().filter_map(origin_file);
+        Ok(Self {
+            values: settings,
+            files: files.map(Path::to_owned).collect(),
+        })
     }
 
     /// Remove the settings with these names, so that each is part of one input.
     pub fn take(&mut self, wanted: impl Fn(&str) -> bool) -> Map<String, Json> {
-        self.0.extract_if(.., |name, _| wanted(name)).collect()
+        self.values.extract_if(.., |name, _| wanted(name)).collect()
     }
 
     /// What Cargo's `[env]` table says about a variable: its value and every setting of the entry.
     pub fn variable(&self, name: &str) -> Option<(&str, Vec<&Json>)> {
-        let field = |field| self.0.get(&name_of(&["env", name, field]));
+        let field = |field| self.values.get(&name_of(&["env", name, field]));
         let value = self
-            .0
+            .values
             .get(&name_of(&["env", name]))
             .or_else(|| field("value"))?;
         let entry = [Some(value), field("force")].into_iter().flatten();
