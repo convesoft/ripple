@@ -174,7 +174,10 @@ impl Compared {
             packages: &self.fit.inputs.packages,
         };
         let list = || {
-            let suite = nextest.discover().map_err(Stop::Discovery)?;
+            // Unsorted, the caller's filters would count as part of the build and of each rule.
+            let request = nextest.for_listing().map_err(DiscoveryError::Unsupported);
+            let suite = request.and_then(|request| request.discover());
+            let suite = suite.map_err(Stop::Discovery)?;
             let rules = configuration.matches(&suite, self.changes.keys());
             Ok(Listing {
                 eligible: suite.eligible().clone(),

@@ -440,6 +440,15 @@ fn a_selection_traces_each_test_to_the_changes_that_reach_it() {
             "{test}: {reasons}"
         );
     }
+
+    // The caller's filter narrows the eligible tests. It joins no build option and no rule.
+    let filtered = names(&project.select(&["--", "-E", "test(reads)"]));
+    let reads = |name: &String| name.ends_with(" reads");
+    assert!(
+        !filtered.is_empty() && filtered.iter().all(reads),
+        "{filtered:?}"
+    );
+    assert!(filtered.len() < EVERY.len());
 }
 
 // @mara verifies ADR-SELECT-REPORT

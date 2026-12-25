@@ -204,7 +204,8 @@ fn explain_fallback(
             let paths = listed(unbounded.map(|(path, _)| text(path)));
             (
                 format!("Ripple cannot tell which tests these changes affect: {paths}"),
-                collect,
+                "To select tests again, collect a new baseline, or add a path rule that names \
+                 the tests these files affect",
             )
         }
     };
