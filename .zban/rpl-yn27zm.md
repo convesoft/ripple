@@ -1,6 +1,6 @@
 ---
 title: Keep the coverage of tests that use thread_local! complete
-status: todo
+status: in-progress
 type: bug
 priority: critical
 parent: rpl-9ybw0t
@@ -34,6 +34,28 @@ mod tests {
 
 See [REQ-PROFILE-RECOVERY, ADR-BUILD-IDS](../docs/collection.mara.md), [ADR-BASELINE-VALUE](../docs/baseline.mara.md).
 
-- [ ] Store complete coverage for a test whose only unresolved hits lie in the standard library. Keep the gap for any other unresolved file.
-- [ ] Check a toolchain with `rust-src`, where the path can be a real file outside the root.
+- [x] Store complete coverage for a test whose only unresolved hits lie in the standard library. Keep the gap for any other unresolved file.
+- [x] Check a toolchain with `rust-src`, where the path can be a real file outside the root.
 - [ ] Collect Mara again and confirm that only the tests with lost child profiles keep a gap.
+
+## Summary of Changes
+
+A hit in the standard library of the active toolchain no longer counts as `unresolved-source` if all of these hold:
+
+- Its path lies below `/rustc/<commit>/library`, with the commit that `<sysroot>/bin/rustc -vV` reports, or below the `lib/rustlib/src/rust/library` of the same sysroot. Whole components count, a path with `..` never matches, and installed sources that resolve into the root do not count.
+- Every local source of the build lies under the root.
+- Every instrumented file that the attempt ran is a program of the test's own package.
+
+No hit names the declaration itself. An edit to it lies outside every function, so it selects the package of the file and its dependents. The last two conditions keep the gap where that does not reach the test.
+
+Proof: `cargo nextest run -p cargo-ripple --test standard_library` passes 5 tests. On the base, 3 of them fail with the gap: `thread_local_variables_leave_no_gap`, the same with installed sources, and `an_edited_thread_local_variable_selects_the_tests_that_use_it`. The reproduction also gave no gap with the real `rust-src` component. `pnpm run checks` passes.
+
+Ruled out:
+
+- Dropping every hit below `/rustc/`. Another toolchain or a remapped path can use it.
+- Dropping the hit whatever the test ran. An edited variable in a program of another package then selected nothing.
+- Selecting tests by the programs they ran. This contradicts ADR-CHANGE-EFFECTS and five existing expectations.
+
+Limits: a variable in a file that another package compiles through `#[path]` or `include!`, or in a file that a build script generates from inputs outside the root, now goes unnoticed like a constant there. So does a `--remap-path-prefix` onto the exact library directory of the toolchain.
+
+Mara: ADR-BASELINE-VALUE changed. Tests verify it with REQ-PROFILE-RECOVERY and ADR-CHANGE-EFFECTS. The collection of Mara is still open.

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 
@@ -35,7 +35,8 @@ pub struct Coverage {
     /// function. Canonical paths.
     pub unmapped: BTreeSet<PathBuf>,
     /// Paths with hits that match no compiled file, as LLVM names them. This includes generated
-    /// code and source paths rewritten by the compiler. Nothing tells which file ran.
+    /// code and source paths rewritten by the compiler. Nothing tells which file ran. A path of the
+    /// toolchain's standard library is absent if any edit to the code behind it selects the test.
     pub unresolved: BTreeSet<PathBuf>,
 }
 
@@ -74,6 +75,8 @@ pub(super) struct Mapper {
     cov: PathBuf,
     objects: Vec<Object>,
     sources: HashMap<PathBuf, Source>,
+    /// From [`standard_library`]. Empty if its hits must count as unresolved.
+    standard_library: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -251,14 +254,14 @@ impl Export {
 impl Mapper {
     // @mara implements ADR-BUILD-IDS
     pub fn new(platforms: &Platforms, output: &BuildOutput, root: &Path) -> io::Result<Self> {
-        let tools = platforms
+        let host = platforms
             .host
             .libdir
             .path
             .as_deref()
             .and_then(Path::parent)
-            .ok_or_else(|| io::Error::other("nextest could not locate the Rust toolchain"))?
-            .join("bin");
+            .ok_or_else(|| io::Error::other("nextest could not locate the Rust toolchain"))?;
+        let tools = host.join("bin");
         let tool = |name: &str| {
             let path = tools.join(name);
             if path.is_file() {
@@ -285,6 +288,13 @@ impl Mapper {
             })
             .collect::<io::Result<_>>()?;
         let root = root.canonicalize()?;
+        // Such a hit does not name the file that uses the macro. An edit outside the root goes
+        // unnoticed, so the hit is safe to drop only if no local crate has code there.
+        let standard_library = if output.sources.iter().all(|path| path.starts_with(&root)) {
+            standard_library(host, &root)?
+        } else {
+            Vec::new()
+        };
         let sources = output
             .sources
             .iter()
@@ -295,6 +305,7 @@ impl Mapper {
             cov: tool("llvm-cov")?,
             objects,
             sources,
+            standard_library,
         })
     }
 
@@ -407,7 +418,15 @@ impl Mapper {
             }
             let export: Export = serde_json::from_slice(&exported.stdout)?;
             missed_test = export.missed_test(function);
-            self.add_hits(&mut coverage, &export);
+            // An edit to a declaration outside every function selects the tests of its package and
+            // of the packages that depend on it. That covers all code in the programs of the test's
+            // own package, but not a program of another one. A shared library names no package.
+            let own = objects.iter().all(|object| {
+                let program = object.program.as_ref();
+                program.is_some_and(|program| *program.parts().1 == binary.package)
+            });
+            let standard_library = if own { &self.standard_library[..] } else { &[] };
+            self.add_hits(&mut coverage, &export, standard_library);
         }
 
         let known: BTreeSet<_> = self.objects.iter().map(|object| &object.build_id).collect();
@@ -498,7 +517,10 @@ impl Mapper {
         Ok(false)
     }
 
-    fn add_hits(&self, coverage: &mut Coverage, export: &Export) {
+    /// Hits in the directories of `standard_library` are dropped. A macro such as `thread_local!`
+    /// expands to functions of the user's crate that lie there.
+    // @mara implements ADR-BASELINE-VALUE
+    fn add_hits(&self, coverage: &mut Coverage, export: &Export, standard_library: &[PathBuf]) {
         let mut files = HashMap::new();
         for function in export.data.iter().flat_map(|data| &data.functions) {
             for region in &function.regions {
@@ -515,7 +537,9 @@ impl Mapper {
                     .entry(path)
                     .or_insert_with(|| self.sources.get_key_value(&path.canonicalize().ok()?));
                 let Some((path, source)) = *source else {
-                    coverage.unresolved.insert(path.clone());
+                    if !is_below(path, standard_library) {
+                        coverage.unresolved.insert(path.clone());
+                    }
                     continue;
                 };
                 let range = source.range((line, column), (end_line, end_column));
@@ -532,6 +556,42 @@ impl Mapper {
             }
         }
     }
+}
+
+/// The directories under which the compiler names the sources of its own standard library. `host`
+/// is the toolchain's `lib/rustlib/<triple>`.
+///
+/// Without `rust-src`, the compiler uses `/rustc/<commit>/library`. With it, it uses the installed
+/// files. An installation under `root` could change with the workspace, so it does not count.
+fn standard_library(host: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    let Some(sysroot) = host.ancestors().nth(3) else {
+        return Ok(directories);
+    };
+    let rustc = sysroot.join("bin/rustc");
+    if rustc.is_file() {
+        let version = process::output(Command::new(rustc).arg("-vV"))?;
+        let text = String::from_utf8_lossy(&version.stdout);
+        let commit = text
+            .lines()
+            .find_map(|line| line.strip_prefix("commit-hash: "))
+            // Some distributions build a compiler that reports `unknown`.
+            .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+        directories.extend(commit.map(|commit| Path::new("/rustc").join(commit).join("library")));
+    }
+    let installed = sysroot.join("lib/rustlib/src/rust/library");
+    if let Ok(real) = installed.canonicalize()
+        && !real.starts_with(root)
+    {
+        directories.extend([installed, real]);
+    }
+    Ok(directories)
+}
+
+/// Compares whole components. A path with `..` could lead out of the directory.
+fn is_below(path: &Path, directories: &[PathBuf]) -> bool {
+    !path.components().any(|part| part == Component::ParentDir)
+        && directories.iter().any(|dir| path.starts_with(dir))
 }
 
 fn unusable(output: &Output) -> AttemptCoverage {
