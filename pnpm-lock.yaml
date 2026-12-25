@@ -175,6 +175,9 @@ importers:
 
   .:
     devDependencies:
+      '@convesoft/mara':
+        specifier: 0.4.1-rc.3
+        version: 0.4.1-rc.3
       '@convesoft/nx-rust':
         specifier: 1.0.0-rc.7
         version: 1.0.0-rc.7(nx@24.0.6)
@@ -194,6 +197,23 @@ packages:
   '@clack/prompts@1.7.0':
     resolution: {integrity: sha512-y7/yvZ2TPAnR9+jnc00klvNNLkJiXFFrQA/hlLCcxA9a2A4zQIOimyFQ9XfwYKiGD1fb5GY8vbKIIgO8d5Tb2A==}
     engines: {node: '>= 20.12.0'}
+
+  '@convesoft/mara-linux-arm64-gnu@0.4.1-rc.3':
+    resolution: {integrity: sha512-LITw93C0a1Xmb4G8z3GRjO0I7ZxLJe0y3XQqo8Pg9YpaNbQOCzt2IDdSpjSMreAmm3DmUibfA94tUIcSpgzgkg==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@convesoft/mara-linux-x64-gnu@0.4.1-rc.3':
+    resolution: {integrity: sha512-ASnYCMiO5CeX4IJnvvzLTDfOjqhOfsCqMNHVzFlQiMUtuQaO97yC00RXLriGN/HnF26TOYOhXoyWdfXqwd6jEw==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@convesoft/mara@0.4.1-rc.3':
+    resolution: {integrity: sha512-LpRBmGR+ZiZNAU2VX0YgLCv2NYIwG18PhDvELaV8WtNNfCrYs3LyQV8KfNFgU9+DsEnBa7TUw28r3a89fQNRPA==}
+    engines: {node: '>=26.1.0'}
+    hasBin: true
 
   '@convesoft/nx-rust@1.0.0-rc.7':
     resolution: {integrity: sha512-pNe0lnXrPwbyXMFg0Znt2X5sJBYZxi0C0cJxa071S3RmsM0czBgJiMry1gifOBU71TtalqCm+vxyxn8qpvCt0w==}
@@ -660,6 +680,17 @@ snapshots:
       fast-string-width: 3.0.2
       fast-wrap-ansi: 0.2.0
       sisteransi: 1.0.5
+
+  '@convesoft/mara-linux-arm64-gnu@0.4.1-rc.3':
+    optional: true
+
+  '@convesoft/mara-linux-x64-gnu@0.4.1-rc.3':
+    optional: true
+
+  '@convesoft/mara@0.4.1-rc.3':
+    optionalDependencies:
+      '@convesoft/mara-linux-arm64-gnu': 0.4.1-rc.3
+      '@convesoft/mara-linux-x64-gnu': 0.4.1-rc.3
 
   '@convesoft/nx-rust@1.0.0-rc.7(nx@24.0.6)':
     dependencies:

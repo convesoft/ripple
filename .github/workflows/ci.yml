@@ -16,7 +16,6 @@ jobs:
     env:
       NX_DAEMON: "false"
       NX_USE_LOCAL: "true"
-      MARA_REV: c61ad3f704fdd2763cea4a3dde0e2f4d9efc5278
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,42 +31,22 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      # Until rpl-ak9ged, PRs can reuse the Mara binaries cached by main.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: mara
-        with:
-          path: ${{ runner.temp }}/mara-bin
-          key: mara-ubuntu-24.04-${{ runner.arch }}-${{ env.MARA_REV }}
-      - name: Build the validator and its Soufflé executable
-        if: steps.mara.outputs.cache-hit != 'true'
-        working-directory: ${{ runner.temp }}
-        run: |
-          git init -q mara
-          cd mara
-          git fetch --depth=1 https://github.com/convesoft/mara.git "$MARA_REV"
-          git checkout --detach "$MARA_REV"
-          CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --bin mara
-          scripts/build-souffle.sh
-          install -Dt "$RUNNER_TEMP/mara-bin" target/debug/mara target/souffle-2.5/souffle
-
-      # The pins and the Mara revision name every grammar file, so an entry under this key holds
+      # The pins and the locked Mara release name every grammar file, so an entry under this key holds
       # exactly those files. `mara code add` downloads only what the cache lacks.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: grammars
         with:
           path: ~/.cache/mara
-          key: mara-grammars-${{ env.MARA_REV }}-${{ hashFiles('.mara/config.toml') }}
+          key: mara-grammars-${{ hashFiles('pnpm-lock.yaml', '.mara/config.toml') }}
       - name: Add the pinned grammar
-        env:
-          MARA: ${{ runner.temp }}/mara-bin/mara
         run: |
           # The servers sometimes answer 503.
           for delay in 5 20 60; do
-            if "$MARA" code add rust; then break; fi
+            if pnpm exec mara code add rust; then break; fi
             echo "mara code add rust failed; trying again in $delay s" >&2
             sleep "$delay"
           done
-          "$MARA" code add rust
+          pnpm exec mara code add rust
           git diff --exit-code -- .mara
       # Saved before the checks, so a failing check does not cost the next run its grammar.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -76,6 +55,4 @@ jobs:
           path: ~/.cache/mara
           key: ${{ steps.grammars.outputs.cache-primary-key }}
       - name: Check Ripple
-        env:
-          MARA: ${{ runner.temp }}/mara-bin/mara
         run: pnpm run checks

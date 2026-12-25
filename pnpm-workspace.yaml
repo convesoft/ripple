@@ -7,3 +7,6 @@ minimumReleaseAgeExclude:
   - "@convesoft/zban-linux-arm64@1.0.0"
   - "@convesoft/zban-linux-x64@1.0.0"
   - "@convesoft/zban@1.0.0"
+  - "@convesoft/mara-linux-arm64-gnu@0.4.1-rc.3"
+  - "@convesoft/mara-linux-x64-gnu@0.4.1-rc.3"
+  - "@convesoft/mara@0.4.1-rc.3"

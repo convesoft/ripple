@@ -10,7 +10,7 @@ Use `$increment` for each issue, from grounding through merge. This file takes p
 
 Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. Run commands from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`.
 
-On each machine, choose **Import from t3.json** in Ripple's T3 Code project settings. Import **Install dependencies** once and again whenever the script changes. Keep the Mara MCP server override in project settings.
+On each machine, choose **Import from t3.json** in Ripple's T3 Code project settings. Import **Install dependencies** once and again whenever the script changes.
 
 When T3 Code creates a worktree, it runs the saved copy and waits for it to finish before starting the agent. If setup didn't run, run `pnpm install --frozen-lockfile` once in the new worktree.
 
@@ -30,7 +30,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the JUnit report to confirm which cases ran.
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
-- Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with a [compatible Mara build](#mara).
+- Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm exec mara`).
 - Run `pnpm run checks` before hand-in. It combines the three registered commands.
 
 ## Work & intent tracking
@@ -44,7 +44,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 ### Mara
 
-- Read and edit `docs/` with Mara MCP. Use the CLI where a skill names a command. The lean template needs a build newer than `0.4.1-rc.2` (`rpl-ak9ged`). Follow [the validation script](scripts/check-assumptions.sh) and try `$MARA`, then `~/.local/share/mara-main/bin/mara`, then `mara` on `PATH`.
+- Read and edit `docs/` with Mara MCP. Use the CLI where a skill names a command. [package.json](package.json) pins the Mara release that validates this project, and `pnpm exec mara` runs it. An installed Mara must be `0.4.1-rc.3` or newer.
 - Before editing, run `mara query view file-grounding --input path=<repo-relative-path>`. If empty, try the parent directory and `mara search <term>`. For a known ID, use `mara query view grounding --id <ID>`. Read each item with `mara get <ID>`.
 - Keep goals, requirements, decisions, and risks in `docs/**/*.mara.md`. List every page in the index. Link to the docs from the README, this guide, and issues.
 - Track open questions as bullets under `## Open questions` on the topic page. Remove each bullet when settled.
