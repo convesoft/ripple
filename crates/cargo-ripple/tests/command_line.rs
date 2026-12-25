@@ -57,7 +57,7 @@ fn capabilities_are_one_versioned_result_without_a_baseline() {
             "version": 1,
             "outcome": "success",
             "release": env!("CARGO_PKG_VERSION"),
-            "operations": ["capabilities", "collect", "select", "status"],
+            "operations": ["capabilities", "collect", "run", "select", "status"],
             "features": ["child-coverage"],
             "formats": {
                 "configuration": 1,
@@ -66,6 +66,7 @@ fn capabilities_are_one_versioned_result_without_a_baseline() {
                 "reports": {
                     "capabilities": 1,
                     "collect": 1,
+                    "run": 1,
                     "select": 1,
                     "status": 1,
                     "usage": 1,
@@ -154,6 +155,7 @@ fn help_shows_examples_for_the_command_and_its_subcommand() {
     for args in [
         &["ripple", "--help"][..],
         &["capabilities", "--help"],
+        &["run", "--help"],
         &["select", "--help"],
     ] {
         let output = run(RIPPLE, args);

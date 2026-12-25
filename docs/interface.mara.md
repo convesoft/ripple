@@ -385,3 +385,59 @@ Each reason of a test holds its `reason` code. It also holds the `path` and the 
 
 - Listing the eligible tests in a full-suite answer would need a build to say that everything runs.
 - Status 0 with a flag for the full suite would let a caller that reads only `tests` run nothing.
+
+---
+
+<a id="01MAPTPSZ61V5WTH4HJNZDC40Q"></a>
+
+## Report what ran beside what was selected
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-RUN-REPORT |
+| Status | Draft |
+| Enforcement | behavioral |
+| Justifies | [REQ-RUN-PLAN](selection.mara.md#01MAN06ZCKEKQ5B22QH9RX7SWJ) |
+| Justifies | [REQ-EXECUTED-SET](collection.mara.md#01MAP154GYZHCS0TBTJ73SC56G) |
+| Justifies | [REQ-EXIT-STATUS](#01MAN08Z9Y08PNDQJEXHP2CQ0H) |
+| Justifies | [REQ-JSON](#01MAN08Z9MFEXTD88Y0J3CV9H4) |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+
+`cargo ripple run` takes `--baseline <path>` and the options for nextest after `--`, as `select` does. It builds and runs the tests as `cargo nextest run` would, without coverage instrumentation. Its report is named `run` and has version 1.
+
+`baseline`, `identity`, `selection`, `cause`, `reasons`, `tests`, and `changes` hold what `select` reports for the same inputs. The report adds the results of the run.
+
+| Field | Content |
+| --- | --- |
+| `executed` | The number of tests that nextest reported as run. |
+| `failed` | The tests that failed after all retries. |
+| `missing` | The planned tests without a result. |
+| `unexpected` | The tests that ran outside the plan. |
+
+Each listed test has its `package`, `binary`, and `test`. A list that does not apply is empty. If a run with a plan ends without a usable report from nextest, `executed` is 0 and `missing` names every planned test. An error that prevents a selection can leave out the fields of the report, as in `select`.
+
+With `selection: tests`, the plan is the list in `tests`. With `selection: full-suite`, it is every eligible test. Before a full suite starts, Ripple writes the reason to standard error. An empty plan starts no test and succeeds, even if the options for nextest exclude every test of a full suite.
+
+| Outcome | Exit status | When |
+| --- | --- | --- |
+| `success` | 0 | Every planned test passed. This includes an empty plan and a full suite. |
+| `tests-failed` | 3 | A test failed. Other tests can then have no result, because nextest stops after a failure by default. |
+| `error` | 1 | `select` would report an error, nextest could not run or failed without naming a test, or the run differs from its plan and no test failed. |
+
+`run` never reports `no-safe-selection`, because it runs the full suite itself.
+
+Ripple reads the results from nextest's JUnit report, as a collection does. If the profile writes no report, Ripple adds one in a private temporary directory. It is an `error` if nextest would write its report over the baseline or a file that belongs to it. No collection runner takes part, so nothing but its UUID tells a new report from an old one. If two runs of one profile write their report to the same file at the same time, Ripple can read the results of the other run.
+
+On SIGINT or SIGTERM, Ripple stops the tools as a collection does and reports an `error`.
+
+Known limits:
+
+- A plan whose names exceed Linux's limit for all arguments of a command cannot start, and `run` reports an `error`.
+- If the profile puts its JUnit report below a path that belongs to the baseline, such as `<baseline>-wal/junit.xml`, nextest creates a directory there and later commands reject the baseline.
+- If the JUnit destination is a named pipe without a writer, `run` blocks before the tests start and SIGTERM does not end it.
+- If the caller passes `--tool-config-file ripple:<path>` and the profile writes no JUnit report, nextest rejects the run, because Ripple's own configuration uses the same tool name.
+
+Rejected alternatives:
+
+- Exit status 4 after a full suite that passed would make a caller run the suite twice.
+- An `error` for a failed test beside missing ones would hide the failure behind the tests that nextest cancelled.

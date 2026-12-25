@@ -11,6 +11,7 @@ use cargo_ripple::capabilities::capabilities;
 use cargo_ripple::collect::{Collected, collect};
 use cargo_ripple::nextest::Nextest;
 use cargo_ripple::report::{Content, Report, Usage};
+use cargo_ripple::run::run;
 use cargo_ripple::select::select;
 use cargo_ripple::status::status;
 use clap::{Parser, Subcommand};
@@ -26,6 +27,7 @@ use clap::{Parser, Subcommand};
         cargo ripple capabilities\n  \
         cargo ripple capabilities --json\n  \
         cargo ripple collect --full\n  \
+        cargo ripple run\n  \
         cargo ripple select\n  \
         cargo ripple status"
 )]
@@ -57,6 +59,22 @@ enum Command {
         #[arg(long, required = true)]
         full: bool,
         /// Store the baseline in this file [default: target/ripple/baseline.sqlite in the workspace]
+        #[arg(long, value_name = "PATH")]
+        baseline: Option<PathBuf>,
+        /// The options for nextest that choose the suite, such as its features and profile
+        #[arg(last = true, value_name = "NEXTEST_ARGS")]
+        nextest_args: Vec<OsString>,
+    },
+    /// Run the tests that the changes since the baseline affect, without collecting coverage
+    #[command(after_help = "Examples:\n  \
+        Run the affected tests:\n    \
+        cargo ripple run\n  \
+        Run them for a suite with a feature and list the failed tests in a script:\n    \
+        cargo ripple run --json -- --features slow | jq -r '.failed[].test'\n\n\
+        Without a safe selection, this runs the full suite and says why. Exit status 3 means that a \
+        test failed.")]
+    Run {
+        /// Compare with this file [default: target/ripple/baseline.sqlite in the workspace]
         #[arg(long, value_name = "PATH")]
         baseline: Option<PathBuf>,
         /// The options for nextest that choose the suite, such as its features and profile
@@ -114,6 +132,13 @@ fn main() -> ExitCode {
                 nextest_args,
             } => match request(nextest_args) {
                 Ok(nextest) => print_collected(&collect(&nextest, baseline.as_deref()), cli.json),
+                Err(usage) => print(&usage, cli.json),
+            },
+            Command::Run {
+                baseline,
+                nextest_args,
+            } => match request(nextest_args) {
+                Ok(nextest) => print(&run(&nextest, baseline.as_deref()), cli.json),
                 Err(usage) => print(&usage, cli.json),
             },
             Command::Select {
