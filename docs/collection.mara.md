@@ -262,3 +262,24 @@ A shared library has its own ID. Its hits therefore never count as a start of an
 If a profile names an unknown build ID, its hits cannot be mapped. Keep the other hits and mark the attempt incomplete. Do the same if the test process itself left no profile. Collection stops if a built file has no build ID.
 
 Matching paths or file names would miss copies. Passing every built file to `llvm-cov` for every test would cost more and could not show which program ran.
+
+---
+
+<a id="01MAPBPD5G15MW2A54V7ZZ0756"></a>
+
+## Check each profile alone when a merge fails
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-PROFILE-CHECKS |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PROFILE-RECOVERY](#01MAN07Q671KXXM8ESAWZ15Z11) |
+
+Open every staged profile before LLVM sees it. `llvm-profdata` from LLVM 23.1 crashes on a file it cannot open, which would lose the hits of every other profile. Restore owner read access only for a regular file that has a single name and the same owner as the attempt directory. A symbolic or hard link can lead to a file of the user, so leave its permissions alone. A symbolic link always counts as a lost profile.
+
+Merge all profiles of an attempt at once. If that fails, merge each one alone, drop those that fail, and merge the rest. An attempt without a corrupt profile therefore needs no extra process.
+
+An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.
+
+Rejected alternative: `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.

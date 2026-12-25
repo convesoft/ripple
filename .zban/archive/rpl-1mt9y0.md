@@ -1,0 +1,44 @@
+---
+title: Retain usable coverage when one profile is unreadable
+status: done
+type: feature
+parent: rpl-9ybw0t
+blocked_by:
+  - rpl-whh4z2
+created_at: 2026-12-24T21:48:06Z
+closed_at: 2026-12-25T10:24:45Z
+---
+
+A child that exits under a restrictive umask can leave valid data. A killed child can leave a truncated profile alongside a valid parent profile. The two cases need different outcomes.
+
+See [REQ-PROFILE-RECOVERY, REQ-COLLECTION-RESULTS, RISK-LOST-CHILD](../docs/collection.mara.md).
+
+- [x] Collect from a real child under `umask 0777`. Limit permission changes to the staged profiles Ripple owns.
+- [x] Recover usable hits from a mix of valid and corrupt profiles. Distinguish incomplete coverage, no usable coverage, and a missing test result.
+- [x] Check that an unreadable profile cannot hide a test failure or make an incomplete test safe to skip.
+
+## Shared contracts
+
+`baseline::TestCoverage::of` turns the attempts of a test into complete, incomplete, or missing coverage ([ADR-BASELINE-VALUE](../docs/baseline.mara.md)). Keep the meaning of each `AttemptCoverage` variant, or change both together.
+
+`Gap::LostHits` covers every incomplete attempt without naming its cause. If status needs the cause, give `AttemptCoverage::Incomplete` a fixed code and add the matching `Gap` values.
+
+## Summary of Changes
+
+One unreadable, empty, or corrupt profile now costs an attempt only the hits in that profile.
+
+- Collection opens each staged profile before LLVM does. It restores owner read access on a regular file with a single name and the owner of the attempt directory. A child under `umask 0777` therefore gives complete coverage.
+- If a merge fails, each profile is merged alone. The good ones are kept and the attempt is `Incomplete`.
+- An attempt with only empty or corrupt profiles is `Unusable`, which `TestCoverage::of` stores as missing. Before, only empty profiles gave `Incomplete` without hits.
+- The meaning of `Unusable` in `TestCoverage::of` is the same, and no `Gap` was added. The issue asked for a cause only if status needs one. The collection output keeps the reason.
+
+Mara: added ADR-PROFILE-CHECKS. REQ-PROFILE-RECOVERY stays Draft because selection does not exist yet, so nothing shows that an eligible test with a gap is selected. REQ-COLLECTION-RESULTS stays Draft because nothing publishes a baseline. Both have tests for the part built here.
+
+Proof: `pnpm run checks`. The new case is `an_unusable_profile_costs_only_its_own_hits` in `tests/coverage_collection.rs`. It uses real children, truncated profiles, links to private files, a failing test, and a test without a result.
+
+Ruled out:
+
+- `llvm-profdata merge --failure-mode=all`. LLVM 23.1 crashes on a file it cannot open, whichever other profiles are valid, and lost hits would show only in warning text.
+- Checking every profile alone up front. It costs one process per profile in ordinary attempts.
+
+Known limit: LLVM accepts some damaged counters as valid, so not every corrupt profile is detectable.

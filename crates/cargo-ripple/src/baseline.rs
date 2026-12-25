@@ -106,7 +106,7 @@ pub enum TestCoverage {
 pub enum Gap {
     /// An attempt left no profile.
     NoProfile,
-    /// No profile of an attempt was readable.
+    /// An attempt left profiles, and none of them was usable.
     UnusableProfile,
     /// An attempt kept some hits and is known to have lost others. The collection reports why.
     LostHits,

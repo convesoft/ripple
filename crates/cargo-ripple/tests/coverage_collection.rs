@@ -7,12 +7,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
+use cargo_ripple::baseline::{Gap, TestCoverage};
 use cargo_ripple::build::{ArtifactId, BuildConfig, BuildOptions, BuildOutput};
 use cargo_ripple::collection::{
     AttemptCoverage, AttemptId, CollectError, Collection, Coverage, RunMismatch, collect,
 };
 use cargo_ripple::items::changes::SourceChanges;
 use cargo_ripple::items::rust::RustSource;
+use cargo_ripple::items::workspace::WorkspaceSnapshot;
 use cargo_ripple::items::{ItemId, SourcePath};
 use cargo_ripple::nextest::{Nextest, TestBinaryId, TestId};
 
@@ -314,6 +316,85 @@ fn garbled_profile() {
     add_profile("garbled");
 }
 
+/// Every profile that this process ID wrote. The program and its library write one each.
+fn profiles(pid: u32) -> Vec<PathBuf> {
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    let found: Vec<_> = std::fs::read_dir(pattern.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name().unwrap().to_str().unwrap().starts_with(&format!("{pid}-"))
+        })
+        .collect();
+    assert!(!found.is_empty());
+    found
+}
+
+/// Leave what a child leaves if it dies while it writes its profiles.
+fn start_truncated(action: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_app")).arg(action).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    for path in profiles(child.id()) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    }
+}
+
+#[test]
+fn restrictive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut child = Command::new("sh")
+        .args(["-c", "umask 0777; exec \"$0\" read", env!("CARGO_BIN_EXE_app")])
+        .spawn()
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    for path in profiles(child.id()) {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0);
+    }
+}
+
+#[test]
+fn mixed_children() {
+    start_truncated("read");
+    start(env!("CARGO_BIN_EXE_app"), "rename");
+}
+
+#[test]
+fn failing_with_truncated_child() {
+    mixed_children();
+    panic!("the test itself fails");
+}
+
+#[test]
+fn only_truncated() {
+    start_truncated("read");
+    replaced();
+}
+
+#[test]
+fn only_empty() {
+    add_profile("");
+    replaced();
+}
+
+#[test]
+fn symbolic_link() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::os::unix::fs::symlink(
+        scratch.join("symbolic"),
+        pattern.with_file_name("link.profraw"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn hard_link() {
+    let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+    let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
+    std::fs::hard_link(scratch.join("hard"), pattern.with_file_name("link.profraw")).unwrap();
+}
+
 #[test]
 fn outdated_program() {
     start(PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("outdated"), "read");
@@ -481,12 +562,9 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         [built.root.join(CALLS)].into()
     );
 
-    assert!(matches!(
-        attempts("garbled_profile"),
-        [AttemptCoverage::Unusable(reason)] if !reason.is_empty()
-    ));
     for (name, cause) in [
         ("empty_profile", "empty profile"),
+        ("garbled_profile", "could not read"),
         ("outdated_program", "outside the instrumented build"),
     ] {
         let [AttemptCoverage::Incomplete { known, reason }] = attempts(name) else {
@@ -539,6 +617,107 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         .unwrap()
         .any(|entry| entry.unwrap().path().extension() == Some("profraw".as_ref()));
     assert!(!stray, "a listing wrote a profile into the source tree");
+}
+
+// @mara verifies REQ-PROFILE-RECOVERY
+// @mara verifies REQ-COLLECTION-RESULTS
+// @mara verifies ADR-PROFILE-CHECKS
+#[test]
+fn an_unusable_profile_costs_only_its_own_hits() {
+    let project = program_workspace();
+    let private = ["symbolic", "hard"].map(|name| project.base.join(name));
+    for path in &private {
+        fs::write(path, "private").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
+    }
+    let built = project.build(&["--test", "calls"]);
+    let nextest = built.nextest(&["--test", "calls"]);
+    let failing = test("calls", "failing_with_truncated_child");
+    let names = [
+        "hard_link",
+        "mixed_children",
+        "only_empty",
+        "only_truncated",
+        "replaced",
+        "restrictive_umask",
+        "symbolic_link",
+    ];
+    let mut tests = names.map(|name| test("calls", name)).to_vec();
+    tests.push(failing.clone());
+    let collection = built
+        .collect(&nextest, &tests, &["--no-fail-fast"])
+        .unwrap();
+
+    // A lost profile neither hides a failure nor causes one.
+    assert_eq!(collection.status.unwrap().code(), Some(100));
+    for (test, result) in &collection.tests {
+        assert_eq!(result.passed, *test != failing, "{test}");
+    }
+    let snapshot = WorkspaceSnapshot::capture(&built.root, None).unwrap();
+    let outcome = |name: &str| {
+        let [attempt] = &collection.tests[&test("calls", name)].attempts[..] else {
+            panic!("one attempt")
+        };
+        let stored = TestCoverage::of(std::slice::from_ref(attempt), &snapshot);
+        (attempt, stored)
+    };
+
+    // Ripple can read the whole profile again, so nothing is lost.
+    let (attempt, stored) = outcome("restrictive_umask");
+    let coverage = recorded(attempt);
+    assert!(coverage.items.contains(&item(MAIN, "read")));
+    assert!(coverage.items.contains(&item(CALLS, "restrictive_umask")));
+    assert!(coverage.programs.contains(&app()));
+    assert!(matches!(stored, TestCoverage::Complete(_)), "{stored:?}");
+
+    for (name, cause) in [
+        ("mixed_children", "could not read"),
+        ("failing_with_truncated_child", "could not read"),
+        ("symbolic_link", "not a regular file"),
+        ("hard_link", "ermission denied"),
+    ] {
+        let (attempt, stored) = outcome(name);
+        let AttemptCoverage::Incomplete { known, reason } = attempt else {
+            panic!("{name}: {attempt:?}")
+        };
+        assert!(reason.contains(cause), "{name}: {reason}");
+        assert!(known.items.contains(&item(CALLS, name)));
+        if name.ends_with("_link") {
+            continue;
+        }
+        // The hits of the intact child survive. Those of the truncated one do not.
+        assert!(known.items.contains(&item(MAIN, "rename")));
+        assert!(!known.items.contains(&item(MAIN, "read")));
+        let TestCoverage::Incomplete { known, gaps } = stored else {
+            panic!("{name}: {stored:?}")
+        };
+        assert_eq!(gaps, [Gap::LostHits].into());
+        assert!(known.items.contains_key(&item(MAIN, "rename")));
+    }
+    for path in &private {
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0, "{} changed", path.display());
+    }
+
+    for (name, gap) in [
+        ("only_empty", Gap::UnusableProfile),
+        ("only_truncated", Gap::UnusableProfile),
+        ("replaced", Gap::NoProfile),
+    ] {
+        let (attempt, stored) = outcome(name);
+        let unusable = matches!(attempt, AttemptCoverage::Unusable(reason) if !reason.is_empty());
+        assert_eq!(unusable, gap == Gap::UnusableProfile, "{name}: {attempt:?}");
+        let gaps = [gap].into();
+        assert_eq!(stored, TestCoverage::Missing { gaps }, "{name}");
+    }
+
+    // A test without a result is an error, unlike a test without coverage.
+    let skipped = test("calls", "mixed_children");
+    let plan = [failing.clone(), skipped.clone()];
+    let args = ["--test-threads", "1", "--fail-fast"];
+    let (stopped, _) = mismatch(built.collect(&nextest, &plan, &args));
+    assert_eq!(stopped.missing, set(&[skipped]));
+    assert_eq!(stopped.results, BTreeMap::from([(failing, false)]));
 }
 
 /// Two test binaries repeat the names `one` and `two`. Only `first` has the failing `broken`.
