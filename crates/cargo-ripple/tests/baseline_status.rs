@@ -1142,6 +1142,24 @@ fn a_wrapper_outside_the_checkout_counts_by_its_file_name() {
     assert_eq!(named(&inside), [InputName::Toolchain]);
     let differences = inside.differences(&context(&root.join("other/cache")));
     assert_eq!(differences.len(), 1, "{differences:?}");
+    // A link to the checkout leads inside it too.
+    let link = outside.join("link");
+    fs::create_dir_all(root.join("one")).unwrap();
+    fs::create_dir_all(root.join("two")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let linked = context(&link.join("one/cache"));
+    assert_eq!(named(&linked), [InputName::Toolchain]);
+    assert_eq!(
+        linked.differences(&context(&link.join("two/cache"))).len(),
+        1
+    );
+    // A directory is no program.
+    let directory = format!("{}/", outside.join("bin/cache").display());
+    assert_eq!(
+        named(&context(Path::new(&directory))),
+        [InputName::Toolchain]
+    );
 }
 
 // @mara verifies ADR-STATUS-STATES
