@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
-use cargo_ripple::baseline::{Gap, TestCoverage};
+use cargo_ripple::baseline::{Gap, Gaps, TestCoverage};
 use cargo_ripple::build::{ArtifactId, BuildConfig, BuildOptions, BuildOutput};
 use cargo_ripple::collection::{
     AttemptCoverage, AttemptId, CollectError, Collection, Coverage, RunMismatch, collect,
@@ -787,7 +787,7 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         let TestCoverage::Incomplete { known, gaps } = stored else {
             panic!("{name}: {stored:?}")
         };
-        assert_eq!(gaps, [Gap::LostHits].into());
+        assert_eq!(gaps, Gaps::new([Gap::LostHits]).unwrap());
         assert!(known.items.contains_key(&item(MAIN, "rename")));
     }
     let moved = project.base.join("moved/private.profraw");
@@ -807,7 +807,7 @@ fn an_unusable_profile_costs_only_its_own_hits() {
         let (attempt, stored) = outcome(name);
         let unusable = matches!(attempt, AttemptCoverage::Unusable(reason) if !reason.is_empty());
         assert_eq!(unusable, gap == Gap::UnusableProfile, "{name}: {attempt:?}");
-        let gaps = [gap].into();
+        let gaps = Gaps::new([gap]).unwrap();
         assert_eq!(stored, TestCoverage::Missing { gaps }, "{name}");
     }
 
