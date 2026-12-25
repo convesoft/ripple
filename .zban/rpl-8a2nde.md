@@ -16,15 +16,16 @@ A test that loads a workspace library through a host such as Node is selected wh
 
 Mara prompted this issue and gains little from it. Its 10 `mara::hosts` tests run the `cdylib`-only crate `mara-node` in Node, and a rule selects all of them for any edit to the engine or CLI sources. Coverage of the addon could narrow at most one of them, `library_timing`, which took 5 s of 244 s on x64. That gain is not established. `library_parity` also loads the browser package, `library_daemon` ends daemons with `SIGKILL`, and `library_types` never loads the addon. Every collection would pay for an instrumented build of the addon. The Mara thread recommends cancelling Mara's issue `mara-ryb5rz`.
 
-The feature therefore stands only on its merit for other workspaces, and none has asked for it. This is not planned work. rpl-ydm5vs asks the maintainer whether to keep it at all.
+The feature therefore stands on its merit for any workspace whose tests load a library in a non-Rust host. The maintainer decided on 2026-12-25 (rpl-ydm5vs) to keep it on that merit. Mara's small gain lowers its priority and nothing else.
 
-If it is kept, the proposed timing is the first follow-up at the earliest. cargo-affected at `c21ef98` does not cover this case either. The tag and the block on rpl-9ybw0t follow that proposal.
+ADR-CANDIDATES lists it as proposal 14 with timing "Investigate later". cargo-affected at `c21ef98` does not cover this case either. It comes after the first release, hence the tag and the block on rpl-9ybw0t.
 
 See [ADR-CANDIDATES](../docs/product.mara.md), [REQ-INSTRUMENTATION, REQ-ATTRIBUTION, ADR-BUILD-IDS, RISK-LOST-CHILD](../docs/collection.mara.md), [RISK-INDIRECT-INPUTS](../docs/selection.mara.md).
 
 ## Before the code
 
-- [ ] Apply the maintainer's answer in rpl-ydm5vs. ADR-CANDIDATES lists thirteen proposals and none is this one, so a kept feature needs a row with the agreed timing.
+- [x] Apply the maintainer's answer in rpl-ydm5vs. ADR-CANDIDATES has row 14.
+- [ ] Get the maintainer's approval for the wording of each requirement change and for a release to schedule this in.
 - [ ] Amend REQ-INSTRUMENTATION and REQ-ATTRIBUTION, or add Draft requirements beside them. Both speak of tests and executables today. Say that a library no Rust target links is built with the collection's instrumentation, and that its hits count for the test whose host loaded it.
 - [ ] Revise the tasks below from the findings in rpl-63hwft.
 
