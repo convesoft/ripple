@@ -1,0 +1,442 @@
+//! The files that supply a build, listed with Git when the workspace has it.
+//!
+//! Both listings cover the whole root, follow `.gitignore`, and leave out cache directories such
+//! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it.
+//!
+//! Opening a pipe waits for a writer. An ignore file that is a pipe is never opened and supplies
+//! no rules, so the listing can only grow.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ignore::gitignore::Gitignore;
+use sha2::{Digest, Sha256};
+
+use super::changes::SourceChanges;
+use super::rust::RustSource;
+use super::{ItemHash, SourcePath};
+
+/// Every input below one root, read from the working tree.
+#[derive(Clone, Debug)]
+pub struct WorkspaceSnapshot {
+    /// The repository root in Git, and the Cargo workspace root otherwise. Absolute and local.
+    pub root: PathBuf,
+    /// The Cargo workspace relative to `root`. Empty when they are the same directory.
+    /// Two snapshots share a path base when these match.
+    pub workspace: PathBuf,
+    pub inputs: BTreeMap<SourcePath, Input>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    /// A file with the extension `rs`.
+    Rust(RustSource),
+    /// A digest of any other file, its executable bit included. For a symbolic link that leads to
+    /// no regular file, a digest of the link.
+    Other(ItemHash),
+}
+
+/// A rename appears as one removed and one added path.
+#[derive(Clone, Debug)]
+pub enum InputChange {
+    Added(Option<SourceChanges>),
+    Removed(Option<SourceChanges>),
+    /// The Rust changes are empty when only comments or formatting differ.
+    Modified(Option<SourceChanges>),
+}
+
+#[derive(Debug)]
+pub enum SnapshotError {
+    Io { path: PathBuf, source: io::Error },
+    Git { directory: PathBuf, message: String },
+}
+
+/// The two snapshots name their paths from different directories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathBaseMismatch {
+    pub before: PathBuf,
+    pub after: PathBuf,
+}
+
+impl WorkspaceSnapshot {
+    /// Read the inputs of the Cargo workspace at `workspace`. Pass the snapshot to compare with
+    /// as `known`. Its paths stay inputs even if this listing would leave them out.
+    // @mara implements ADR-OPTIONAL-GIT
+    pub fn capture(workspace: &Path, known: Option<&Self>) -> Result<Self, SnapshotError> {
+        let workspace = fs::canonicalize(workspace).map_err(io_error(workspace))?;
+        let manifest = workspace.join("Cargo.toml");
+        fs::metadata(&manifest).map_err(io_error(&manifest))?;
+
+        let mut listing = None;
+        if workspace
+            .ancestors()
+            .any(|directory| directory.join(".git").exists())
+        {
+            let root = git_root(&workspace)?;
+            let files = git_files(&root)?;
+            // An unpacked archive can sit in an ignored directory of an unrelated repository.
+            if files.contains(&manifest) {
+                listing = Some((root, files));
+            }
+        }
+        let (root, mut files) = match listing {
+            Some(listing) => listing,
+            None => (workspace.clone(), walk(&workspace)?),
+        };
+        let relative = workspace.strip_prefix(&root).unwrap_or(Path::new(""));
+        if let Some(known) = known.filter(|known| known.workspace == relative) {
+            files.extend(known.inputs.keys().map(|path| root.join(path.as_path())));
+        }
+
+        let mut inputs = BTreeMap::new();
+        for file in files {
+            let Some(path) = file.strip_prefix(&root).ok().and_then(SourcePath::new) else {
+                continue;
+            };
+            if let Some(input) = Input::read(&file, &path)? {
+                inputs.insert(path, input);
+            }
+        }
+        Ok(Self {
+            workspace: relative.to_path_buf(),
+            root,
+            inputs,
+        })
+    }
+
+    /// List every input that differs in `after`.
+    // @mara implements REQ-WORKSPACE-CHANGES
+    // @mara implements REQ-PATH-BASE
+    pub fn changes_to(
+        &self,
+        after: &Self,
+    ) -> Result<BTreeMap<SourcePath, InputChange>, PathBaseMismatch> {
+        if self.workspace != after.workspace {
+            return Err(PathBaseMismatch {
+                before: self.workspace.clone(),
+                after: after.workspace.clone(),
+            });
+        }
+        let paths: BTreeSet<_> = self.inputs.keys().chain(after.inputs.keys()).collect();
+        Ok(paths
+            .into_iter()
+            .filter_map(|path| {
+                let change = InputChange::between(self.inputs.get(path), after.inputs.get(path))?;
+                Some((path.clone(), change))
+            })
+            .collect())
+    }
+}
+
+impl Input {
+    /// `None` when no file or link exists at the path.
+    fn read(file: &Path, path: &SourcePath) -> Result<Option<Self>, SnapshotError> {
+        let absent = |error: &io::Error| {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        };
+        let link = match fs::symlink_metadata(file) {
+            Ok(metadata) => metadata.is_symlink(),
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(io_error(file)(error)),
+        };
+        // Follow a link, since rustc names a linked source by the path of the link.
+        let metadata = match fs::metadata(file) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) | Err(_) if link => {
+                let target = fs::read_link(file).map_err(io_error(file))?;
+                return Ok(Some(Self::other(b'l', target.as_os_str().as_bytes())));
+            }
+            Ok(_) => return Ok(None),
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(io_error(file)(error)),
+        };
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if absent(&error) => return Ok(None),
+            Err(error) => return Err(io_error(file)(error)),
+        };
+        Ok(Some(if file.extension() == Some(OsStr::new("rs")) {
+            Self::Rust(RustSource::parse(path.clone(), &bytes))
+        } else if metadata.permissions().mode() & 0o111 != 0 {
+            Self::other(b'x', &bytes)
+        } else {
+            Self::other(b'f', &bytes)
+        }))
+    }
+
+    fn other(kind: u8, bytes: &[u8]) -> Self {
+        let hash = Sha256::new_with_prefix([kind]).chain_update(bytes);
+        Self::Other(ItemHash(hash.finalize().to_vec().into()))
+    }
+
+    fn rust(&self) -> Option<&RustSource> {
+        match self {
+            Self::Rust(source) => Some(source),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+impl InputChange {
+    fn between(before: Option<&Input>, after: Option<&Input>) -> Option<Self> {
+        let same = match (before, after) {
+            (Some(Input::Rust(before)), Some(Input::Rust(after))) => {
+                before.content == after.content
+            }
+            (Some(Input::Other(before)), Some(Input::Other(after))) => before == after,
+            _ => false,
+        };
+        if same {
+            return None;
+        }
+        let sources = (before.and_then(Input::rust), after.and_then(Input::rust));
+        let rust = (sources.0.is_some() || sources.1.is_some())
+            .then(|| SourceChanges::between(sources.0, sources.1));
+        Some(match (before, after) {
+            (None, _) => Self::Added(rust),
+            (_, None) => Self::Removed(rust),
+            _ => Self::Modified(rust),
+        })
+    }
+}
+
+/// List files and links without Git, so that a copied tree yields the paths of its checkout.
+fn walk(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+    let mut files = BTreeSet::new();
+    walk_directory(root, &mut Vec::new(), &mut files)?;
+    Ok(files)
+}
+
+/// `rules` holds the ignore rules of the parent directories, outermost first.
+fn walk_directory(
+    directory: &Path,
+    rules: &mut Vec<Gitignore>,
+    files: &mut BTreeSet<PathBuf>,
+) -> Result<(), SnapshotError> {
+    let failure = || io_error(directory);
+    let source = directory.join(".gitignore");
+    // Like Git, follow no link here.
+    let readable = fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file());
+    if readable {
+        // As in Git, a line that does not parse leaves the other rules in force.
+        rules.push(Gitignore::new(source).0);
+    }
+    for entry in fs::read_dir(directory).map_err(failure())? {
+        let entry = entry.map_err(failure())?;
+        let path = entry.path();
+        let is_directory = entry.file_type().map_err(io_error(&path))?.is_dir();
+        // The innermost rule that matches decides.
+        let ignored = rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(&path, is_directory))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore());
+        if ignored || entry.file_name() == ".git" {
+            continue;
+        }
+        if !is_directory {
+            files.insert(path);
+        } else if !is_cache(&path) {
+            walk_directory(&path, rules, files)?;
+        }
+    }
+    if readable {
+        rules.pop();
+    }
+    Ok(())
+}
+
+/// `root` must be the canonical top level of a checkout.
+fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
+    let mut files = BTreeSet::new();
+    let mut list = |arguments: &[&str], untracked: bool, walked: Option<&BTreeSet<PathBuf>>| {
+        let output = git(root, arguments)?;
+        for name in output
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+        {
+            let path = root.join(OsStr::from_bytes(name));
+            let cached = || {
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|directory| *directory != root)
+                    .any(is_cache)
+            };
+            if untracked && cached() {
+                continue;
+            }
+            // Git lists a submodule or an embedded repository as one directory.
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    // Its own index names the ignored files that it tracks. `root` is canonical,
+                    // so a repository found at exactly `path` lies strictly below it. A link back
+                    // to a parent fails this test, which bounds the recursion.
+                    let nested = path.join(".git").exists() && git_root(&path)? == path;
+                    files.extend(if nested {
+                        git_files(&path)?
+                    } else {
+                        walk(&path)?
+                    });
+                }
+                _ if walked.is_none_or(|walked| walked.contains(&path)) => {
+                    files.insert(path);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    list(&["ls-files", "-z", "--cached"], false, None)?;
+    if git_reads_a_pipe(root) {
+        // Without `--exclude-standard`, Git reads no ignore file. The walk applies the usable ones.
+        let walked = walk(root)?;
+        list(&["ls-files", "-z", "--others"], true, Some(&walked))?;
+    } else {
+        list(
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            true,
+            None,
+        )?;
+    }
+    Ok(files)
+}
+
+/// Whether listing the untracked files of a checkout could open a pipe as an ignore file.
+fn git_reads_a_pipe(root: &Path) -> bool {
+    let line = |arguments: &[&str]| {
+        let output = git(root, arguments).ok()?;
+        let path = output.strip_suffix(b"\n").unwrap_or(&output);
+        Some(root.join(OsStr::from_bytes(path)))
+    };
+    let shared = line(&["rev-parse", "--git-path", "info/exclude"]);
+    let personal = line(&["config", "--type=path", "--get", "core.excludesFile"])
+        .or_else(default_excludes_file);
+    shared.is_some_and(|path| is_pipe(&path))
+        || personal.is_some_and(|path| is_pipe(&path))
+        || has_ignore_pipe(root)
+}
+
+/// Where Git looks when `core.excludesFile` is not set.
+fn default_excludes_file() -> Option<PathBuf> {
+    let directory = |name| env::var_os(name).filter(|value| !value.is_empty());
+    let configuration = directory("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(directory("HOME")?).join(".config")))?;
+    Some(configuration.join("git/ignore"))
+}
+
+/// Search every directory, ignored ones included, since only Git knows which of them it enters.
+/// Git skips a directory that it cannot read, so this does too.
+fn has_ignore_pipe(directory: &Path) -> bool {
+    let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        let (name, kind) = (entry.file_name(), entry.file_type());
+        if kind.is_ok_and(|kind| kind.is_dir()) {
+            name != ".git" && has_ignore_pipe(&entry.path())
+        } else {
+            name == ".gitignore" && is_pipe(&entry.path())
+        }
+    })
+}
+
+fn is_pipe(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_fifo())
+}
+
+fn git_root(directory: &Path) -> Result<PathBuf, SnapshotError> {
+    let output = git(directory, &["rev-parse", "--show-toplevel"])?;
+    let path = output.strip_suffix(b"\n").unwrap_or(&output);
+    let path = Path::new(OsStr::from_bytes(path));
+    fs::canonicalize(path).map_err(io_error(path))
+}
+
+fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, SnapshotError> {
+    let failure = |message: String| SnapshotError::Git {
+        directory: directory.to_path_buf(),
+        message,
+    };
+    let mut command = Command::new("git");
+    command.arg("-C").arg(directory).args(arguments);
+    // A Git hook exports these for its own repository.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(name);
+    }
+    let output = command
+        .output()
+        .map_err(|error| failure(error.to_string()))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(failure(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ))
+    }
+}
+
+/// Cargo marks its target directories with the [cache directory tag](https://bford.info/cachedir/).
+fn is_cache(directory: &Path) -> bool {
+    const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let mut start = [0; SIGNATURE.len()];
+    let marker = directory.join("CACHEDIR.TAG");
+    // The format requires a regular file. Opening a pipe would wait for a writer.
+    fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_file())
+        && File::open(marker)
+            .and_then(|mut file| file.read_exact(&mut start))
+            .is_ok_and(|()| start == SIGNATURE)
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> SnapshotError {
+    let path = path.to_path_buf();
+    move |source| SnapshotError::Io { path, source }
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(formatter, "cannot read {}: {source}", path.display())
+            }
+            Self::Git { directory, message } => write!(
+                formatter,
+                "cannot list the Git checkout at {}: {message}. Check that `git status` works there",
+                directory.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Git { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for PathBaseMismatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the snapshots use different path bases: the workspace is at {:?} below the root in one and at {:?} in the other",
+            self.before, self.after
+        )
+    }
+}
+
+impl std::error::Error for PathBaseMismatch {}
