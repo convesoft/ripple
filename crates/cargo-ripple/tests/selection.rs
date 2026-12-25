@@ -146,6 +146,7 @@ impl World {
                     revision: None,
                 },
                 inputs: before.inputs,
+                compiled: BTreeMap::new(),
                 tests,
             },
             after,
@@ -835,6 +836,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             revision: None,
         },
         inputs: before.inputs.clone(),
+        compiled: BTreeMap::new(),
         tests: tests.map(|test| (test.clone(), evidence.clone())).collect(),
     };
 
@@ -996,4 +998,40 @@ fn the_executable_bit_of_a_declared_file_counts() {
     let selection = world.select();
     assert_eq!(effect(&selection, "tools/schema"), "unbounded: Unexplained");
     assert!(matches!(selection.answer, Answer::FullSuite));
+}
+
+/// `tool` compiles files of `core`, of the context, and of no package.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_compiled_file_that_is_no_rust_file_reaches_the_packages_that_compile_it() {
+    let hit = "crates/core/template.inc";
+    let edits = [hit, "crates/core/table.txt", "Cargo.toml", "notes.txt"];
+    let mut world = World::new(SOURCE, &edits.map(|name| (name, Some("2"))));
+    world.context_files = [path("Cargo.toml")].into();
+    let tool = || BTreeSet::from([PathBuf::from("crates/tool")]);
+    world.baseline.compiled = edits.map(|name| (path(name), tool())).into();
+    let effects = |world: &World| {
+        let comparison = world.comparison();
+        let selection = select(comparison, || Err::<Listing, _>(())).unwrap_or_else(|unlisted| {
+            let changes = unlisted.changes;
+            let answer = Answer::FullSuite;
+            Selection { changes, answer }
+        });
+        edits.map(|name| effect(&selection, name))
+    };
+    let of_core = "packages app core tool: OutsideFunctions";
+    assert_eq!(
+        effects(&world),
+        [
+            of_core,
+            "packages app core tool: Unexplained",
+            "packages tool: OutsideFunctions",
+            "unbounded: Unexplained",
+        ]
+    );
+
+    // A rule can explain data, and only hits show that a file is none.
+    world.explained = edits.map(path).into();
+    assert_eq!(effects(&world), [of_core, "tests", "harmless", "tests"]);
 }

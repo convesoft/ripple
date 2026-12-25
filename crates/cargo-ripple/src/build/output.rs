@@ -1,6 +1,6 @@
 //! What one instrumented build produced and which local files it read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -26,6 +26,10 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
+    /// Each file of `sources` without the extension `rs`, with the canonical directories of the
+    /// packages that compile it. The compiler lists the data of `include_str!` and
+    /// `include_bytes!` in the same way as the source of `include!`.
+    pub compiled_by: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Whether every compiler named each local source by its own path, and an edit to any of them
     /// selects the package that compiles it. Generated files are exempt from the second part.
     /// `sources` can still name a file outside the item root or one that no baseline holds. Also
@@ -130,16 +134,17 @@ impl BuildConfig {
                 });
             }
         }
-        (output.sources, output.traceable) = self.sources(&local)?;
+        self.add_sources(&local, &mut output)?;
         Ok(output)
     }
 
     /// Collect the inputs rustc recorded for the targets of these artifacts, including files from
-    /// `include!`. Also returns [`BuildOutput::traceable`].
+    /// `include!`. Also sets [`BuildOutput::compiled_by`] and [`BuildOutput::traceable`].
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
-    fn sources(&self, artifacts: &[LocalArtifact]) -> io::Result<(BTreeSet<PathBuf>, bool)> {
+    // @mara implements ADR-CHANGE-EFFECTS
+    fn add_sources(&self, artifacts: &[LocalArtifact], output: &mut BuildOutput) -> io::Result<()> {
         let targets: BTreeSet<_> = artifacts.iter().map(|artifact| &artifact.target).collect();
         let existing = self.output_dirs.iter().filter(|dir| dir.exists());
         let output_dirs: Vec<_> = existing
@@ -147,6 +152,7 @@ impl BuildConfig {
             .collect::<io::Result<_>>()?;
         let own = self.root.canonicalize()?;
         let mut sources = BTreeSet::new();
+        let mut compiled_by = BTreeMap::<_, BTreeSet<_>>::new();
         let mut traceable = true;
         // The artifacts whose own compilation the wrapper saw, by index.
         let mut seen = BTreeSet::new();
@@ -178,6 +184,10 @@ impl BuildConfig {
                     // file in an output directory is sure to be noticed.
                     traceable &= input.starts_with(&own)
                         || !is_under(input, &output_dirs) && selects(input, &package);
+                    if !is_rust(input) {
+                        let packages = compiled_by.entry(input.clone()).or_default();
+                        packages.insert(package.clone());
+                    }
                 }
             }
             sources.extend(inputs);
@@ -192,8 +202,17 @@ impl BuildConfig {
             && seen.len() == artifacts.len()
             && !sources.iter().any(|source| replaces_macros(source));
         sources.retain(|source| !is_under(source, &output_dirs));
-        Ok((sources, traceable))
+        compiled_by.retain(|source, _| sources.contains(source));
+        output.sources = sources;
+        output.compiled_by = compiled_by;
+        output.traceable = traceable;
+        Ok(())
     }
+}
+
+/// Whether Ripple parses the file.
+fn is_rust(source: &Path) -> bool {
+    source.extension() == Some(OsStr::new("rs"))
 }
 
 /// The package that a dependency file belongs to, and [`Unit::renames_paths`].
@@ -220,15 +239,15 @@ fn replaces_macros(source: &Path) -> bool {
     let text = bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
     text.and_then(can_replace_standard_macros)
         // Data from `include_bytes!` need not be Rust.
-        .unwrap_or(source.extension() == Some(OsStr::new("rs")))
+        .unwrap_or(is_rust(source))
 }
 
 /// Whether an edit outside every function of `source` selects `package`. It selects the package
 /// whose directory is nearest above the file, and the full suite if there is none. In a file that
-/// is no `.rs` file, Ripple sees no functions, and the edit can select only the tests with hits.
+/// is no `.rs` file, Ripple sees no functions, and a path rule can decide for one without hits.
 // @mara implements ADR-BASELINE-VALUE
 fn selects(source: &Path, package: &Path) -> bool {
-    if source.extension() != Some(OsStr::new("rs")) {
+    if !is_rust(source) {
         match std::fs::read(source) {
             // rustc accepts no other encoding.
             Ok(bytes) if !std::str::from_utf8(&bytes).is_ok_and(can_invoke_macros) => {}

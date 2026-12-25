@@ -1,4 +1,4 @@
-//! The rows of format version 1. Any change to them needs a new
+//! The rows of format version 2. Any change to them needs a new
 //! [`FORMAT_VERSION`](crate::baseline::FORMAT_VERSION).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -23,6 +23,7 @@ use crate::nextest::{TestBinaryId, TestId};
 ///
 /// - `input`: `outside` is set for Rust that parsed, `parse_error` for Rust that did not, and
 ///   neither for any other file.
+/// - `compiled`: one package that compiles a file which is no Rust file, by its directory.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "
 CREATE TABLE snapshot (
@@ -39,6 +40,9 @@ CREATE TABLE function (
     explicit_positions BLOB, opaque_positions BLOB, macro_scope INTEGER,
     context BLOB NOT NULL, resolution BLOB NOT NULL,
     PRIMARY KEY (input, position)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE compiled (
+    path BLOB NOT NULL, package BLOB NOT NULL, PRIMARY KEY (path, package)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE test (
     id INTEGER PRIMARY KEY, package TEXT NOT NULL, binary TEXT NOT NULL, name TEXT NOT NULL,
@@ -141,6 +145,13 @@ pub(super) fn write(
     }
     drop(context);
     write_inputs(&transaction, &baseline.inputs)?;
+    let mut compiled = transaction.prepare("INSERT INTO compiled VALUES (?1, ?2)")?;
+    for (path, packages) in &baseline.compiled {
+        for package in packages {
+            compiled.execute(params![path_bytes(path.as_path()), path_bytes(package)])?;
+        }
+    }
+    drop(compiled);
     write_tests(&transaction, &baseline.tests)?;
     Ok(transaction.commit()?)
 }
@@ -302,6 +313,7 @@ pub(super) fn baseline(connection: &Connection) -> Result<Baseline> {
         context: context(connection)?,
         refresh,
         inputs: inputs(connection)?,
+        compiled: compiled(connection)?,
         tests: tests(connection)?,
     })
 }
@@ -399,6 +411,17 @@ fn inputs(connection: &Connection) -> Result<BTreeMap<SourcePath, Input>> {
         Ok(())
     })?;
     Ok(inputs)
+}
+
+fn compiled(connection: &Connection) -> Result<BTreeMap<SourcePath, BTreeSet<PathBuf>>> {
+    let mut compiled = BTreeMap::<_, BTreeSet<_>>::new();
+    each(connection, "SELECT path, package FROM compiled", |row| {
+        let package: Vec<u8> = row.get(1)?;
+        let packages = compiled.entry(source_path(row.get(0)?)?).or_default();
+        packages.insert(OsStr::from_bytes(&package).into());
+        Ok(())
+    })?;
+    Ok(compiled)
 }
 
 /// A function without the path that its file supplies.

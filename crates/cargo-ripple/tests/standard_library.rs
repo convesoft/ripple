@@ -532,7 +532,7 @@ fn a_source_that_is_no_input_keeps_the_gap() {
     assert_eq!(project.collect(), expected);
 }
 
-/// An edit to such a file selects only the tests with hits there, if there are any.
+/// A rule can keep an edit to such a file from selecting its package, unless a hit names the file.
 // @mara verifies ADR-BASELINE-VALUE
 #[test]
 fn code_in_a_file_with_another_extension_keeps_the_gap() {

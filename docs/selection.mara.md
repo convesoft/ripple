@@ -182,12 +182,18 @@ The first step needs no build. Compare the current inputs with those of the refr
 | --- | --- | --- |
 | `harmless` | Only comments or formatting of a Rust file differ. Or the context read the file, as it reads a manifest or the lockfile, and its input matches. | None |
 | `tests` | A function differs, a file with hits outside every function differs, or unchanged code moved and can observe its position. | Those that recorded the function or the file |
-| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package. | Every eligible test of that package and of the local packages that depend on it |
+| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package, or a compiled file shows which packages to select. | Every eligible test of those packages and of the local packages that depend on them |
 | `unbounded` | The same, and the path lies in no local package. | The full eligible suite |
 
 A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
 
 A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. With an attribute macro or a declaration in its body it stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains the paths it matches. A rule with the filterset `none()` therefore declares that its paths affect no test. A package depends on another through its normal, development, and build dependencies, directly or not. A local package that enters through `paths`, `[patch]`, or `[replace]` counts as a dependency of every local package, since it can stand for any other package.
+
+The compiler also reads files without the extension `rs`, through `include!`, `include_str!`, or `include_bytes!`. Ripple does not parse them, because an included file can be a fragment. The compiler lists source and data alike, so Ripple treats both as code outside every function. The baseline records which packages compiled each such file. An edit has the effect `packages` for the package of the path and for every package that compiled the file. The tests with hits in the file are selected too. The rules for other paths still hold with these differences:
+
+- If a test has hits in the file, the file holds code, and no rule can explain it. The effect is `packages` even if the path lies in no local package.
+- If no test has hits in the file, it can be data that a program also reads when it runs. A rule can therefore explain it. Without a rule, the effect is `unbounded` if the path lies in no local package.
+- If the context read the file, such as a manifest that a test includes as text, a matching input does not make the change `harmless`, because the text differs. Only a rule can explain it.
 
 A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file of a package with a `proc-macro` target. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. Two limits remain. Ripple does not recognize a module that a build script includes from another file, or a local library that a build script or a procedural macro calls. A rule must name such files.
 
@@ -206,8 +212,9 @@ The second step needs the eligible tests, so Ripple builds and lists them only i
 
 Only eligible tests are judged, so the plan holds no test that the build lacks or the request excludes. A stored test that is absent or excluded now gets no verdict and stays in the baseline. This holds for `select` and `run`. `collect --diff` also judges excluded stored tests, and removes an absent one if the baseline is compatible.
 
-The package of a path is the local package whose directory is nearest above it. This misses a file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
+The package of a path is the local package whose directory is nearest above it. This misses a Rust file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
 
 - A selector that collects tests path by path spreads the reasons of one test over several passes. Nothing then shows that every eligible test was considered.
+- Parsing an included file as Rust would be a guess, since it can hold an expression or a part of an item.
 - Treating an unexplained path as harmless loses the tests of a fixture that only a build script reads.
 - Widening to the package of the path alone, as nx-rust does today, misses a dependent crate that inlines the changed code.

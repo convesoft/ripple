@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
 
+use crate::baseline::current::relative;
 use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
@@ -18,7 +19,9 @@ use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
-use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
+use crate::items::workspace::{
+    Input, Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted,
+};
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
@@ -542,6 +545,14 @@ fn replace(
         path.and_then(SourcePath::new)
             .is_some_and(|path| snapshot.inputs.contains_key(&path))
     });
+    // @mara implements ADR-CHANGE-EFFECTS
+    let compiled = output.compiled_by.iter().filter_map(|(source, packages)| {
+        let path = SourcePath::new(source.strip_prefix(&snapshot.root).ok()?)?;
+        let packages = packages.iter().map(|dir| relative(&snapshot.root, dir));
+        let is_input = matches!(snapshot.inputs.get(&path), Some(Input::Other(_)));
+        is_input.then(|| (path, packages.collect()))
+    });
+    let compiled = compiled.collect();
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);
@@ -608,6 +619,7 @@ fn replace(
             revision,
         },
         inputs: snapshot.inputs,
+        compiled,
         tests,
     };
     // This runs Git, which an interruption stops, so it comes before the publication.
