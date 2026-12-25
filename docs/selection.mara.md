@@ -95,7 +95,7 @@ Build Ripple's execution filter from current eligible identities. Omit stale bas
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-INPUT-RULES |
-| Status | Accepted |
+| Status | Draft |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
 | Mitigates | [RISK-INDIRECT-INPUTS](#01MAN06ZD2595PAT8RAX52RD7Y) |

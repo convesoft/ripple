@@ -211,103 +211,138 @@ fn rules_match_paths_from_the_repository_root() {
 
 // @mara verifies REQ-INPUT-RULES
 #[test]
-fn a_glob_matches_every_path_that_it_describes() {
-    // Each glob, a path that it describes, and one that it does not.
-    let cases = [
-        ("web/?.js", "web/e.js", "web/ee.js"),
-        ("web/?.js", "web/é.js", "web/éé.js"),
-        ("web/?.js", "web/🦀.js", "web/.js"),
-        ("web/?.js", "web/\n.js", "web/e.ts"),
-        ("web?x", "web/x", "web/é"),
-        ("web/[é].js", "web/é.js", "web/è.js"),
-        ("web/[à-ý]*.js", "web/élan.js", "web/elan.js"),
-        ("web/[!a].js", "web/é.js", "web/a.js"),
-        ("web/[]é].js", "web/].js", "web/[.js"),
-        ("web/é.js", "web/é.js", "web/e.js"),
-        (r"web/\?é\\x41.js", r"web/?é\x41.js", "web/eéA.js"),
-        ("web/**/*.js", "web/é.js", "web/é.ts"),
-        ("**/é.js", "a/b/é.js", "a/bé.js"),
-        ("**", "é", ""),
-        ("{web,scripts}/**", "scripts/load.ts", "docs/load.ts"),
-        ("web/{**,x}", "web/a/b.js", "docs/x"),
-        ("{**,x}", "a/b.js", ""),
-        ("web/app{,.min}.js", "web/app.js", "web/app.max.js"),
-        ("web/app{,.min}.js", "web/app.min.js", "web/app"),
-        ("web/{a,{?,cd}/x}.js", "web/é/x.js", "web/cd.js"),
-        ("web/{[,}],b}.js", "web/}.js", "web/[.js"),
-        (r"web/{a\,b,c}.js", "web/a,b.js", "web/a.js"),
-        ("web/.{github,.a}/**", "web/..a/x", "web/github/x"),
-        (r"\!web/*", "!web/x", "web/x"),
+fn a_rule_matches_exactly_what_its_patterns_say() {
+    type Paths = &'static [&'static [u8]];
+    // Each pattern, the changed paths that it matches, and some that it does not.
+    let cases: [(&str, Paths, Paths); 9] = [
+        (
+            "web/app.js",
+            &[b"web/app.js"],
+            &[b"web/app.jsx", b"a/web/app.js"],
+        ),
+        (
+            "web/*.js",
+            &[b"web/a/b.js", b"web/\xff.js", b"web/.js"],
+            &[b"web/a.ts"],
+        ),
+        (
+            "web/**",
+            &[b"web/a/b.js", b"web/\xff.js", b"web"],
+            &[b"webapp.js"],
+        ),
+        ("**/app.js", &[b"app.js", b"a/b/app.js"], &[b"webapp.js"]),
+        ("a/**/b", &[b"a/b", b"a/x/y/b"], &[b"a/xb", b"ab"]),
+        ("**", &[b"web", b"a/b", b"\xff"], &[]),
+        (
+            "web/é.js",
+            &["web/é.js".as_bytes()],
+            &[b"web/e.js", b"web/\xc3.js"],
+        ),
+        // The replacement character is a name of its own, not any invalid byte.
+        (
+            "web/\u{fffd}.js",
+            &["web/\u{fffd}.js".as_bytes()],
+            &[b"web/\xff.js"],
+        ),
+        (
+            "!web/a,b.js",
+            &[b"!web/a,b.js"],
+            &[b"web/a,b.js", b"docs/x"],
+        ),
     ];
     let rules: String = cases
         .iter()
-        .map(|(glob, ..)| {
-            format!("[[workspace.metadata.ripple.rule]]\npaths = ['{glob}']\nfilterset = 'all()'\n")
+        .map(|(pattern, ..)| {
+            format!(
+                "[[workspace.metadata.ripple.rule]]\npaths = ['{pattern}']\nfilterset = 'all()'\n"
+            )
         })
         .collect();
     let dir = repository(&format!(
         "[workspace.metadata.ripple]\nversion = 1\n{rules}"
     ));
     let (configuration, suite) = discover(&dir, &[], &["-E", "test(=page)"]);
-    // A name that is not UTF-8 still has characters for `?` and `*` to match.
-    let bytes = SourcePath::new(OsStr::from_bytes(b"web/\xff.js")).unwrap();
+    let path = |bytes: &[u8]| SourcePath::new(OsStr::from_bytes(bytes)).unwrap();
     let changed: BTreeSet<_> = cases
         .iter()
-        .flat_map(|(_, described, other)| [described, other])
-        .filter_map(SourcePath::new)
-        .chain([bytes.clone()])
+        .flat_map(|(_, matching, others)| matching.iter().chain(*others))
+        .map(|bytes| path(bytes))
         .collect();
     let matches = configuration.matches(&suite, &changed).unwrap();
     assert_eq!(matches.len(), cases.len(), "{matches:?}");
-    for (found, (glob, described, other)) in matches.iter().zip(cases) {
-        let matched = |path: &str| SourcePath::new(path).is_some_and(|p| found.paths.contains(&p));
-        assert!(matched(described), "{glob} misses {described}");
-        assert!(!matched(other), "{glob} matches {other}");
-        if ["web/?.js", "web/[!a].js", "web/**/*.js"].contains(&glob) {
-            assert!(found.paths.contains(&bytes), "{glob}");
+    for (found, (pattern, matching, others)) in matches.iter().zip(cases) {
+        for bytes in matching {
+            assert!(
+                found.paths.contains(&path(bytes)),
+                "{pattern} misses {bytes:?}"
+            );
+        }
+        for bytes in others {
+            assert!(
+                !found.paths.contains(&path(bytes)),
+                "{pattern} matches {bytes:?}"
+            );
         }
     }
 }
 
 // @mara verifies REQ-INPUT-RULES
 #[test]
-fn a_glob_with_a_part_that_matches_no_path_is_an_error() {
+fn a_rejected_pattern_names_the_character_or_component_and_the_correction() {
+    let own_entry = "List each path as its own entry of `paths`, or use `*`";
     let cases = [
-        ("{web/,scripts/}", "Write `web/**`"),
-        ("{./web/**,./scripts/**}", "`./web/**`"),
-        // One alternative that works must not hide another that does not.
-        ("{scripts/**,web/}", "Write `web/**`"),
-        ("{a,{b,../c}}/**", "`../c/**`"),
-        ("{web,docs}{/**,/}", "Write `web/**`"),
-        ("{web/**,!web/old/**}", "cannot exclude"),
-        ("{,web/**}", "relative to"),
-        ("{}", "relative to"),
-        ("web/{/a,b}", "`web//a`"),
-        // Other ways to write the same parts.
-        (r"\./web/**", "relative to"),
-        ("[.]/web/**", "relative to"),
-        ("web/[.][.]/x", "relative to"),
-        ("web/.[.]/x", "relative to"),
-        ("web[/]", "relative to"),
-        ("[/]web/**", "relative to"),
-        (r"web/\/x", "relative to"),
-        ("web/[./]/x", "relative to"),
-        ("/", "relative to"),
-        ("web/**/", "Write `web/**/**`"),
-        // These names cover only ASCII.
-        ("web/[[:alpha:]].js", "covers only ASCII"),
-        ("web/{a,[![:digit:]_]}.js", "covers only ASCII"),
-        ("{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}", "Split it"),
+        ("web/?.js", "cannot contain `?`", own_entry),
+        ("web/[ab].js", "cannot contain `[`", own_entry),
+        ("web/a].js", "cannot contain `]`", own_entry),
+        (
+            "web{**/app.js,/index.html}",
+            "cannot contain `{`",
+            own_entry,
+        ),
+        ("web/a}", "cannot contain `}`", own_entry),
+        (r"web\app.js", r"cannot contain `\`", own_entry),
+        ("", "is empty", "Write a path from the repository root"),
+        ("/", "an empty component", "Remove any `/` at the start"),
+        (
+            "/web/**",
+            "an empty component",
+            "Remove any `/` at the start",
+        ),
+        ("web//a", "an empty component", "write one `/` between"),
+        ("web/", "an empty component", "end a directory with `/**`"),
+        ("./web/**", "the component `.`", "from the repository root"),
+        ("web/./a", "the component `.`", "from the repository root"),
+        (
+            "../web/**",
+            "the component `..`",
+            "from the repository root",
+        ),
+        ("web/..", "the component `..`", "from the repository root"),
+        (
+            "web**",
+            "the component `web**`",
+            "`**` as a whole component",
+        ),
+        (
+            "web/**.js",
+            "the component `**.js`",
+            "`**` as a whole component",
+        ),
+        (
+            "web/***",
+            "the component `***`",
+            "`**` as a whole component",
+        ),
     ];
-    for (glob, expected) in cases {
+    for (pattern, named, correction) in cases {
         let table = format!(
             "[workspace.metadata.ripple]\nversion = 1\n\
-             rule = [{{ paths = ['web/**', '{glob}'], filterset = 'a' }}]\n"
+             rule = [{{ paths = ['web/**', '{pattern}'], filterset = 'a' }}]\n"
         );
         let (field, problem) = problem(read(&["a"], &table, ""));
         assert_eq!(field, "workspace.metadata.ripple.rule[0].paths[1]");
-        assert!(problem.contains(&format!("`{glob}`")), "{problem}");
-        assert!(problem.contains(expected), "{glob}: {problem}");
+        assert!(problem.contains(named), "{pattern}: {problem}");
+        assert!(problem.contains(correction), "{pattern}: {problem}");
     }
 }
 
@@ -418,7 +453,6 @@ fn the_table_belongs_to_the_workspace_or_its_only_crate() {
 #[test]
 fn an_invalid_table_names_the_field_and_the_correction() {
     let rule = |fields: &str| format!("version = 1\nrule = [{{ {fields} }}]");
-    let glob = |glob: &str| rule(&format!("paths = [\"web/**\", '{glob}'], filterset = 'a'"));
     let cases = [
         ("".into(), "version", "Add `version = 1`"),
         // An unsupported version comes before fields that only it knows.
@@ -440,12 +474,12 @@ fn an_invalid_table_names_the_field_and_the_correction() {
         (
             rule("paths = 'a', filterset = 'a'"),
             "rule[0].paths",
-            "Write a list of globs",
+            "Write a list of path patterns",
         ),
         (
             rule("paths = [], filterset = 'a'"),
             "rule[0].paths",
-            "Write a list of globs",
+            "Write a list of path patterns",
         ),
         (
             rule("paths = ['a', 1], filterset = 'a'"),
@@ -458,13 +492,6 @@ fn an_invalid_table_names_the_field_and_the_correction() {
             "rule[0].filterset",
             "Write a nextest filterset",
         ),
-        (glob("web/{a"), "rule[0].paths[1]", "Correct the pattern"),
-        (glob("web/"), "rule[0].paths[1]", "Write `web/**`"),
-        (glob("/web/**"), "rule[0].paths[1]", "relative to"),
-        (glob("./web/**"), "rule[0].paths[1]", "relative to"),
-        (glob("../web/**"), "rule[0].paths[1]", "relative to"),
-        (glob(""), "rule[0].paths[1]", "relative to"),
-        (glob("!web/old/**"), "rule[0].paths[1]", "cannot exclude"),
     ];
     for (table, field, correction) in cases {
         let table = format!("[workspace.metadata.ripple]\n{table}\n");

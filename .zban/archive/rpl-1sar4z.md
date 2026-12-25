@@ -62,3 +62,20 @@ Proof: two new tests in `tests/path_rules.rs` failed before the fix. A unit test
 Ruled out: checking the text of each alternative alone. It misses escapes and classes that stand for `.` or `/`.
 
 Still accepted, since a file could have the name: a directory without `/**`, `web\app.js`, Git-ignored paths, and a name in another Unicode normalization form.
+
+## Smaller pattern syntax
+
+This replaces the glob handling described above. A second review still found accepted globs that matched the wrong paths. Both rounds had assumed that Ripple should support the whole glob language and repair globset. `config/pattern.rs` replaces `config/globs.rs` with a syntax that has two wildcards:
+
+- `*` matches any run of characters, including `/`.
+- `**` is always a whole component and matches any number of components, including none.
+- `?`, `[`, `]`, `{`, `}` and `\` are errors. So are an empty pattern, an empty component, `.` and `..`.
+- Everything else is literal, `!` included. Paths are compared as bytes.
+
+The direct dependencies on globset, regex-automata and regex-syntax are gone. In globset, `web/**` does not match `web` itself, and no option changes that, so Ripple has its own short matcher.
+
+REQ-INPUT-RULES is Draft again. Its text says that `?` matches `/`, which this syntax rejects. The maintainer has not yet approved new text. The PR proposes it.
+
+Proof: `pnpm run checks`. A unit test compares the matcher with an independent reference for every pattern and path of up to five parts from a small alphabet, including a byte that is not UTF-8. Two deliberate faults in `**` made it fail. Mara's two rules parse and match the paths they list.
+
+Ruled out: expanding braces, translating globset's expressions to Unicode, and decoding paths before matching.

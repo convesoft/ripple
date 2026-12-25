@@ -15,9 +15,9 @@ use serde_json::{Map, Value};
 use crate::items::SourcePath;
 use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
 
-mod globs;
+mod pattern;
 
-use globs::Globs;
+use pattern::Pattern;
 
 /// The configuration format that this build reads.
 // @mara implements REQ-FORMAT-VERSIONS
@@ -36,7 +36,7 @@ pub struct PathRule {
     /// The TOML path of the rule, such as `workspace.metadata.ripple.rule[0]`.
     pub field: String,
     pub filterset: String,
-    paths: Globs,
+    paths: Vec<Pattern>,
 }
 
 /// A rule that applies to a set of changes.
@@ -140,7 +140,7 @@ impl Configuration {
         let mut paths = vec![BTreeSet::new(); self.rules.len()];
         for path in changed {
             for (rule, paths) in self.rules.iter().zip(&mut paths) {
-                if rule.paths.is_match(path) {
+                if rule.paths.iter().any(|pattern| pattern.is_match(path)) {
                     paths.insert(path.clone());
                 }
             }
@@ -171,18 +171,18 @@ impl PathRule {
     fn parse(table: Table<'_>) -> Result<Self, ConfigError> {
         table.reject_unknown(&["paths", "filterset"])?;
 
-        let example = "Write a list of globs, such as `paths = [\"packages/**\"]`";
-        let globs = table.required("paths", example)?;
-        let globs = globs.as_array().filter(|globs| !globs.is_empty());
-        let globs =
-            globs.ok_or_else(|| table.invalid("paths", format!("names no globs. {example}")))?;
+        let example = "Write a list of path patterns, such as `paths = [\"packages/**\"]`";
+        let patterns = table.required("paths", example)?;
+        let patterns = patterns
+            .as_array()
+            .filter(|patterns| !patterns.is_empty())
+            .ok_or_else(|| table.invalid("paths", format!("names no paths. {example}")))?;
         let mut paths = Vec::new();
-        for (index, glob) in globs.iter().enumerate() {
-            let glob = globs::parse(glob)
+        for (index, pattern) in patterns.iter().enumerate() {
+            let pattern = Pattern::parse(pattern)
                 .map_err(|problem| table.invalid(&format!("paths[{index}]"), problem))?;
-            paths.extend(glob);
+            paths.push(pattern);
         }
-        let paths = Globs::new(&paths).map_err(|problem| table.invalid("paths", problem))?;
 
         let example = "Write a nextest filterset, such as `filterset = \"binary(host)\"`";
         let filterset = table.required("filterset", example)?;
