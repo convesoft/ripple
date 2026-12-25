@@ -102,7 +102,7 @@ Build Ripple's execution filter from current eligible identities. Omit stale bas
 
 A workspace rule pairs path globs with a nextest filterset. A matching change adds all eligible tests that satisfy the filterset, even when they have no coverage of that path. Rules can select a whole test binary or individual tests by name.
 
-Match each glob against the whole path from the reported root. `*` and `?` also match `/`, so `*.snap` covers every directory. A rename matches through its old or new path. If several rules match, combine their tests.
+Match each pattern against the whole path from the reported root. `*` matches any run of characters, `/` included, so `*.snap` covers every directory. `**` as a whole component matches any number of components. Every other character is literal. Reject `?`, brackets, braces, and backslashes. A rename matches through its old or new path. If several rules match, combine their tests.
 
 Reject a rule that Ripple cannot apply, and name the field and the correction. Pass the filterset to nextest once a changed path matches the rule. A filterset that nextest rejects is an error, since treating it as empty would lose tests.
 

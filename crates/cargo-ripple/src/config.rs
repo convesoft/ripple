@@ -59,6 +59,10 @@ impl Configuration {
         if let Some(manifest) = nextest.option_values("--manifest-path", None).pop() {
             command.arg("--manifest-path").arg(manifest);
         }
+        // A manifest can need these to load, for example to find a registry it names.
+        for setting in nextest.option_values("--config", None) {
+            command.arg("--config").arg(setting);
+        }
         let output = command.output().map_err(ConfigError::Start)?;
         if !output.status.success() {
             return Err(ConfigError::Failed {

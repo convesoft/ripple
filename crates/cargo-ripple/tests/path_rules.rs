@@ -411,6 +411,28 @@ fn read(members: &[&str], tables: &str, member_tables: &str) -> Result<Configura
     Configuration::read(&nextest(dir.path(), &[], &[]))
 }
 
+// @mara verifies ADR-CARGO-METADATA
+#[test]
+fn the_manifest_loads_with_the_cargo_settings_of_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = "[package]\nname = \"single\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                    [dependencies]\nshared = { version = \"1\", registry = \"company\" }\n\
+                    [package.metadata.ripple]\nversion = 1\n\
+                    [[package.metadata.ripple.rule]]\npaths = [\"web/**\"]\nfilterset = \"all()\"\n";
+    write(dir.path(), "Cargo.toml", manifest);
+    write(dir.path(), "src/lib.rs", "");
+
+    let unknown = Configuration::read(&nextest(dir.path(), &[], &[]));
+    assert!(
+        matches!(unknown, Err(ConfigError::Failed { .. })),
+        "{unknown:?}"
+    );
+
+    let index = "registries.company.index='sparse+https://registry.invalid/index/'";
+    let known = Configuration::read(&nextest(dir.path(), &["--config", index], &[])).unwrap();
+    assert_eq!(known.rules.len(), 1);
+}
+
 fn problem(result: Result<Configuration, ConfigError>) -> (String, String) {
     match result {
         Err(ConfigError::Invalid { field, problem, .. }) => (field, problem),
