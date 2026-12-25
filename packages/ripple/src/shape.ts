@@ -4,8 +4,8 @@
 export interface Shape<T> {
   /** Throws a {@link Mismatch} that names the place. */
   verify(value: unknown, at: string): void;
-  /** The accepted strings or numbers, if there are only a few. {@link oneOf} chooses by them. */
-  readonly codes?: readonly unknown[];
+  /** Whether the value is one that this shape stands for. {@link oneOf} chooses by it. */
+  matches?(value: unknown): boolean;
   /** Whether the field can be missing. */
   readonly optional?: boolean;
   /** Never set. It keeps `T` in the type. */
@@ -16,7 +16,7 @@ export type Infer<S> = S extends Shape<infer T> ? T : never;
 
 /** Some fields of an object. The fields of several parts can make up one object. */
 export interface Part<T> {
-  /** Whether every code in the record is one that this part accepts. */
+  /** Whether every field that can tell the parts apart belongs to this part. */
   fits(record: Fields): boolean;
   /** Checks the fields of this part and adds their names to `known`. */
   verify(record: Fields, at: string, known: Set<string>): void;
@@ -64,10 +64,11 @@ export const integer: Shape<number> = {
 };
 
 export function code<const C extends string | number>(...codes: C[]): Shape<C> {
+  const matches = (value: unknown) => codes.some((code) => code === value);
   return {
-    codes,
+    matches,
     verify(value, at) {
-      if (!codes.some((code) => code === value)) {
+      if (!matches(value)) {
         throw new Mismatch(`${at} has the unknown value ${JSON.stringify(value)}`);
       }
     },
@@ -88,7 +89,7 @@ export function optional<T>(shape: Shape<T>): Shape<T> & Optional {
 
 /** A field that the object must not have. */
 export const absent: Shape<never> & Optional = {
-  codes: [],
+  matches: () => false,
   optional: true,
   verify(_, at) {
     throw new Mismatch(`${at} is unexpected`);
@@ -104,8 +105,25 @@ export function list<T>(item: Shape<T>): Shape<T[]> {
   };
 }
 
-/** An object with any keys. */
-export function record<T>(item: Shape<T>): Shape<Record<string, T>> {
+/** A list that must be empty. {@link oneOf} can choose by it. */
+export const none: Shape<[]> = {
+  matches: (value) => Array.isArray(value) && value.length === 0,
+  verify(value, at) {
+    if (!none.matches?.(value)) throw new Mismatch(`${at} is no empty list`);
+  },
+};
+
+export function nonEmpty<T>(item: Shape<T>): Shape<[T, ...T[]]> {
+  return {
+    verify(value, at) {
+      list(item).verify(value, at);
+      if (none.matches?.(value)) throw new Mismatch(`${at} is empty`);
+    },
+  };
+}
+
+/** An object with any keys, so each one can be missing. */
+export function record<T>(item: Shape<T>): Shape<Partial<Record<string, T>>> {
   return {
     verify(value, at) {
       if (!isRecord(value)) throw new Mismatch(`${at} is no object`);
@@ -118,8 +136,8 @@ export function fields<S extends Shapes>(shapes: S): Part<FieldsOf<S>> {
   const entries = Object.entries(shapes);
   return {
     fits: (value) =>
-      entries.every(([name, { codes, optional }]) =>
-        name in value ? (codes?.includes(value[name]) ?? true) : optional || !codes,
+      entries.every(([name, shape]) =>
+        name in value ? (shape.matches?.(value[name]) ?? true) : shape.optional || !shape.matches,
       ),
     verify(value, at, known) {
       for (const [name, shape] of entries) {
@@ -131,7 +149,7 @@ export function fields<S extends Shapes>(shapes: S): Part<FieldsOf<S>> {
   };
 }
 
-/** The fields of the one part whose codes the object has. */
+/** The fields of the first part that fits the object. */
 export function oneOf<const P extends readonly Part<unknown>[]>(
   ...parts: P
 ): Part<PartOf<P[number]>> {
@@ -139,7 +157,7 @@ export function oneOf<const P extends readonly Part<unknown>[]>(
     fits: (value) => parts.some((part) => part.fits(value)),
     verify(value, at, known) {
       const part = parts.find((part) => part.fits(value));
-      if (!part) throw new Mismatch(`${at} has an unknown code or an unknown combination of codes`);
+      if (!part) throw new Mismatch(`${at} has an unknown code or an unknown combination of fields`);
       part.verify(value, at, known);
     },
   };

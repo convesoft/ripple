@@ -5,7 +5,16 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -15,6 +24,8 @@ import {
   appears,
   type Consumer,
   installPacked,
+  native,
+  pack,
   remove,
   type Ripple,
   scratchDirectory,
@@ -51,10 +62,10 @@ function script(text: string): Ripple {
   return installed.withScript(mkdtempSync(path.join(scratch, "script-")), text).load();
 }
 
-/** What the package makes of this output and exit status. */
+/** What the package makes of this output and exit status. An object is printed as JSON. */
 async function answer(command: string, output: unknown, status: number): Promise<Result<unknown>> {
-  const text = typeof output === "string" ? output : JSON.stringify(output);
-  write(scratch, { output: text });
+  const isRaw = typeof output === "string" || output instanceof Uint8Array;
+  writeFileSync(path.join(scratch, "output"), isRaw ? output : JSON.stringify(output));
   const env = { ...process.env, OUT: path.join(scratch, "output"), STATUS: String(status) };
   switch (command) {
     case "capabilities":
@@ -132,6 +143,60 @@ test("rejects a report with an unknown field, a missing field, or an unknown cod
 });
 
 // @mara verifies ADR-NODE-API
+test("rejects fields that Ripple never reports together", async () => {
+  const test = { package: "app", binary: "app::api", test: "reads" };
+  const reason = { input: "path-base", baseline: "", current: "app", explanation: "moved" };
+  const find = (name: string, matches: (report: Json) => boolean): Sample => {
+    const found = samples.find(({ report }) => report.report === name && matches(report));
+    assert(found, `no sample of ${name}`);
+    return found;
+  };
+  const isEmpty = (value: unknown) => Array.isArray(value) && value.length === 0;
+  const unselected = ({ outcome, changes, selection }: Json) =>
+    outcome === "error" && changes !== undefined && selection === undefined;
+  const ran = (outcome: string) => (report: Json) =>
+    report.outcome === outcome && report.selection === "tests";
+  const refreshed = (outcome: string) => (report: Json) =>
+    report.outcome === outcome && !isEmpty(report.fallback_paths) && isEmpty(report.reasons);
+  const cases: [Sample, Json][] = [
+    // Ripple has the identity of a baseline before it compares the inputs.
+    [find("select", unselected), { identity: undefined }],
+    [find("run", unselected), { identity: undefined }],
+    // A failed test decides the outcome.
+    [find("run", ran("success")), { failed: [test] }],
+    [find("run", ran("success")), { missing: [test] }],
+    [find("run", ran("error")), { failed: [test] }],
+    [find("run", ran("tests-failed")), { failed: [] }],
+    [find("run", unselected), { executed: 1 }],
+    [find("collect", refreshed("success")), { reasons: [reason] }],
+    [find("collect", refreshed("refused")), { reasons: [reason] }],
+  ];
+  for (const [{ report, exit_status }, change] of cases) {
+    const result = await answer(report.report, { ...report, ...change }, exit_status);
+    const place = `${report.report} ${report.outcome} ${JSON.stringify(change)}`;
+    assert.equal(code(result), "malformed-report", place);
+  }
+});
+
+// @mara verifies ADR-NODE-API
+test("rejects a report with a byte that is not UTF-8", async () => {
+  const isError = ({ report }: Sample) => report.outcome === "error";
+  for (const name of ["status", "run"]) {
+    const { report, exit_status } = samples.find(
+      (sample) => sample.report.report === name && isError(sample),
+    )!;
+    const failure = { ...(report.failure as Json), reason: "cannot read a?b" };
+    const text = JSON.stringify({ ...report, failure });
+    const bytes = Buffer.from(text);
+    bytes[bytes.indexOf("a?b") + 1] = 0xff;
+    assert.equal(code(await answer(name, bytes, exit_status)), "no-report");
+    // Ripple writes the replacement character itself for such a path.
+    const replaced = await answer(name, text.replace("a?b", "a\ufffdb"), exit_status);
+    assert.equal(replaced.kind, "report");
+  }
+});
+
+// @mara verifies ADR-NODE-API
 // @mara verifies REQ-FORMAT-VERSIONS
 test("reports another version before it reads the data", async () => {
   for (const name of ["capabilities", "status", "select", "run", "collect", "usage"]) {
@@ -187,6 +252,45 @@ test("names the package that a platform lacks", async () => {
 });
 
 // @mara verifies ADR-NODE-API
+test("runs only the executable of its own release", () => {
+  const { version } = installed.manifest("ripple");
+  const outer = installed.withoutExecutable(mkdtempSync(path.join(scratch, "outer-")));
+  // Without an executable of its own, Node finds the one in the directory above.
+  const inner = installed.withoutExecutable(path.join(outer.directory, "inner")).load();
+  const started = path.join(scratch, "started");
+  outer.addScript(`echo started > '${started}'`, "9.9.9");
+  const result = inner.statusSync();
+  assert.equal(code(result), "mismatched-executable");
+  assert(result.kind === "process-error" && result.error.code === "mismatched-executable");
+  assert.deepEqual([result.error.version, result.error.expected], ["9.9.9", version]);
+  assert(!existsSync(started), "the executable of another release ran");
+
+  outer.addScript(`echo started > '${started}'`, String(version));
+  assert.equal(code(inner.statusSync()), "no-report");
+  assert(existsSync(started));
+});
+
+// @mara verifies ADR-NODE-API
+test("packs only a regular file and makes it executable", () => {
+  const out = path.join(scratch, "platform");
+  const binary = path.join(scratch, "binary");
+  // Any program for this machine will do.
+  copyFileSync("/bin/sh", binary);
+  chmodSync(binary, 0o644);
+  const link = path.join(scratch, "link");
+  symlinkSync(binary, link);
+  assert.throws(() => pack(native, out, link), /is no regular file/);
+  assert.throws(() => pack(native, out, scratch), /is no regular file/);
+  assert(!existsSync(out));
+
+  const tarball = pack(native, out, binary);
+  execFileSync("tar", ["-xf", tarball, "-C", out]);
+  const packed = path.join(out, "package/bin/cargo-ripple");
+  assert.equal(statSync(packed).mode & 0o777, 0o755);
+  assert(readFileSync(packed).equals(readFileSync(binary)));
+});
+
+// @mara verifies ADR-NODE-API
 test("reads a large report while the tools print a lot", async () => {
   const missing = samples.find(({ report }) => report.state === "missing")!.report;
   const baseline = "a".repeat(3_000_000);
@@ -224,7 +328,8 @@ test("lets Ripple finish its report after an abort", async () => {
     REPORT: path.join(scratch, "report"),
     READY: path.join(scratch, "ready"),
   };
-  const wait = 'echo ready > "$READY"; while :; do sleep 0.05; done';
+  // It ends by itself, so a lost abort fails this test and does not block it.
+  const wait = 'echo ready > "$READY"; for i in $(seq 200); do sleep 0.05; done';
   const polite = script(`trap 'cat "$REPORT"; exit 1' TERM; ${wait}`);
   for (const [ripple, expected] of [
     [polite, "report"],
@@ -232,6 +337,8 @@ test("lets Ripple finish its report after an abort", async () => {
   ] as const) {
     remove(env.READY);
     const controller = new AbortController();
+    // Another user of the signal must not keep the abort from Ripple.
+    controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
     const collecting = ripple.collect({ env, mode: "full", signal: controller.signal });
     await appears(env.READY);
     controller.abort();
@@ -239,13 +346,18 @@ test("lets Ripple finish its report after an abort", async () => {
     assert.equal(result.kind, expected);
     if (result.kind === "process-error") assert.equal(result.error.code, "cancelled");
   }
+
+  remove(env.READY);
+  const late = await script(wait).collect({ env, mode: "full", signal: AbortSignal.abort() });
+  assert.equal(code(late), "cancelled");
+  assert(!existsSync(env.READY), "Ripple started after the abort");
 });
 
 // @mara verifies ADR-NODE-API
 test("has types that a caller can narrow without the types of Node", () => {
   write(installed.directory, {
     "caller.ts": `\
-import { type ProcessError, run, selectSync, statusSync } from "@convesoft/ripple";
+import { capabilitiesSync, type ProcessError, run, selectSync, statusSync } from "@convesoft/ripple";
 
 export function names(): string[] {
   const result = selectSync({ nextestArgs: ["--release"] });
@@ -272,6 +384,15 @@ export function problem(): number | string | undefined {
   const { report } = result;
   if (report.state === undefined) return report.failure.reason;
   return report.problem === "other-format" ? report.format : report.problem;
+}
+
+export function version(): number {
+  const result = capabilitiesSync();
+  if (result.kind !== "report" || result.report.outcome !== "success") return 0;
+  const { reports } = result.report.formats;
+  // @ts-expect-error An older or newer Ripple can lack the report.
+  const version: number = reports.select;
+  return reports.select ?? version;
 }
 
 export async function failed(signal: AbortSignal): Promise<number | ProcessError> {

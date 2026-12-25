@@ -22,6 +22,12 @@ export type ProcessError = { readonly message: string } & (
         | "cancelled"
         | "malformed-report";
     }
+  | {
+      readonly code: "mismatched-executable";
+      /** The version of the package that was found. */
+      readonly version: string;
+      readonly expected: string;
+    }
   | { readonly code: "terminated"; readonly signal: string }
   | { readonly code: "no-report" | "status-mismatch"; readonly exitStatus: number }
   | {
@@ -42,7 +48,7 @@ export type Result<R> =
 
 /** How the process ended. */
 export interface End {
-  readonly stdout: string;
+  readonly stdout: Uint8Array;
   /** `null` after a signal. */
   readonly status: number | null;
   readonly signal: string | null;
@@ -94,9 +100,12 @@ export function judge<C extends Command>(command: C, end: End): Result<Reports[C
   return { kind: "report", report };
 }
 
-function json(text: string): unknown {
+/** Without `fatal`, an invalid byte would become a character of a report that looks valid. */
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function json(bytes: Uint8Array): unknown {
   try {
-    return JSON.parse(text);
+    return JSON.parse(utf8.decode(bytes));
   } catch {
     return undefined;
   }

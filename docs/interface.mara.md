@@ -498,15 +498,16 @@ A result has one of two kinds.
 | --- | --- |
 | `unsupported-platform` | No package exists for this operating system and architecture. |
 | `missing-executable` | The package for this platform is not installed. A system without glibc gives this error too. |
+| `mismatched-executable` | The package for this platform has another version than `@convesoft/ripple` declares. The error holds both, as `version` and `expected`. |
 | `not-started` | The operating system could not start the executable, for example in a directory that does not exist. |
 | `cancelled` | The caller cancelled the call before Ripple could report. |
 | `terminated` | A signal ended Ripple. |
-| `no-report` | Standard output does not hold one JSON report. |
+| `no-report` | Standard output does not hold one JSON report in valid UTF-8. |
 | `unsupported-version` | The report has a version that this package does not read. |
-| `malformed-report` | The report has another name than expected, or a field is missing, unknown, or has an unknown code. |
+| `malformed-report` | The report has another name than expected, a field is missing or unknown or has an unknown code, or the fields are a combination that Ripple never reports. |
 | `status-mismatch` | The exit status does not belong to the outcome in the report. |
 
-The package checks the name and the version of a report first, then every field. An unknown field is an error, because the version covers every field and both parts come from one release. The TypeScript types derive from the same description that checks the fields. A test in the crate writes a sample of every variant and code of every report, and the package must accept each one.
+The package checks the name and the version of a report first, then every field. An unknown field is an error, because the version covers every field and both parts come from one release. It also rejects fields that Ripple never reports together, such as `changes` without `identity`, a failed test in an `error` of `run`, or both reasons for a full suite in `collect`. A report with a byte that is not UTF-8 is an error too. Ripple itself writes the replacement character for such a path, so its reports stay valid. The TypeScript types derive from the same description that checks the fields. A test in the crate builds a sample of every variant and code of every report, and the package must accept each one.
 
 | Option | Functions | Content |
 | --- | --- | --- |
@@ -517,9 +518,9 @@ The package checks the name and the version of a report first, then every field.
 | `output` | All but `capabilitiesSync` | Where the output of the tools goes: `inherit`, which is the default, or `ignore`. `run` and `collect` also accept a function that receives each chunk of bytes. |
 | `signal` | `run` and `collect` | An `AbortSignal`. |
 
-An abort sends SIGTERM to Ripple, which stops the tools and reports an `error`, as [ADR-INTERRUPTION](collection.mara.md#01MAPJPR6FYP7797QTKGQPR4YT) says. If Ripple has already finished, the caller gets that report. The promise settles only after Ripple has ended. A process that a tool left behind can delay it by one second at most. After a process error from `collect`, `statusSync` tells which baseline is there.
+An abort sends SIGTERM to Ripple, which stops the tools and reports an `error`, as [ADR-INTERRUPTION](collection.mara.md#01MAPJPR6FYP7797QTKGQPR4YT) says. The abort reaches Ripple even if another listener of the signal stops the event. A call whose signal is already aborted starts nothing. If Ripple has already finished, the caller gets that report. The promise settles only after Ripple has ended. A process that a tool left behind can delay it by one second at most. After a process error from `collect`, `statusSync` tells which baseline is there.
 
-`@convesoft/ripple-linux-x64-gnu` and `@convesoft/ripple-linux-arm64-gnu` hold the executable for glibc. They are optional dependencies of `@convesoft/ripple` with its exact version, so a package manager installs only the one that fits. The packaging script takes the version from Cargo and refuses an executable for another architecture. The package is an ES module for Node 22.12 or newer, where CommonJS callers such as nx-rust can load it with `require`.
+`@convesoft/ripple-linux-x64-gnu` and `@convesoft/ripple-linux-arm64-gnu` hold the executable for glibc. They are optional dependencies of `@convesoft/ripple` with its exact version, so a package manager installs only the one that fits. Without it, Node can find another release in a directory above, so each call compares the version of the package that it found with the declared one and runs no other. The packaging script takes the version from Cargo. It refuses an executable for another architecture and anything but a regular file, sets the executable mode, and checks what npm packed. The package is an ES module for Node 22.12 or newer, where CommonJS callers such as nx-rust can load it with `require`.
 
 Rejected alternatives:
 

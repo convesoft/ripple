@@ -2,11 +2,12 @@
 //! must accept each one, so its types cannot miss a change here.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
-use super::{Content, Failure, FailureCode, PreviousBaseline, Report, Usage};
+use super::{Content, Failure, FailureCode, Outcome, PreviousBaseline, Report, Usage};
 use crate::PackageName;
 use crate::baseline::{Differences, Gap, InputName, Mismatch, Relation, Value};
 use crate::build::ArtifactId;
@@ -37,6 +38,17 @@ macro_rules! every {
     ($type:ident: $($variant:ident),+ $(,)?) => {
         every!($type { $($type::$variant => $type::$variant),+ })
     };
+}
+
+fn outcomes() -> Vec<Outcome> {
+    let codes = every!(
+        FailureCode: InvalidRequest, Error, Refused, TestsFailed, NoSafeSelection
+    );
+    every!(Outcome {
+        Outcome::Success => vec![Outcome::Success],
+        Outcome::Failed(_) => codes.into_iter().map(Outcome::Failed).collect(),
+    })
+    .concat()
 }
 
 fn text(name: &str) -> String {
@@ -271,6 +283,70 @@ fn failure(code: FailureCode) -> Failure {
     }
 }
 
+/// Why a refresh ran the full suite. At most one list holds something.
+fn fallbacks() -> [Fallback; 3] {
+    let paths = Fallback {
+        paths: vec![text("shared.txt")],
+        ..Fallback::default()
+    };
+    let reasons = Fallback {
+        reasons: reasons().as_slice().to_vec(),
+        ..Fallback::default()
+    };
+    [Fallback::default(), paths, reasons]
+}
+
+fn stored(evidence: Evidence) -> Box<Stored> {
+    Box::new(Stored {
+        tests: 3,
+        ran: 1,
+        retained: 2,
+        removed: vec![test_name()],
+        losses: vec![Loss {
+            test: test_name(),
+            attempt: 1,
+            reason: text("the reason"),
+        }],
+        evidence,
+    })
+}
+
+fn stopped() -> Vec<Stopped> {
+    let paths = || vec![text("shared.txt")];
+    let names = || vec![test_name()];
+    every!(Stopped {
+        Stopped::Interrupted => Stopped::Interrupted,
+        Stopped::InvalidWorkspace => Stopped::InvalidWorkspace,
+        Stopped::UnreadableCheckout => Stopped::UnreadableCheckout,
+        Stopped::SetupFailed => Stopped::SetupFailed,
+        Stopped::UnknownInputs => Stopped::UnknownInputs,
+        Stopped::BuildFailed => Stopped::BuildFailed,
+        Stopped::DiscoveryFailed => Stopped::DiscoveryFailed,
+        Stopped::RunFailed => Stopped::RunFailed,
+        Stopped::StorageFailed => Stopped::StorageFailed,
+        Stopped::DirtyCheckout { .. } => Stopped::DirtyCheckout { paths: paths() },
+        Stopped::ConflictingReport => Stopped::ConflictingReport,
+        Stopped::NoTests => Stopped::NoTests,
+        Stopped::ChangedInputs { .. } => Stopped::ChangedInputs {
+            paths: paths(),
+            inputs: vec![text("revision")],
+        },
+        Stopped::MissingResults { .. } => Stopped::MissingResults {
+            missing: names(),
+            unexpected: names(),
+            unaccounted: names(),
+        },
+        Stopped::NoUsableCoverage => Stopped::NoUsableCoverage,
+        Stopped::ReplacedBaseline => Stopped::ReplacedBaseline,
+        Stopped::UnreadableBaseline => Stopped::UnreadableBaseline,
+        Stopped::MissingBaseline => Stopped::MissingBaseline,
+        Stopped::HiddenTests { .. } => Stopped::HiddenTests { hidden: names() },
+        Stopped::TestsFailed { .. } => Stopped::TestsFailed { failed: names() },
+    })
+}
+
+/// Each function adds what its report can say with one outcome. A new [`FailureCode`] does not
+/// compile until each of them has decided about it.
 #[derive(Default)]
 struct Samples(Vec<Json>);
 
@@ -290,172 +366,206 @@ impl Samples {
         self.add(&Report::failed(failure(code), content));
     }
 
-    fn capabilities(&mut self) {
-        self.success(Capabilities {
-            release: "0.0.0",
-            build: format!("sha256:{}", "c".repeat(64)),
-            operations: &["status"],
-            features: &["child-coverage"],
-            formats: Formats {
-                configuration: 1,
-                database: 1,
-                exit_status: 1,
-                reports: BTreeMap::from([("status", 1)]),
-            },
-        });
-        self.failed::<Capabilities>(FailureCode::Error, None);
+    fn capabilities(&mut self, outcome: Outcome) {
+        use FailureCode::{Error, InvalidRequest, NoSafeSelection, Refused, TestsFailed};
+        match outcome {
+            Outcome::Success => self.success(Capabilities {
+                release: "0.0.0",
+                build: format!("sha256:{}", "c".repeat(64)),
+                operations: &["status"],
+                features: &["child-coverage"],
+                formats: Formats {
+                    configuration: 1,
+                    database: 1,
+                    exit_status: 1,
+                    reports: BTreeMap::from([("status", 1)]),
+                },
+            }),
+            Outcome::Failed(Error) => self.failed::<Capabilities>(Error, None),
+            Outcome::Failed(InvalidRequest | Refused | TestsFailed | NoSafeSelection) => {}
+        }
     }
 
-    fn status(&mut self) {
+    fn status(&mut self, outcome: Outcome) {
+        use FailureCode::{Error, InvalidRequest, NoSafeSelection, Refused, TestsFailed};
         let status = |state| Status {
             baseline: text("/ws/target/ripple/baseline.sqlite"),
             state,
         };
-        let states = every!(State {
-            State::Missing => State::Missing,
-            State::Usable(_) => State::Usable(Box::new(evidence())),
-            State::Incompatible { .. } => State::Incompatible {
-                reasons: reasons(),
-                evidence: Box::new(evidence()),
-            },
-            // Each problem follows below.
-            State::Unreadable(_) => State::Usable(Box::new(bare_evidence())),
-        });
-        for state in states {
-            self.success(status(state));
-        }
-        let problems = every!(Problem {
-            Problem::Inaccessible => Problem::Inaccessible,
-            Problem::NotABaseline => Problem::NotABaseline,
-            Problem::OtherFormat { .. } => Problem::OtherFormat { format: 2 },
-            Problem::Damaged => Problem::Damaged,
-            Problem::Unsettled => Problem::Unsettled,
-        });
-        for problem in problems {
-            self.failed(FailureCode::Error, Some(status(State::Unreadable(problem))));
-        }
-        let previous = every!(PreviousBaseline: Intact, Absent, Unverified);
-        for previous_baseline in previous {
-            let failure = Failure {
-                previous_baseline,
-                ..failure(FailureCode::Error)
-            };
-            self.add(&Report::<Status>::failed(failure, None));
-        }
-    }
-
-    fn select(&mut self) {
-        for selected in selections() {
-            match selected.selection {
-                Some(Selection::Tests { .. }) => self.success(selected),
-                _ => self.failed(FailureCode::NoSafeSelection, Some(selected)),
+        match outcome {
+            Outcome::Success => {
+                let states = every!(State {
+                    State::Missing => State::Missing,
+                    State::Usable(_) => State::Usable(Box::new(evidence())),
+                    State::Incompatible { .. } => State::Incompatible {
+                        reasons: reasons(),
+                        evidence: Box::new(evidence()),
+                    },
+                    // Each problem is an error.
+                    State::Unreadable(_) => State::Usable(Box::new(bare_evidence())),
+                });
+                for state in states {
+                    self.success(status(state));
+                }
             }
-        }
-        for selected in unselected() {
-            self.failed(FailureCode::Error, Some(selected));
-        }
-        self.failed::<Selected>(FailureCode::Error, None);
-    }
-
-    fn run(&mut self) {
-        let ran = |selected| Ran {
-            selected,
-            results: Results {
-                executed: 3,
-                failed: vec![test_name()],
-                missing: vec![test_name()],
-                unexpected: vec![test_name()],
-            },
-        };
-        for selected in selections() {
-            let results = Results::default();
-            self.success(Ran { selected, results });
-        }
-        for code in [FailureCode::TestsFailed, FailureCode::Error] {
-            for selected in selections() {
-                self.failed(code, Some(ran(selected)));
+            Outcome::Failed(Error) => {
+                let problems = every!(Problem {
+                    Problem::Inaccessible => Problem::Inaccessible,
+                    Problem::NotABaseline => Problem::NotABaseline,
+                    Problem::OtherFormat { .. } => Problem::OtherFormat { format: 2 },
+                    Problem::Damaged => Problem::Damaged,
+                    Problem::Unsettled => Problem::Unsettled,
+                });
+                for problem in problems {
+                    self.failed(Error, Some(status(State::Unreadable(problem))));
+                }
+                let previous = every!(PreviousBaseline: Intact, Absent, Unverified);
+                for previous_baseline in previous {
+                    let failure = Failure {
+                        previous_baseline,
+                        ..failure(Error)
+                    };
+                    self.add(&Report::<Status>::failed(failure, None));
+                }
             }
+            Outcome::Failed(InvalidRequest | Refused | TestsFailed | NoSafeSelection) => {}
         }
-        for selected in unselected() {
-            let results = Results::default();
-            self.failed(FailureCode::Error, Some(Ran { selected, results }));
-        }
-        self.failed::<Ran>(FailureCode::Error, None);
     }
 
-    fn collect(&mut self) {
-        let collected = |fallback, result| Collected {
-            baseline: text("/ws/target/ripple/baseline.sqlite"),
-            fallback,
-            result,
-        };
-        let paths = || vec![text("shared.txt")];
-        let fallback = || Fallback {
-            paths: paths(),
-            reasons: reasons().as_slice().to_vec(),
-        };
-        let stored = |evidence| {
-            Box::new(Stored {
-                tests: 3,
-                ran: 1,
-                retained: 2,
-                removed: vec![test_name()],
-                losses: vec![Loss {
-                    test: test_name(),
-                    attempt: 1,
-                    reason: text("the reason"),
-                }],
-                evidence,
-            })
-        };
-        let results = every!(CollectionResult {
-            CollectionResult::NewCoverage(_) => CollectionResult::NewCoverage(stored(evidence())),
-            CollectionResult::UnchangedCoverage(_) => {
-                CollectionResult::UnchangedCoverage(stored(bare_evidence()))
-            },
-            // Each cause follows below.
-            CollectionResult::NotStored(_) => CollectionResult::NewCoverage(stored(evidence())),
-        });
-        for result in results {
-            self.success(collected(fallback(), result));
+    fn select(&mut self, outcome: Outcome) {
+        use FailureCode::{Error, InvalidRequest, NoSafeSelection, Refused, TestsFailed};
+        let is_safe =
+            |selected: &Selected| matches!(selected.selection, Some(Selection::Tests { .. }));
+        match outcome {
+            Outcome::Success => {
+                for selected in selections().into_iter().filter(is_safe) {
+                    self.success(selected);
+                }
+            }
+            Outcome::Failed(NoSafeSelection) => {
+                for selected in selections().into_iter().filter(|found| !is_safe(found)) {
+                    self.failed(NoSafeSelection, Some(selected));
+                }
+            }
+            Outcome::Failed(Error) => {
+                for selected in unselected() {
+                    self.failed(Error, Some(selected));
+                }
+                self.failed::<Selected>(Error, None);
+            }
+            Outcome::Failed(InvalidRequest | Refused | TestsFailed) => {}
         }
+    }
+
+    fn run(&mut self, outcome: Outcome) {
+        use FailureCode::{Error, InvalidRequest, NoSafeSelection, Refused, TestsFailed};
         let names = || vec![test_name()];
-        let causes = every!(Stopped {
-            Stopped::Interrupted => Stopped::Interrupted,
-            Stopped::InvalidWorkspace => Stopped::InvalidWorkspace,
-            Stopped::UnreadableCheckout => Stopped::UnreadableCheckout,
-            Stopped::SetupFailed => Stopped::SetupFailed,
-            Stopped::UnknownInputs => Stopped::UnknownInputs,
-            Stopped::BuildFailed => Stopped::BuildFailed,
-            Stopped::DiscoveryFailed => Stopped::DiscoveryFailed,
-            Stopped::RunFailed => Stopped::RunFailed,
-            Stopped::StorageFailed => Stopped::StorageFailed,
-            Stopped::DirtyCheckout { .. } => Stopped::DirtyCheckout { paths: paths() },
-            Stopped::ConflictingReport => Stopped::ConflictingReport,
-            Stopped::NoTests => Stopped::NoTests,
-            Stopped::ChangedInputs { .. } => Stopped::ChangedInputs {
-                paths: paths(),
-                inputs: vec![text("revision")],
-            },
-            Stopped::MissingResults { .. } => Stopped::MissingResults {
-                missing: names(),
-                unexpected: names(),
-                unaccounted: names(),
-            },
-            Stopped::NoUsableCoverage => Stopped::NoUsableCoverage,
-            Stopped::ReplacedBaseline => Stopped::ReplacedBaseline,
-            Stopped::UnreadableBaseline => Stopped::UnreadableBaseline,
-            Stopped::MissingBaseline => Stopped::MissingBaseline,
-            Stopped::HiddenTests { .. } => Stopped::HiddenTests { hidden: names() },
-            Stopped::TestsFailed { .. } => Stopped::TestsFailed { failed: names() },
-        });
-        for cause in causes {
-            let (_, code) = cause.contract();
-            let result = CollectionResult::NotStored(cause);
-            self.failed(code, Some(collected(fallback(), result)));
+        match outcome {
+            Outcome::Success => {
+                for selected in selections() {
+                    let results = Results {
+                        executed: 3,
+                        ..Results::default()
+                    };
+                    self.success(Ran { selected, results });
+                }
+            }
+            Outcome::Failed(TestsFailed) => {
+                for selected in selections() {
+                    let results = Results {
+                        executed: 3,
+                        failed: names(),
+                        missing: names(),
+                        unexpected: names(),
+                    };
+                    self.failed(TestsFailed, Some(Ran { selected, results }));
+                }
+            }
+            Outcome::Failed(Error) => {
+                for selected in selections() {
+                    // With a failed test, the outcome would be `tests-failed`.
+                    let results = Results {
+                        executed: 3,
+                        failed: Vec::new(),
+                        missing: names(),
+                        unexpected: names(),
+                    };
+                    self.failed(Error, Some(Ran { selected, results }));
+                }
+                for selected in unselected() {
+                    let results = Results::default();
+                    self.failed(Error, Some(Ran { selected, results }));
+                }
+                self.failed::<Ran>(Error, None);
+            }
+            Outcome::Failed(InvalidRequest | Refused | NoSafeSelection) => {}
         }
-        self.failed::<Collected>(FailureCode::Error, None);
     }
+
+    fn collect(&mut self, outcome: Outcome) {
+        for fallback in fallbacks() {
+            let collected = |result| Collected {
+                baseline: text("/ws/target/ripple/baseline.sqlite"),
+                fallback: fallback.clone(),
+                result,
+            };
+            match outcome {
+                Outcome::Success => {
+                    let results = every!(CollectionResult {
+                        CollectionResult::NewCoverage(_) => {
+                            CollectionResult::NewCoverage(stored(evidence()))
+                        },
+                        CollectionResult::UnchangedCoverage(_) => {
+                            CollectionResult::UnchangedCoverage(stored(bare_evidence()))
+                        },
+                        // Each cause is a failure.
+                        CollectionResult::NotStored(_) => {
+                            CollectionResult::NewCoverage(stored(bare_evidence()))
+                        },
+                    });
+                    for result in results {
+                        self.success(collected(result));
+                    }
+                }
+                Outcome::Failed(code) => {
+                    let causes = stopped().into_iter();
+                    for cause in causes.filter(|cause| cause.contract().1 == code) {
+                        self.failed(code, Some(collected(CollectionResult::NotStored(cause))));
+                    }
+                }
+            }
+        }
+        if outcome == Outcome::Failed(FailureCode::Error) {
+            self.failed::<Collected>(FailureCode::Error, None);
+        }
+    }
+
+    fn usage(&mut self, outcome: Outcome) {
+        let usage = Usage::invalid(text("the reason"), text("The recovery."));
+        if usage.outcome() == outcome {
+            self.add(&usage);
+        }
+    }
+}
+
+/// Whether `file` holds `current`. Only the value `1` of `RIPPLE_WRITE_SAMPLES` replaces the file.
+fn is_current(file: &Path, current: &str, write: Option<&OsStr>) -> bool {
+    if write.is_some_and(|value| value == "1") {
+        std::fs::write(file, current).unwrap();
+    }
+    std::fs::read_to_string(file).is_ok_and(|stored| stored == current)
+}
+
+#[test]
+fn only_an_explicit_request_replaces_the_samples() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("reports.json");
+    std::fs::write(&file, "stale").unwrap();
+    for value in [None, Some(""), Some("0"), Some("true")] {
+        assert!(!is_current(&file, "current", value.map(OsStr::new)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "stale");
+    }
+    assert!(is_current(&file, "current", Some(OsStr::new("1"))));
 }
 
 /// `RIPPLE_WRITE_SAMPLES=1` writes the file.
@@ -463,21 +573,23 @@ impl Samples {
 #[test]
 fn the_samples_for_other_languages_are_current() {
     let mut samples = Samples::default();
-    samples.capabilities();
-    samples.status();
-    samples.select();
-    samples.run();
-    samples.collect();
-    samples.add(&Usage::invalid(text("the reason"), text("The recovery.")));
+    for outcome in outcomes() {
+        let before = samples.0.len();
+        samples.capabilities(outcome);
+        samples.status(outcome);
+        samples.select(outcome);
+        samples.run(outcome);
+        samples.collect(outcome);
+        samples.usage(outcome);
+        assert!(samples.0.len() > before, "no report has {outcome:?}");
+    }
 
     // One line for each report keeps a difference readable.
     let lines: Vec<_> = samples.0.iter().map(Json::to_string).collect();
     let current = format!("[\n{}\n]\n", lines.join(",\n"));
-    if std::env::var_os("RIPPLE_WRITE_SAMPLES").is_some() {
-        std::fs::write(REPORTS, &current).unwrap();
-    }
+    let write = std::env::var_os("RIPPLE_WRITE_SAMPLES");
     assert!(
-        std::fs::read_to_string(REPORTS).is_ok_and(|stored| stored == current),
+        is_current(Path::new(REPORTS), &current, write.as_deref()),
         "A report changed. If its fields or codes changed, change its version as well. Run this \
          test with RIPPLE_WRITE_SAMPLES=1, then update packages/ripple/src/reports.ts."
     );

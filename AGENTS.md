@@ -21,7 +21,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 | Name | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
 | `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
-| `test` | `pnpm run test`. The Node tests also need Git, npm, and `strip`. | 3 min, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
+| `test` | `pnpm run test`. The Node tests also need Git, npm, `strip`, and `tar`. | 3 min, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
 | `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 1 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
 

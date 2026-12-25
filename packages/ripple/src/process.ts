@@ -1,8 +1,8 @@
 /** Starts the executable and waits for it to end. */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
-import { text } from "node:stream/consumers";
+import { addAbortListener, once } from "node:events";
+import { buffer } from "node:stream/consumers";
 import { setTimeout } from "node:timers/promises";
 
 import { findExecutable } from "./executable.js";
@@ -32,7 +32,6 @@ export function inspect<C extends Command>(
     const ended = spawnSync(executable.path, [command, "--json", ...args], {
       cwd,
       env,
-      encoding: "utf8",
       // The default would end Ripple at a report of 1 MiB.
       maxBuffer: Number.POSITIVE_INFINITY,
       stdio: ["ignore", "pipe", output],
@@ -58,17 +57,19 @@ export async function execute<C extends Command>(
   if (signal?.aborted) return CANCELLED;
   const cancel = () => child.kill("SIGTERM");
   let child: ChildProcess;
+  let listener: Disposable | undefined;
   try {
     child = spawn(executable.path, [command, "--json", ...args], {
       cwd,
       env,
       stdio: ["ignore", "pipe", typeof output === "function" ? "pipe" : output],
     });
-    signal?.addEventListener("abort", cancel);
+    // Another listener of the signal can stop its event. This one still gets it.
+    listener = signal && addAbortListener(signal, cancel);
     if (typeof output === "function") child.stderr?.on("data", output);
     const outputClosed = child.stderr && once(child.stderr, "close");
     const [stdout] = await Promise.all([
-      child.stdout ? text(child.stdout) : "",
+      child.stdout ? buffer(child.stdout) : new Uint8Array(),
       // This fails if the process did not start.
       once(child, "exit"),
     ]);
@@ -82,7 +83,7 @@ export async function execute<C extends Command>(
   } catch (error) {
     return failed(notStarted(executable.path, cwd, error));
   } finally {
-    signal?.removeEventListener("abort", cancel);
+    listener?.[Symbol.dispose]();
   }
 }
 

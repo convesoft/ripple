@@ -12,6 +12,8 @@ import {
   type Infer,
   integer,
   list,
+  none,
+  nonEmpty,
   nullable,
   object,
   oneOf,
@@ -189,22 +191,35 @@ const fullSuite = oneOf(
 );
 
 /** An error that prevented a selection, with what was found out before it. */
-const unselected = fields({
-  selection: absent,
-  baseline: string,
-  identity: optional(string),
-  changes: optional(list(change)),
-});
+const unselected = allOf(
+  fields({ selection: absent, baseline: string }),
+  oneOf(
+    // No baseline was read.
+    fields({ identity: absent, changes: absent }),
+    /** `changes` is missing if the inputs were not compared. */
+    fields({ identity: string, changes: optional(list(change)) }),
+  ),
+);
 
-const results = fields({
+const executed = fields({
   /** How many tests nextest reported as run. */
   executed: integer,
-  failed: list(testName),
+});
+const deviations = fields({
   /** The planned tests without a result. */
   missing: list(testName),
   /** The tests that ran outside the plan. */
   unexpected: list(testName),
 });
+const noDeviations = fields({ missing: none, unexpected: none });
+
+/** What ran. A failed test decides the outcome, whatever else went wrong. */
+const results = oneOf(
+  allOf(success, executed, fields({ failed: none }), noDeviations),
+  allOf(testsFailed, executed, fields({ failed: nonEmpty(testName) }), deviations),
+  allOf(error, executed, fields({ failed: none }), deviations),
+);
+const noResults = allOf(fields({ executed: code(0), failed: none }), noDeviations);
 
 const stored = allOf(
   fields({
@@ -234,13 +249,22 @@ const notStored = fields({
   hidden: list(testName),
 });
 
-const collection = fields({
-  baseline: string,
-  /** The changed paths that made a refresh run the full suite. */
-  fallback_paths: list(string),
-  /** Why the baseline does not fit, which made a refresh run the full suite. */
-  reasons: list(contextReason),
-});
+const collection = allOf(
+  fields({ baseline: string }),
+  // Ripple compares the changes only with a baseline that fits.
+  oneOf(
+    fields({
+      /** The changed paths that made a refresh run the full suite. */
+      fallback_paths: list(string),
+      reasons: none,
+    }),
+    fields({
+      fallback_paths: none,
+      /** Why the baseline does not fit, which made a refresh run the full suite. */
+      reasons: nonEmpty(contextReason),
+    }),
+  ),
+);
 
 const capabilities = object(
   allOf(
@@ -315,9 +339,9 @@ const run = object(
   allOf(
     fields({ report: code("run"), version: code(versions.run) }),
     oneOf(
-      allOf(oneOf(success, testsFailed, error), oneOf(tests, fullSuite), results),
+      allOf(results, oneOf(tests, fullSuite)),
       allOf(error, fields({ selection: absent, baseline: absent })),
-      allOf(error, unselected, results),
+      allOf(error, unselected, noResults),
     ),
   ),
 );

@@ -21,8 +21,7 @@ export type Ripple = typeof import("../src/index.ts");
 export type Environment = Record<string, string | undefined>;
 
 const root = path.resolve(import.meta.dirname, "../../..");
-const pack = path.join(root, "packages/ripple/scripts/pack.mjs");
-const native = `ripple-linux-${process.arch}-gnu`;
+export const native = `ripple-linux-${process.arch}-gnu`;
 
 export function scratchDirectory(): string {
   return mkdtempSync(path.join(realpathSync(tmpdir()), "ripple-node-"));
@@ -48,6 +47,12 @@ export class Consumer {
     this.directory = directory;
   }
 
+  /** The manifest of an installed package. */
+  manifest(name: string): Record<string, unknown> {
+    const file = path.join(this.directory, "node_modules/@convesoft", name, "package.json");
+    return JSON.parse(readFileSync(file, "utf8"));
+  }
+
   get executable(): string {
     return path.join(this.directory, "node_modules/@convesoft", native, "bin/cargo-ripple");
   }
@@ -58,28 +63,69 @@ export class Consumer {
 
   /** A copy of this project in which a shell script stands for the executable. */
   withScript(directory: string, script: string): Consumer {
-    const api = "node_modules/@convesoft/ripple";
-    cpSync(path.join(this.directory, api), path.join(directory, api), { recursive: true });
-    const copy = new Consumer(directory);
-    write(path.dirname(copy.executable), { "cargo-ripple": `#!/bin/sh\n${script}\n` });
-    chmodSync(copy.executable, 0o755);
+    const copy = this.withoutExecutable(directory);
+    copy.addScript(script, String(this.manifest("ripple").version));
     return copy;
   }
+
+  withoutExecutable(directory: string): Consumer {
+    const api = "node_modules/@convesoft/ripple";
+    cpSync(path.join(this.directory, api), path.join(directory, api), { recursive: true });
+    return new Consumer(directory);
+  }
+
+  /** Installs a platform package of this version with a shell script as its executable. */
+  addScript(script: string, version: string): void {
+    write(path.join(this.directory, "node_modules/@convesoft", native), {
+      "package.json": JSON.stringify({ name: `@convesoft/${native}`, version }),
+      "bin/cargo-ripple": `#!/bin/sh\n${script}\n`,
+    });
+    chmodSync(this.executable, 0o755);
+  }
+}
+
+/** Runs the packaging script and returns the path of the tarball. */
+export function pack(...args: string[]): string {
+  const script = path.join(root, "packages/ripple/scripts/pack.mjs");
+  return execFileSync(process.execPath, [script, ...args], {
+    encoding: "utf8",
+    stdio: "pipe",
+  }).trim();
+}
+
+/**
+ * The executable that Nx has just built. Cargo names it, since the environment and the
+ * configuration can move the target directory. An older build can remain in the usual one.
+ */
+export function builtExecutable(): string {
+  const args = ["build", "--locked", "--package=cargo-ripple", "--message-format=json"];
+  const messages = execFileSync("cargo", args, {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: Number.POSITIVE_INFINITY,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const executables = messages
+    .trim()
+    .split("\n")
+    .map((line): { executable?: string | null } => JSON.parse(line))
+    .flatMap(({ executable }) => executable ?? []);
+  const [executable, ...others] = executables;
+  if (executable === undefined || others.length > 0) {
+    throw new Error(`cargo built ${executables.length} executables instead of one`);
+  }
+  return executable;
 }
 
 /** Packs the API, and the executable unless `only` is `api`, and installs them without a registry. */
 export function installPacked(scratch: string, only?: "api"): Consumer {
-  const packed = (...args: string[]) => {
-    const [name, ...rest] = args;
-    const command = [pack, name!, path.join(scratch, "packed"), ...rest];
-    return execFileSync(process.execPath, command, { encoding: "utf8" }).trim();
-  };
-  const tarballs = [packed("ripple")];
+  const packed = path.join(scratch, "packed");
+  const tarballs = [pack("ripple", packed)];
   if (only !== "api") {
     // Debug information makes the package ten times as large.
     const binary = path.join(scratch, "cargo-ripple");
-    execFileSync("strip", ["-o", binary, path.join(root, "target/debug/cargo-ripple")]);
-    tarballs.push(packed(native, binary));
+    execFileSync("strip", ["-o", binary, builtExecutable()]);
+    tarballs.push(pack(native, packed, binary));
   }
   const directory = path.join(scratch, "consumer");
   write(directory, { "package.json": '{ "private": true }' });

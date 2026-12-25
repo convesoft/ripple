@@ -11,6 +11,7 @@ import {
   appears,
   type Consumer,
   installPacked,
+  native,
   remove,
   type Ripple,
   scratchDirectory,
@@ -68,6 +69,27 @@ test("identifies the packaged build through import and require", () => {
     encoding: "utf8",
   });
   assert.deepEqual(JSON.parse(printed), result);
+});
+
+// @mara verifies ADR-NODE-API
+test("declares both platform packages in exactly its own version", () => {
+  const identified = ripple.capabilitiesSync();
+  assert(identified.kind === "report" && identified.report.outcome === "success");
+  const version = identified.report.release;
+  const api = consumer.manifest("ripple");
+  assert.equal(api.version, version);
+  assert.deepEqual(api.optionalDependencies, {
+    "@convesoft/ripple-linux-arm64-gnu": version,
+    "@convesoft/ripple-linux-x64-gnu": version,
+  });
+  const platform = consumer.manifest(native);
+  assert.equal(platform.name, `@convesoft/${native}`);
+  assert.equal(platform.version, version);
+  assert.deepEqual([platform.os, platform.cpu, platform.libc], [
+    ["linux"],
+    [process.arch],
+    ["glibc"],
+  ]);
 });
 
 // The tests below run in order. Each starts from the baseline that an earlier one left.
