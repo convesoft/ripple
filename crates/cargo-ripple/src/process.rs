@@ -1,9 +1,10 @@
 //! Starts every tool that a command runs, and stops it if SIGINT or SIGTERM interrupts a collection.
 //!
-//! Signals reach the whole process, so one place holds the state for all of it. While a [`Watch`]
-//! exists, each tool runs in a process group of its own. Without one, a tool is an ordinary child.
+//! Signals reach the whole process, so one place holds the state for all of it. A [`Watch`] decides
+//! once whether the tools share Ripple's process group or each get their own. Without one, a tool is
+//! an ordinary child.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -17,10 +18,13 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{
-    Pid, PidfdFlags, Signal, kill_process_group, pidfd_open, test_kill_process_group,
+    Pid, PidfdFlags, Signal, getpgrp, kill_process, kill_process_group, pidfd_open,
 };
+use rustix::termios::tcgetpgrp;
 use signal_hook::SigId;
 use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::SignalsInfo;
+use signal_hook::iterator::exfiltrator::WithOrigin;
 use signal_hook::{flag, low_level};
 
 const SIGNALS: [i32; 2] = [SIGINT, SIGTERM];
@@ -62,6 +66,15 @@ struct Interruption {
     signal: Arc<AtomicUsize>,
     /// Readable after a signal. Nobody reads it, so it wakes every thread that waits for a tool.
     wake: UnixStream,
+    origins: Mutex<Origins>,
+    /// Whether the tools share Ripple's process group, so that the terminal signals them as well.
+    shares_group: bool,
+}
+
+struct Origins {
+    signals: SignalsInfo<WithOrigin>,
+    /// Whether the terminal sent one of them.
+    terminal: bool,
 }
 
 impl Watch {
@@ -74,6 +87,12 @@ impl Watch {
             interruption: Arc::new(Interruption {
                 signal: Arc::default(),
                 wake,
+                // Registered before the actions below, so whoever finds the signal finds its origin.
+                origins: Mutex::new(Origins {
+                    signals: SignalsInfo::new(SIGNALS)?,
+                    terminal: false,
+                }),
+                shares_group: has_the_terminal(),
             }),
             actions: Vec::new(),
         };
@@ -136,6 +155,13 @@ fn prepare() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether Ripple is in the foreground of its terminal. In a group of its own, a tool would then be
+/// a background job, which the terminal stops when it reads and can stop when it writes.
+// @mara implements ADR-INTERRUPTION
+fn has_the_terminal() -> bool {
+    File::open("/dev/tty").is_ok_and(|terminal| tcgetpgrp(&terminal) == Ok(getpgrp()))
+}
+
 /// Fail after a signal.
 pub(crate) fn check() -> io::Result<()> {
     let current = slot().current.clone();
@@ -152,26 +178,34 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
 /// pipes. After a signal, the tool has `grace` to end before it gets the signal again.
 // @mara implements ADR-INTERRUPTION
 pub(crate) fn run(command: &mut Command, grace: Duration) -> io::Result<Output> {
-    // A tool in the background of a terminal would stop if it read from there.
+    // Nextest would take keys from a terminal and change its settings. A prompt opens `/dev/tty`.
     command.stdin(Stdio::null());
     let current = slot().current.clone();
     let Some(interruption) = current else {
         return command.spawn()?.wait_with_output();
     };
     interruption.check()?;
+    if !interruption.shares_group {
+        command.process_group(0);
+    }
     // A signal from here on is found below, since `wake` stays readable.
-    let mut child = command.process_group(0).spawn()?;
-    let group = Pid::from_child(&child);
-    let exited = match pidfd_open(group, PidfdFlags::empty()) {
+    let mut child = command.spawn()?;
+    let process = Pid::from_child(&child);
+    let exited = match pidfd_open(process, PidfdFlags::empty()) {
         Ok(exited) => exited,
         Err(error) => {
             // Nothing else could tell when to stop waiting.
-            let _ = kill_process_group(group, Signal::KILL);
+            child.kill()?;
             child.wait()?;
             return Err(error.into());
         }
     };
-    match interruption.capture(&mut child, &exited) {
+    let tool = Tool {
+        process,
+        exited,
+        leads_group: !interruption.shares_group,
+    };
+    match interruption.capture(&mut child, &tool.exited) {
         Ok(Some([stdout, stderr])) => Ok(Output {
             status: child.wait()?,
             stdout,
@@ -180,7 +214,10 @@ pub(crate) fn run(command: &mut Command, grace: Duration) -> io::Result<Output> 
         stopped => {
             let signal = interruption.received();
             let signal = signal.map_or(Signal::TERM, |(_, signal)| signal);
-            stop(&mut child, group, &exited, signal, grace)?;
+            let has_signal = interruption.shares_group && interruption.is_from_terminal();
+            tool.stop(signal, has_signal, grace)?;
+            // No signal may follow, since the number of the process is free from here on.
+            child.wait()?;
             stopped?;
             Err(interruption
                 .check()
@@ -197,6 +234,14 @@ impl Interruption {
             Ok(SIGTERM) => Some(("SIGTERM", Signal::TERM)),
             _ => None,
         }
+    }
+
+    /// Whether the terminal sent a signal. It then sent the same to its whole foreground group.
+    fn is_from_terminal(&self) -> bool {
+        let mut origins = self.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = origins.signals.pending().any(|by| by.process.is_none());
+        origins.terminal |= found;
+        origins.terminal
     }
 
     fn check(&self) -> io::Result<()> {
@@ -254,33 +299,48 @@ impl Interruption {
     }
 }
 
-/// End a whole process group. The group keeps its number until its last process is gone, so no
-/// signal can reach a stranger.
-fn stop(
-    child: &mut Child,
-    group: Pid,
-    exited: &OwnedFd,
-    signal: Signal,
-    grace: Duration,
-) -> io::Result<()> {
-    // Nextest kills the tests at once when it gets the signal again.
-    for limit in [grace, GRACE] {
-        // An error means that the group is gone.
-        let _ = kill_process_group(group, signal);
-        if ends(exited, limit)? {
-            break;
+/// A child that nobody has waited for yet. Until then, neither its number nor that of its group can
+/// pass to a stranger.
+struct Tool {
+    process: Pid,
+    /// Readable once the process has exited.
+    exited: OwnedFd,
+    leads_group: bool,
+}
+
+impl Tool {
+    /// End the tool, and its whole group if it leads one. The caller waits for the child afterwards.
+    /// `has_signal` says that the tool got the signal already.
+    // @mara implements ADR-INTERRUPTION
+    fn stop(&self, signal: Signal, has_signal: bool, grace: Duration) -> io::Result<()> {
+        // Nextest kills the tests at once when it gets the signal again.
+        for (limit, skip) in [(grace, has_signal), (GRACE, false)] {
+            if !skip {
+                self.send(signal);
+            }
+            if ends(&self.exited, limit)? {
+                break;
+            }
         }
+        if !ends(&self.exited, Duration::ZERO)? {
+            self.send(Signal::KILL);
+        }
+        if self.leads_group {
+            // Cargo ends before the compilers and build scripts that it started.
+            is_gone(self.process, GRACE);
+            self.send(Signal::KILL);
+            is_gone(self.process, GRACE);
+        }
+        Ok(())
     }
-    if !ends(exited, Duration::ZERO)? {
-        let _ = kill_process_group(group, Signal::KILL);
+
+    /// An error means that nothing is left to signal.
+    fn send(&self, signal: Signal) {
+        let _ = match self.leads_group {
+            true => kill_process_group(self.process, signal),
+            false => kill_process(self.process, signal),
+        };
     }
-    child.wait()?;
-    // Cargo ends before the compilers and build scripts that it started.
-    if !is_gone(group, GRACE) {
-        let _ = kill_process_group(group, Signal::KILL);
-        is_gone(group, GRACE);
-    }
-    Ok(())
 }
 
 /// Whether the process ends within the limit.
@@ -303,7 +363,7 @@ fn ends(exited: &OwnedFd, limit: Duration) -> io::Result<bool> {
 /// Whether every process of the group ends within the limit. No descriptor stands for a group.
 fn is_gone(group: Pid, limit: Duration) -> bool {
     let end = Instant::now() + limit;
-    while test_kill_process_group(group) != Err(Errno::SRCH) {
+    while has_members(group) {
         if Instant::now() >= end {
             return false;
         }
@@ -312,9 +372,31 @@ fn is_gone(group: Pid, limit: Duration) -> bool {
     true
 }
 
+/// Whether a process of the group still runs. A signal would also find those that have exited and
+/// that nobody has waited for, such as the leader.
+fn has_members(group: Pid) -> bool {
+    let group = group.as_raw_nonzero().to_string();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return true;
+    };
+    processes.flatten().any(|process| {
+        // Other entries have no such file, and a process can end at any time.
+        let Ok(stat) = fs::read(process.path().join("stat")) else {
+            return false;
+        };
+        let stat = String::from_utf8_lossy(&stat);
+        // The name in parentheses can hold anything. The state, the parent, and the group follow.
+        let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+        let state = fields.next();
+        !matches!(state, Some("Z" | "X")) && fields.nth(1) == Some(&*group)
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use rustix::process::{getpid, kill_process};
+    use std::io::{BufRead as _, BufReader};
+
+    use rustix::process::{WaitId, WaitIdOptions, getpid, waitid};
 
     use super::*;
 
@@ -340,6 +422,34 @@ mod tests {
             assert!(output(&mut Command::new("true")).is_err());
         }
         assert!(output(&mut Command::new("true")).unwrap().status.success());
+    }
+
+    /// Otherwise the last signal could reach a stranger with the same number.
+    // @mara verifies ADR-INTERRUPTION
+    #[test]
+    fn a_group_gets_its_last_signal_before_its_leader_is_waited_for() {
+        // The leader ends at once. The other process has to be killed.
+        let script = "(trap '' TERM; echo ready; while :; do sleep 1; done) & wait";
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).stdout(Stdio::piped());
+        let mut child = command.process_group(0).spawn().unwrap();
+        let mut line = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+
+        let process = Pid::from_child(&child);
+        let tool = Tool {
+            process,
+            exited: pidfd_open(process, PidfdFlags::empty()).unwrap(),
+            leads_group: true,
+        };
+        tool.stop(Signal::TERM, false, GRACE).unwrap();
+        assert!(!has_members(process));
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let waiting = waitid(WaitId::Pid(process), options).unwrap();
+        assert!(waiting.is_some_and(|status| status.terminating_signal() == Some(15)));
+        child.wait().unwrap();
     }
 
     #[test]

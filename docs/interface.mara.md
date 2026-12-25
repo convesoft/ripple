@@ -327,7 +327,9 @@ A run with a failed test is `tests-failed` even if other tests have no result, b
 
 A collection that runs no test is refused with `no-tests`, whether a baseline exists or not. A mistyped filter would otherwise replace a baseline with an empty one. The nextest option `--no-tests` has no effect.
 
-`conflicting-report` means that `junit.path` of the active nextest profile names the baseline or its lock file. Ripple finds this before it builds, since nextest would replace the file. `changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
+`conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). Ripple follows symbolic links and recognizes a hard link to an existing file. It checks before the build, and again right before nextest starts, since a build script can change the configuration. The second check uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
+
+`changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
 
 If Ripple cannot write the result of a successful collection, it exits with 1 and says on standard error that the new baseline was published and where. This is the one error after which the baseline is new.
 

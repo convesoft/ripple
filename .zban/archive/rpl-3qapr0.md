@@ -53,3 +53,14 @@ An untracked baseline inside the checkout, for example from `--baseline`, makes 
 This reverses two earlier choices. SIGINT is now always passed on, since the terminal no longer reaches the tools. An empty suite no longer succeeds.
 
 Rejected: a subreaper or a control group to reach the tests of a killed nextest.
+
+## Review Round 2
+
+- In the foreground of a terminal, the tools share Ripple's process group again, so they can use the terminal. Elsewhere each keeps its own group. After Ctrl-C, Ripple does not repeat the signal that the terminal already sent.
+- Ripple waits for a tool only after the last signal to its group.
+- The report check covers hard links, a linked lock file, and SQLite's side files. It runs again right before nextest starts.
+- The interruption tests cover a first collection again, and a test shows that Ripple reads Cargo's messages to the end after an invalid one.
+
+This reverses the round 1 choice of a group for each tool in every case. A terminal stopped such tools when they asked for input.
+
+Rejected: `tcsetpgrp` and other job control. Finding out with a signal whether a group is empty does not work before its leader is waited for, so Ripple reads the groups in `/proc`.

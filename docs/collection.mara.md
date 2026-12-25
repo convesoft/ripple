@@ -337,23 +337,37 @@ Ripple marks the `target` directory as a cache if it creates it, as Cargo does. 
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-PUBLISH-BASELINE](baseline.mara.md#01MAN0892KPWN3XDEGWBFGMW79) |
 
-On SIGINT or SIGTERM, Ripple stops the tools that it runs, waits for them to end, removes its private directory, and reports the outcome `error`. This covers every tool that a collection starts: Cargo, the compiler, nextest, Git, and the LLVM tools.
+On SIGINT or SIGTERM, Ripple stops the tool that it runs, waits for it to end, removes its private directory, and reports the outcome `error`. This covers every tool that a collection starts itself: Cargo, nextest, Git, and the LLVM tools. What it can do about the processes that these start depends on the terminal. Ripple decides once, when the collection starts.
 
-Each tool runs in a process group of its own, and the signal goes to the whole group. So it also reaches a build script, or a test binary that lists its tests. A tool that does not end within 2 seconds gets the signal again. After 2 more seconds, SIGKILL ends the group.
+**In the foreground of a terminal**, the tools stay in Ripple's process group. They can write to the terminal, and Cargo, Git, or a build script can ask for a password there. Ctrl-C reaches Ripple, the tools, and their children at once. Ripple recognizes that the terminal sent the signal and does not repeat it at first. Ctrl-Z stops the whole job. If another process signals Ripple alone, Ripple passes the signal to the tool that it started, and to nothing below it.
+
+**Otherwise**, as in CI, under a script without a terminal, or in a background job, each tool leads a process group of its own. Ripple passes the signal to the whole group. So it also reaches a build script, or a test binary that lists its tests.
+
+In both cases, a tool that does not end within 2 seconds gets the signal again. After 2 more seconds, Ripple sends SIGKILL. In a group of its own, the processes that the tool left behind get 2 seconds after its end and then SIGKILL. Ripple waits for the tool only after the last signal, so neither its number nor that of its group can pass to a stranger before.
 
 Nextest gives each running test another process group, which only nextest can signal. It passes the signal on, and kills a test that has not ended after 10 seconds. A second signal makes it kill the tests at once. Ripple therefore gives nextest 12 seconds before it repeats the signal.
 
-An interruption cancels the collection until Ripple has the lock on the baseline. A collection that waits for the lock of another writer notices the signal when it gets the lock, and then writes nothing. From there on, publication finishes and the collection succeeds. The signals have their usual effect again once the collection has ended.
+An interruption cancels the collection until Ripple has the lock on the baseline. A collection that waits for the lock of another writer does not react to the signal until it gets the lock, and then writes nothing. If that writer never ends, only SIGKILL ends the collection. Once Ripple has checked for a signal under the lock, publication finishes and the collection succeeds. The signals have their usual effect again once the collection has ended.
 
 Some processes can outlive a collection:
 
-- A nextest that is killed, or that does not react to the second signal, can leave tests running. So can a test whose own children ignore the signal. These processes can write into the private directory after Ripple has removed it, which creates it again.
-- SIGKILL gives Ripple no chance to stop its tools or to remove `target/ripple/collect-*`.
+- In the foreground, a process below a tool, if it ignores Ctrl-C or if the signal went to Ripple alone. A blocked build script can go on after Cargo has ended.
+- Without the foreground, a process below a tool that has left the group of the tool.
+- In both cases, the tests of a nextest that is killed or that does not react to the second signal, and the children of a test that ignore the signal. These processes can write into the private directory after Ripple has removed it, which creates it again.
+- After SIGKILL to Ripple, its tools and `target/ripple/collect-*`.
 
-The previous baseline stays intact in either case.
+The previous baseline stays intact in each case.
 
-The groups run in the background of a terminal. Ripple closes their standard input, and a tool cannot ask for a password on the terminal. Ctrl-Z pauses only Ripple.
+The choice has limits:
 
-- Leaving the tools in Ripple's own group lets the terminal signal them, but `kill` then reaches Ripple alone. A signal to Cargo's process alone leaves its build scripts running.
+- It does not follow a job that moves between background and foreground. The tools of a collection that started in the background cannot use the terminal later, and can stop and wait forever if they try.
+- If another process signals Ripple's whole foreground group, the tools get the signal from it and from Ripple. Nextest then kills the tests at once.
+- Ripple closes the standard input of the tools, so nextest takes no keys. A test runs in its own group and cannot read the terminal.
+
+Rejected alternatives:
+
+- A process group for each tool in every case makes them background jobs of a terminal. The terminal stops a tool that asks for a password, and with `stty tostop` one that only prints. Ripple then waits forever.
+- Ripple's own group in every case leaves build scripts running after `kill`, which reaches Ripple alone.
+- Passing the foreground of the terminal to each tool would need the job control of a shell.
 - A subreaper or a control group could reach every descendant. That is more machinery than the remaining cases justify.
 - Without a handler, each interrupted collection would leave its profiles on disk and give a caller no result to read.

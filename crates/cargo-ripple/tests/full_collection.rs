@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write as _};
+use std::io::{self, ErrorKind, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use cargo_ripple::PackageName;
@@ -17,7 +18,10 @@ use cargo_ripple::baseline::store::{DEFAULT_PATH, load};
 use cargo_ripple::baseline::{Gap, InputName, Revision, TestCoverage, Value};
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::nextest::{TestBinaryId, TestId};
+use rustix::fs::{Mode, OFlags};
 use rustix::process::{Pid, Signal, kill_process};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 use serde_json::{Value as Json, json};
 
 mod common;
@@ -94,7 +98,7 @@ fn disturbed() {
     let profile = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
     let baseline = scratch("store/baseline.sqlite");
     match &*mode() {
-        "" => {}
+        "" | "prompt" | "report" => {}
         "corrupt" => std::fs::write(profile.with_file_name("added.profraw"), "garbled").unwrap(),
         "lost" | "no coverage" => vanish(),
         "failure" => panic!("the test fails"),
@@ -120,6 +124,15 @@ fn disturbed() {
             std::thread::sleep(Duration::from_secs(20));
             announce("survived");
         }
+        "counted test" => {
+            // Nextest kills it during the pause if it gets the signal twice.
+            let script = r#"
+                trap 'echo INT >> "$SCRATCH/signals"; sleep 1; echo ended >> "$SCRATCH/signals"
+                      exit 1' INT
+                echo $$ > "$SCRATCH/staged"; mv "$SCRATCH/staged" "$SCRATCH/blocked"
+                for i in $(seq 200); do sleep 0.1; done; touch "$SCRATCH/survived""#;
+            panic!("{}", Command::new("sh").args(["-c", script]).exec());
+        }
         other => panic!("{other}"),
     }
 }
@@ -133,18 +146,32 @@ fn ignored() {}
 fn extra() {}
 "##;
 
-/// Blocks a build. In one mode, only a child that ignores the signals is left to stop.
+/// Disturbs a build. In one mode, only a child that ignores the signals is left to stop.
 const BUILD_SCRIPT: &str = r##"use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=MODE");
+    let announce = "echo $$ > \"$SCRATCH/staged\"; mv \"$SCRATCH/staged\" \"$SCRATCH/blocked\"";
     let script = match &*std::env::var("MODE").unwrap() {
         "blocked build" => "",
         "stubborn build" => "trap '' INT TERM;",
+        "prompt" => {
+            let read = "read -r answer < /dev/tty; echo \"$answer\" > \"$SCRATCH/answer\"";
+            let script = format!("{announce}; {read}");
+            assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
+            return;
+        }
+        "report" => {
+            // The program starts in the directory of the package.
+            std::fs::create_dir_all(".config").unwrap();
+            let config = "[profile.default.junit]\npath = \"../../../../store/baseline.sqlite\"\n";
+            std::fs::write(".config/nextest.toml", config).unwrap();
+            return;
+        }
         _ => return,
     };
     let script = format!(
-        "{script} echo $$ > \"$SCRATCH/staged\"; mv \"$SCRATCH/staged\" \"$SCRATCH/blocked\"
+        "{script} {announce}
          for i in $(seq 20); do sleep 1; done; touch \"$SCRATCH/survived\""
     );
     Command::new("sh").args(["-c", &script]).status().unwrap();
@@ -256,24 +283,91 @@ impl Project {
     /// that process.
     fn blocked(&mut self, mode: &str) -> (Child, u32) {
         self.set("MODE", mode);
-        let marker = self.base.join("blocked");
-        let _ = fs::remove_file(&marker);
-        let args = [
-            "collect",
-            "--full",
-            "--json",
-            "--baseline",
-            "../store/baseline.sqlite",
-        ];
+        // A second listing can have named itself after the first one was taken.
+        let _ = fs::remove_file(self.base.join("blocked"));
         let ripple = self
-            .command(&self.root(), &args)
+            .command(&self.root(), &COLLECT)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        wait_until("the fixture blocks the collection", || marker.exists());
-        let pid = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
-        (ripple, pid)
+        (ripple, self.blocking_process())
+    }
+
+    /// Wait until a process of the fixture names itself, and take the name.
+    fn blocking_process(&self) -> u32 {
+        self.take_number("blocked")
+    }
+
+    fn take_number(&self, name: &str) -> u32 {
+        let file = self.base.join(name);
+        wait_until(name, || file.exists());
+        let number = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        number.trim().parse().unwrap()
+    }
+
+    /// The test got one SIGINT and had the time to end by itself.
+    fn assert_one_interrupt(&self) {
+        let signals = self.base.join("signals");
+        assert_eq!(fs::read_to_string(&signals).unwrap(), "INT\nended\n");
+        fs::remove_file(signals).unwrap();
+    }
+
+    /// Start a collection in the foreground of a new terminal.
+    fn on_terminal(&mut self, mode: &str, stops_background_output: bool) -> Terminal {
+        self.set("MODE", mode);
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let keyboard = openpt(flags).unwrap();
+        grantpt(&keyboard).unwrap();
+        unlockpt(&keyboard).unwrap();
+        let name = ptsname(&keyboard, Vec::new()).unwrap();
+        let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let screen = File::from(rustix::fs::open(name, flags, Mode::empty()).unwrap());
+        if stops_background_output {
+            let mut settings = tcgetattr(&screen).unwrap();
+            settings.local_modes |= LocalModes::TOSTOP;
+            tcsetattr(&screen, OptionalActions::Now, &settings).unwrap();
+        }
+        // The shell outlives Ripple. Otherwise the end of the session would end what Ripple left.
+        let script = r#"
+            trap : INT
+            sh -c 'echo $$ > "$SCRATCH/number"; mv "$SCRATCH/number" "$SCRATCH/ripple"
+                   exec "$@"' sh "$@" > "$SCRATCH/result"
+            echo $? > "$SCRATCH/number"; mv "$SCRATCH/number" "$SCRATCH/status"
+            read -r _"#;
+        let shell = Command::new("setsid")
+            .args(["--ctty", "sh", "-c", script, "sh", RIPPLE])
+            .args(COLLECT)
+            .current_dir(self.root())
+            .env_clear()
+            .envs(&self.environment)
+            .stdin(screen.try_clone().unwrap())
+            .stdout(screen.try_clone().unwrap())
+            .stderr(screen)
+            .spawn()
+            .unwrap();
+        let keyboard = File::from(keyboard);
+        let mut output = keyboard.try_clone().unwrap();
+        let mut log = File::create(self.base.join("screen")).unwrap();
+        // Ends with an error once no process has the terminal open.
+        std::thread::spawn(move || io::copy(&mut output, &mut log));
+        Terminal {
+            shell,
+            keyboard,
+            ripple: self.take_number("ripple"),
+        }
+    }
+
+    /// Wait until the collection on a terminal ends. The terminal stays open.
+    fn result(&self) -> (Json, Output) {
+        let status = i32::try_from(self.take_number("status")).unwrap();
+        let output = Output {
+            status: ExitStatus::from_raw(status << 8),
+            stdout: fs::read(self.base.join("result")).unwrap(),
+            stderr: fs::read(self.base.join("screen")).unwrap(),
+        };
+        (self.report(&output), output)
     }
 
     fn collected(&self) -> Json {
@@ -318,6 +412,35 @@ impl Project {
         let (report, output) = self.collect();
         assert_stopped(&report, &output, cause, previous);
         report
+    }
+}
+
+const COLLECT: [&str; 5] = [
+    "collect",
+    "--full",
+    "--json",
+    "--baseline",
+    "../store/baseline.sqlite",
+];
+
+/// A pseudo-terminal with a session of its own.
+struct Terminal {
+    shell: Child,
+    keyboard: File,
+    ripple: u32,
+}
+
+impl Terminal {
+    fn press(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).unwrap();
+    }
+}
+
+/// The kernel then hangs up on every process that still uses the terminal.
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
     }
 }
 
@@ -806,13 +929,27 @@ fn a_baseline_that_changed_during_the_run_is_kept() {
 // @mara verifies ADR-INTERRUPTION
 #[test]
 fn an_interrupted_collection_stops_every_tool_and_cleans_up() {
+    interrupt_every_tool("intact");
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn an_interrupted_first_collection_stops_every_tool_and_stores_nothing() {
+    interrupt_every_tool("absent");
+}
+
+fn interrupt_every_tool(previous: &str) {
     let mut project = workspace();
     project.write("ws/build.rs", BUILD_SCRIPT);
     project.write("ws/tests/harness.rs", HARNESS);
     let harness = "\n[[test]]\nname = \"harness\"\nharness = false\n";
     project.write("ws/Cargo.toml", &format!("{MANIFEST}{harness}"));
     project.set("MODE", "");
-    project.collected();
+    if previous == "intact" {
+        project.collected();
+    }
+    // Empty if there is no directory.
     let before = listing(&project.store());
     for (mode, name, number) in [
         ("blocked build", "SIGINT", Signal::INT),
@@ -821,6 +958,7 @@ fn an_interrupted_collection_stops_every_tool_and_cleans_up() {
         ("blocked listing", "SIGTERM", Signal::TERM),
         ("blocked test", "SIGINT", Signal::INT),
         ("blocked test", "SIGTERM", Signal::TERM),
+        ("counted test", "SIGINT", Signal::INT),
     ] {
         let (ripple, pid) = project.blocked(mode);
         signal(&ripple, number);
@@ -832,12 +970,88 @@ fn an_interrupted_collection_stops_every_tool_and_cleans_up() {
             "{mode}: {name} did not stop the process"
         );
         let report = project.report(&output);
-        assert_stopped(&report, &output, "interrupted", "intact");
+        assert_stopped(&report, &output, "interrupted", previous);
         assert_failure(&report, name, "Collect again");
+        if mode == "counted test" {
+            project.assert_one_interrupt();
+        }
         assert_eq!(before, listing(&project.store()));
+        assert_eq!(project.store().exists(), previous == "intact");
     }
     project.set("MODE", "");
-    assert_eq!(project.collected()["result"], "unchanged-coverage");
+    let result = match previous {
+        "intact" => "unchanged-coverage",
+        _ => "new-coverage",
+    };
+    assert_eq!(project.collected()["result"], result);
+}
+
+/// With this setting, the terminal stops a background job that writes to it.
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn the_tools_can_write_to_a_terminal_that_stops_background_output() {
+    let mut project = workspace();
+    let _terminal = project.on_terminal("", true);
+    let (report, output) = project.result();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(report["result"], "new-coverage");
+    let screen = String::from_utf8_lossy(&output.stderr);
+    assert!(screen.contains("Compiling"), "{screen}");
+}
+
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn a_build_script_can_ask_on_the_terminal() {
+    let mut project = workspace();
+    project.write("ws/build.rs", BUILD_SCRIPT);
+    let mut terminal = project.on_terminal("prompt", false);
+    project.blocking_process();
+    terminal.press("the answer\n");
+    let (report, output) = project.result();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(report["result"], "new-coverage");
+    let answer = fs::read_to_string(project.base.join("answer")).unwrap();
+    assert_eq!(answer, "the answer\n");
+}
+
+/// Ctrl-C reaches the tools without Ripple. A signal to Ripple alone does not.
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-INTERRUPTION
+#[test]
+fn an_interruption_in_a_terminal_stops_every_tool_once() {
+    let mut project = workspace();
+    project.write("ws/build.rs", BUILD_SCRIPT);
+    project.set("MODE", "");
+    project.collected();
+    let before = listing(&project.store());
+    for (mode, from_terminal) in [
+        ("blocked build", true),
+        ("blocked test", true),
+        ("counted test", true),
+        ("counted test", false),
+    ] {
+        let mut terminal = project.on_terminal(mode, false);
+        let pid = project.blocking_process();
+        match from_terminal {
+            true => terminal.press("\u{3}"),
+            false => {
+                let ripple = Pid::from_raw(terminal.ripple.try_into().unwrap()).unwrap();
+                kill_process(ripple, Signal::INT).unwrap();
+            }
+        }
+        let (report, output) = project.result();
+        // Ripple waits for Cargo, but not for its build script.
+        wait_until("the process ends", || !runs(pid));
+        assert!(!project.base.join("survived").exists(), "{mode}: too late");
+        assert_stopped(&report, &output, "interrupted", "intact");
+        assert_failure(&report, "SIGINT", "Collect again");
+        assert_eq!(before, listing(&project.store()));
+        if mode == "counted test" {
+            project.assert_one_interrupt();
+        }
+    }
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE
@@ -852,14 +1066,7 @@ fn an_interruption_cancels_a_collection_that_waits_for_another_writer() {
     let path = project.store().join("baseline.sqlite.lock");
     let lock = File::open(&path).unwrap();
     lock.lock().unwrap();
-    let args = [
-        "collect",
-        "--full",
-        "--json",
-        "--baseline",
-        "../store/baseline.sqlite",
-    ];
-    let mut command = project.command(&project.root(), &args);
+    let mut command = project.command(&project.root(), &COLLECT);
     let ripple = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -960,6 +1167,9 @@ fn nextest_never_writes_its_report_over_the_baseline() {
     for (path, refused) in [
         ("../../../../store/baseline.sqlite", true),
         ("../../../../store/baseline.sqlite.lock", true),
+        ("../../../../store/baseline.sqlite-wal", true),
+        ("../../../../store/baseline.sqlite-journal", true),
+        ("../../../../store/baseline.sqlite-shm", true),
         ("../../../../store/missing/../baseline.sqlite", true),
         ("../../../../link/baseline.sqlite", true),
         ("../../../../store/other.sqlite", false),
@@ -976,6 +1186,42 @@ fn nextest_never_writes_its_report_over_the_baseline() {
             assert!(project.store().join("other.sqlite").exists());
         }
     }
+
+    // Another name of the same file.
+    fs::hard_link(
+        project.store().join("baseline.sqlite"),
+        project.base.join("same.sqlite"),
+    )
+    .unwrap();
+    // The lock lies elsewhere.
+    let lock = project.store().join("baseline.sqlite.lock");
+    fs::rename(&lock, project.base.join("elsewhere.lock")).unwrap();
+    symlink("../elsewhere.lock", &lock).unwrap();
+    for name in ["same.sqlite", "elsewhere.lock"] {
+        let config = format!("[profile.default.junit]\npath = \"../../../../{name}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        let before = (listing(&project.store()), listing(&project.base.join(name)));
+        let report = project.stopped("conflicting-report", "intact");
+        assert_failure(&report, name, "`junit.path`");
+        let after = (listing(&project.store()), listing(&project.base.join(name)));
+        assert_eq!(before, after);
+    }
+}
+
+/// Ripple checks the report before the build, but nextest reads its configuration after it.
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_build_cannot_lead_the_report_of_nextest_to_the_baseline() {
+    let mut project = workspace();
+    project.write("ws/build.rs", BUILD_SCRIPT);
+    project.set("MODE", "");
+    project.collected();
+    let before = listing(&project.store());
+    project.set("MODE", "report");
+    let report = project.stopped("conflicting-report", "intact");
+    assert_failure(&report, "profile `default`", "`junit.path`");
+    assert_eq!(before, listing(&project.store()));
 }
 
 // @mara verifies REQ-FULL-COLLECTION

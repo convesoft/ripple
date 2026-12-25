@@ -11,6 +11,7 @@ use quick_junit::{Report, TestCaseStatus};
 use toml::Value;
 
 use super::{AttemptId, CollectError};
+use crate::baseline::store::overwrites;
 use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite};
 
 /// Nextest's verdict on one test.
@@ -26,6 +27,22 @@ pub(crate) struct UserReport {
     pub path: Option<PathBuf>,
 }
 
+impl UserReport {
+    /// Fail if nextest would write the report over the baseline or a file that belongs to it.
+    pub fn require_apart(&self, baseline: &Path) -> Result<(), CollectError> {
+        match &self.path {
+            Some(path) if overwrites(path, baseline).map_err(CollectError::Store)? => {
+                Err(CollectError::ReportConflict {
+                    profile: self.profile.clone(),
+                    report: path.clone(),
+                    baseline: baseline.into(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Where nextest writes the JUnit report of this run.
 pub(super) struct Destination {
     path: PathBuf,
@@ -36,10 +53,21 @@ pub(super) struct Destination {
 }
 
 impl Destination {
-    /// Use the active profile's report if it has one, so the user still gets it.
+    /// Use the active profile's report if it has one, so the user still gets it. Refuse one that
+    /// would write over `baseline`.
     // @mara implements ADR-RUN-EVIDENCE
-    pub fn choose(suite: &TestSuite, workspace: &Path, scratch: &Path) -> io::Result<Self> {
-        let UserReport { profile, path } = requested(suite.nextest(), workspace)?;
+    // @mara implements ADR-COLLECT-REPORT
+    pub fn choose(
+        suite: &TestSuite,
+        workspace: &Path,
+        scratch: &Path,
+        baseline: Option<&Path>,
+    ) -> Result<Self, CollectError> {
+        let report = requested(suite.nextest(), workspace)?;
+        if let Some(baseline) = baseline {
+            report.require_apart(baseline)?;
+        }
+        let UserReport { profile, path } = report;
         if let Some(path) = path {
             return Ok(Self {
                 previous: read_report(&path).ok().and_then(|report| run_id(&report)),

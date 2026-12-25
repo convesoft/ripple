@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Serialize, Serializer};
 
 use crate::baseline::history::Checkout;
-use crate::baseline::store::{DEFAULT_PATH, StoreError, load, overwrites, publish_unless};
+use crate::baseline::store::{DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
@@ -84,7 +84,7 @@ pub enum Cause {
         /// The files that differ from the commit.
         paths: Vec<String>,
     },
-    /// Nextest would write its report over the baseline or its lock file.
+    /// Nextest would write its report over the baseline or a file that belongs to it.
     ConflictingReport,
     /// The requested suite has no eligible test.
     NoTests,
@@ -200,11 +200,6 @@ enum Stop {
     Workspace(ConfigError),
     Checkout(SnapshotError),
     Dirty(BTreeSet<PathBuf>),
-    Report {
-        profile: String,
-        report: PathBuf,
-        baseline: PathBuf,
-    },
     Setup(io::Error),
     Context(ContextError),
     Build(io::Error),
@@ -294,15 +289,8 @@ fn replace(
     let manifest_path = nextest.manifest_path().map_err(Stop::Setup)?;
     let report = collection::requested(nextest, &workspace.root);
     let report = report.map_err(|error| Stop::Context(error.into()))?;
-    if let Some(path) = report.path
-        && overwrites(&path, file).map_err(Stop::Store)?
-    {
-        return Err(Stop::Report {
-            profile: report.profile,
-            report: path,
-            baseline: file.into(),
-        });
-    }
+    // The run checks this again, since the build can change it. This spares the user the wait.
+    report.require_apart(file).map_err(Stop::of_run)?;
     let lockfile = base.workspace.join("Cargo.lock");
     let had_lockfile = base.root.join(&lockfile).exists();
     // Cargo resolves the dependencies here and writes a missing lockfile. Everything below
@@ -339,7 +327,8 @@ fn replace(
     if plan.tests().is_empty() {
         return Err(Stop::NoTests);
     }
-    let collection = collection::collect(&config, &output, &snapshot.root, &plan, &parts.run);
+    let (root, run) = (&snapshot.root, &parts.run);
+    let collection = collection::collect_for(&config, &output, root, &plan, run, Some(file));
     let collection = collection.map_err(Stop::of_run)?;
     require_passed(&collection)?;
 
@@ -439,6 +428,7 @@ impl Stop {
                 let failed = failed.map(|(test, _)| test.clone()).collect();
                 Self::TestsFailed(mismatch.to_string(), failed)
             }
+            CollectError::Store(error) => Self::Store(error),
             error => Self::Run(error),
         }
     }
@@ -474,18 +464,9 @@ impl Stop {
                 let recovery = "Commit, ignore, or remove these files, then collect again";
                 (Cause::DirtyCheckout { paths }, reason, recovery)
             }
-            Self::Report {
-                profile,
-                report,
-                baseline,
-            } => (
+            Self::Run(error @ CollectError::ReportConflict { .. }) => (
                 Cause::ConflictingReport,
-                format!(
-                    "nextest would write the JUnit report of its profile `{profile}` to {}, which \
-                     belongs to the baseline at {}",
-                    report.display(),
-                    baseline.display()
-                ),
+                error.to_string(),
                 "Change `junit.path` in the nextest profile, or name another file with \
                  `--baseline`, then collect again",
             ),

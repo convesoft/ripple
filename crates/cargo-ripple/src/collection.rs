@@ -21,6 +21,7 @@ pub use coverage::{AttemptCoverage, Coverage};
 pub use report::RunMismatch;
 pub(crate) use report::requested;
 
+use crate::baseline::store::StoreError;
 use crate::build::{ArtifactId, BuildConfig, BuildOutput};
 use crate::nextest::{TestBinaryId, TestId, TestPlan};
 use crate::process;
@@ -66,6 +67,18 @@ pub fn collect(
     plan: &TestPlan<'_>,
     run_args: &[OsString],
 ) -> Result<Collection, CollectError> {
+    collect_for(config, output, root, plan, run_args, None)
+}
+
+/// The same, unless nextest would write its report over `baseline`.
+pub(crate) fn collect_for(
+    config: &BuildConfig,
+    output: &BuildOutput,
+    root: &Path,
+    plan: &TestPlan<'_>,
+    run_args: &[OsString],
+    baseline: Option<&Path>,
+) -> Result<Collection, CollectError> {
     if plan.tests().is_empty() {
         return Ok(Collection {
             status: None,
@@ -81,8 +94,12 @@ pub fn collect(
     }
     let mapper = coverage::Mapper::new(plan.suite().platforms(), output, root)?;
     let session = runner::Session::create(config, plan.suite().platforms())?;
-    let destination =
-        report::Destination::choose(plan.suite(), config.workspace_root(), session.directory())?;
+    let destination = report::Destination::choose(
+        plan.suite(),
+        config.workspace_root(),
+        session.directory(),
+        baseline,
+    )?;
 
     let mut command = plan.run_command();
     command
@@ -165,6 +182,14 @@ pub enum CollectError {
         reason: String,
     },
     Mismatch(Box<RunMismatch>),
+    /// The user's nextest profile writes its report over the baseline or a file that belongs to it.
+    ReportConflict {
+        profile: String,
+        report: PathBuf,
+        baseline: PathBuf,
+    },
+    /// Nothing shows whether the report would do so.
+    Store(StoreError),
 }
 
 impl From<io::Error> for CollectError {
@@ -204,6 +229,18 @@ impl fmt::Display for CollectError {
                 path.display()
             ),
             Self::Mismatch(mismatch) => mismatch.fmt(f),
+            Self::ReportConflict {
+                profile,
+                report,
+                baseline,
+            } => write!(
+                f,
+                "nextest would write the JUnit report of its profile `{profile}` to {}, which \
+                 belongs to the baseline at {}",
+                report.display(),
+                baseline.display()
+            ),
+            Self::Store(error) => error.fmt(f),
         }
     }
 }
@@ -212,6 +249,7 @@ impl std::error::Error for CollectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Store(error) => Some(error),
             _ => None,
         }
     }

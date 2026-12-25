@@ -20,13 +20,16 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quick-junit = "0.9.0"
 quote = "1"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "fallible_uint"] }
-rustix = { version = "1.1.7", features = ["event", "fs", "process"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "process", "termios"] }
 rustc-demangle = "0.1.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.1"
-signal-hook = { version = "0.4.6", default-features = false }
+signal-hook = { version = "0.4.6", default-features = false, features = ["extended-siginfo"] }
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut"] }
 target-spec = { version = "3.8.0", features = ["summaries", "custom"] }
 tempfile = "3"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+rustix = { version = "1.1.7", features = ["pty"] }
