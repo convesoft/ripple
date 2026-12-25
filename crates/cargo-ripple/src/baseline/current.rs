@@ -164,9 +164,8 @@ impl Request<'_> {
             [".cargo/config.toml", ".cargo/config"].map(|name| directory.join(name))
         });
         // A link could lead to a file that a test reads, and that file would count as read here.
-        let is_file = |path: &PathBuf| {
-            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-        };
+        let is_file =
+            |path: &PathBuf| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
         files.filter(is_file).for_each(|path| self.note(&path));
     }
 
