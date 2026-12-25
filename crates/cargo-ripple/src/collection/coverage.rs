@@ -1,6 +1,7 @@
 //! Maps LLVM profiles to the Rust items and programs that one attempt ran.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::ops::Range;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::AttemptId;
-use super::runner::toolchain_path;
+use super::runner::{Profiles, toolchain_path};
 use crate::build::{ArtifactId, BuildOutput};
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
@@ -135,19 +136,19 @@ impl Mapper {
     /// Map every attempt, several at a time.
     pub fn map(
         &self,
-        attempts: &BTreeMap<AttemptId, PathBuf>,
+        attempts: &BTreeMap<AttemptId, Profiles>,
     ) -> io::Result<BTreeMap<AttemptId, AttemptCoverage>> {
         let queue = Mutex::new(attempts.iter());
         let work = || {
             let mut mapped = Vec::new();
             loop {
                 let next = queue.lock().expect("no worker panics here").next();
-                let Some((attempt, directory)) = next else {
+                let Some((attempt, profiles)) = next else {
                     return Ok(mapped);
                 };
                 mapped.push((
                     attempt.clone(),
-                    self.attempt(&attempt.test.binary, directory)?,
+                    self.attempt(&attempt.test.binary, profiles)?,
                 ));
             }
         };
@@ -166,7 +167,8 @@ impl Mapper {
     }
 
     // @mara implements REQ-ATTRIBUTION
-    fn attempt(&self, binary: &TestBinaryId, directory: &Path) -> io::Result<AttemptCoverage> {
+    fn attempt(&self, binary: &TestBinaryId, attempt: &Profiles) -> io::Result<AttemptCoverage> {
+        let directory = &attempt.directory;
         let mut profiles = Vec::new();
         let mut empty = false;
         for entry in fs::read_dir(directory)? {
@@ -236,10 +238,7 @@ impl Mapper {
             "a program outside the instrumented build also wrote a profile"
         } else if empty {
             "a process left an empty profile"
-        } else if !coverage
-            .programs
-            .contains(&ArtifactId::Test(binary.clone()))
-        {
+        } else if !self.has_test_profile(binary, attempt, &profiles, &objects)? {
             "the test process left no profile"
         } else {
             return Ok(AttemptCoverage::Recorded(coverage));
@@ -248,6 +247,39 @@ impl Mapper {
             known: coverage,
             reason: reason.to_owned(),
         })
+    }
+
+    /// A child can run the same binary. A test can also replace itself with another
+    /// program. Both the PID and the build ID must identify the same profile.
+    fn has_test_profile(
+        &self,
+        binary: &TestBinaryId,
+        attempt: &Profiles,
+        profiles: &[OsString],
+        objects: &[&Object],
+    ) -> io::Result<bool> {
+        let test = ArtifactId::Test(binary.clone());
+        let Some(object) = objects.iter().find(|o| o.program.as_ref() == Some(&test)) else {
+            return Ok(false);
+        };
+        let prefix = format!("{}-", attempt.test_pid);
+        let from_test = |file: &OsString| file.as_encoded_bytes().starts_with(prefix.as_bytes());
+        // If only one PID wrote profiles, the merged build IDs already prove the match.
+        if profiles.iter().all(from_test) {
+            return Ok(true);
+        }
+        for file in profiles.iter().filter(|file| from_test(file)) {
+            let shown = Command::new(&self.profdata)
+                .args(["show", "--binary-ids"])
+                .arg(attempt.directory.join(file))
+                .output()?;
+            if shown.status.success()
+                && binary_ids(&String::from_utf8_lossy(&shown.stdout)).contains(&object.build_id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn add_hits(&self, coverage: &mut Coverage, export: &Export) {

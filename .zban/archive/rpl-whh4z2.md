@@ -49,3 +49,11 @@ Limits:
 - Stress runs are rejected as a mismatch.
 - An interrupted collection leaves its private directory under `target/ripple`.
 - Only Linux x86-64 was tested, without `--target`.
+
+## Review fixes
+
+Two extended integration tests failed at `ab93707`. The first starts another test in the same binary and then replaces the parent with a different instrumented program. The child supplies the expected build ID, and the replacement has the original process ID. Merging their profiles had hidden the missing parent. Ripple now requires both identifiers in a profile from the test process and returns `Incomplete` with the known hits when the parent is missing.
+
+The second passes `-vPchild` to nextest. Ripple now reads the same inherited JUnit file as it does for `-P child`. Matching any `P` in a short option would misread package or feature names.
+
+All 59 cases passed after both changes. A separate disposable check ran identically named tests in a package’s library and executable. Each result contained only its own functions and test binary.

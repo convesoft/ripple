@@ -90,11 +90,12 @@ pub fn collect(
         .status()?;
     let attempts = session.attempts(plan.suite())?;
     let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
-    if let Some(mismatch) = report::compare(status, plan.tests(), &results, &attempts.directories) {
+    let recorded = attempts.profiles.keys().cloned().collect();
+    if let Some(mismatch) = report::compare(status, plan.tests(), &results, recorded) {
         return Err(CollectError::Mismatch(Box::new(mismatch)));
     }
 
-    let coverage = mapper.map(&attempts.directories)?;
+    let coverage = mapper.map(&attempts.profiles)?;
     let mut tests: BTreeMap<_, _> = results
         .into_iter()
         .map(|(test, result)| {

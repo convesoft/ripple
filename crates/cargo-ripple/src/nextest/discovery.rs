@@ -175,17 +175,26 @@ impl Nextest {
     }
 
     /// The values of an option in `common_args`, written as two arguments or one.
-    pub(crate) fn option_values(&self, long: &str, short: Option<&str>) -> Vec<OsString> {
+    pub(crate) fn option_values(&self, long: &str, short: Option<char>) -> Vec<OsString> {
         let mut values = Vec::new();
         let mut args = self.common_args.iter();
         while let Some(arg) = args.next() {
             let Some(text) = arg.to_str() else { continue };
-            if text == long || Some(text) == short {
+            if text == long {
                 values.extend(args.next().cloned());
             } else if let Some(value) = text.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
                 values.push(value.into());
-            } else if let Some(value) = short.and_then(|short| text.strip_prefix(short)) {
-                values.push(value.strip_prefix('=').unwrap_or(value).into());
+            } else if let (Some(short), Some(flags)) = (short, text.strip_prefix('-')) {
+                // Only -v and -r take no value in both list and run. Don't mistake the
+                // P in a package or feature name (-pParser, -FPretty) for a profile.
+                let Some(value) = flags.trim_start_matches(['v', 'r']).strip_prefix(short) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    values.extend(args.next().cloned());
+                } else {
+                    values.push(value.strip_prefix('=').unwrap_or(value).into());
+                }
             }
         }
         values

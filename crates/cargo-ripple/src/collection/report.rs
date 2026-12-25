@@ -34,7 +34,7 @@ impl Destination {
     pub fn choose(suite: &TestSuite, workspace: &Path, scratch: &Path) -> io::Result<Self> {
         let nextest = suite.nextest();
         let profile = nextest
-            .option_values("--profile", Some("-P"))
+            .option_values("--profile", Some('P'))
             .into_iter()
             .next()
             .or_else(|| nextest.variable("NEXTEST_PROFILE"))
@@ -220,7 +220,7 @@ pub(super) fn compare(
     status: ExitStatus,
     planned: &BTreeSet<TestId>,
     results: &BTreeMap<TestId, TestResult>,
-    recorded: &BTreeMap<AttemptId, PathBuf>,
+    recorded: BTreeSet<AttemptId>,
 ) -> Option<RunMismatch> {
     let reported: BTreeSet<_> = results
         .iter()
@@ -231,7 +231,6 @@ pub(super) fn compare(
             })
         })
         .collect();
-    let recorded: BTreeSet<_> = recorded.keys().cloned().collect();
     let mismatch = RunMismatch {
         status,
         missing: planned

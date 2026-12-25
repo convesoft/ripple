@@ -37,6 +37,7 @@ struct Record {
     binary_id: String,
     test_name: String,
     attempt: u32,
+    test_pid: u32,
 }
 
 /// The private files of one collection. They disappear with this value.
@@ -48,8 +49,13 @@ pub(super) struct Session {
 /// What the runner saw.
 pub(super) struct Attempts {
     pub run_ids: BTreeSet<String>,
-    /// Where each attempt left its profiles.
-    pub directories: BTreeMap<AttemptId, PathBuf>,
+    pub profiles: BTreeMap<AttemptId, Profiles>,
+}
+
+/// The test and its descendants share a directory. Only the test inherits the runner's PID.
+pub(super) struct Profiles {
+    pub directory: PathBuf,
+    pub test_pid: u32,
 }
 
 impl Session {
@@ -92,7 +98,7 @@ impl Session {
     pub fn attempts(&self, suite: &TestSuite) -> io::Result<Attempts> {
         let mut attempts = Attempts {
             run_ids: BTreeSet::new(),
-            directories: BTreeMap::new(),
+            profiles: BTreeMap::new(),
         };
         for entry in std::fs::read_dir(self.directory.path().join(ATTEMPTS_NAME))? {
             let directory = entry?.path();
@@ -115,7 +121,11 @@ impl Session {
                 "two processes ran attempt {} of {}",
                 attempt.number, attempt.test
             );
-            if attempts.directories.insert(attempt, directory).is_some() {
+            let profiles = Profiles {
+                directory,
+                test_pid: record.test_pid,
+            };
+            if attempts.profiles.insert(attempt, profiles).is_some() {
                 return Err(io::Error::other(message));
             }
         }
@@ -282,6 +292,7 @@ fn attempt_directory(session: &Path) -> io::Result<PathBuf> {
         run_id: variable("NEXTEST_RUN_ID")?,
         binary_id: variable("NEXTEST_BINARY_ID")?,
         test_name: variable(TEST_NAME)?,
+        test_pid: std::process::id(),
         attempt: variable("NEXTEST_ATTEMPT")?
             .parse()
             .map_err(io::Error::other)?,

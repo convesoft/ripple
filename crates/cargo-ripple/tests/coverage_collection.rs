@@ -262,6 +262,21 @@ fn child_then_replaced() {
     replaced();
 }
 
+#[test]
+fn helper() {}
+
+#[test]
+fn same_binary_child_then_replaced() {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "helper"])
+        .status()
+        .unwrap();
+    assert!(child.success());
+    // The child has the right build ID. The program below has the right PID.
+    // Neither wrote the parent test's profile.
+    panic!("{}", Command::new(env!("CARGO_BIN_EXE_app")).arg("read").exec());
+}
+
 /// Write a profile next to the ones of this attempt.
 fn add_profile(content: &str) {
     let pattern = PathBuf::from(std::env::var_os("LLVM_PROFILE_FILE").unwrap());
@@ -396,6 +411,7 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         "outdated_program",
         "replaced",
         "retried",
+        "same_binary_child_then_replaced",
     ];
     let tests = names.map(|name| test("calls", name));
     let nextest = built.nextest(&["--test", "calls"]);
@@ -463,6 +479,15 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
     };
     assert_eq!(known.programs, [app()].into());
     assert!(known.items.contains(&item(MAIN, "read")));
+
+    let replaced = "same_binary_child_then_replaced";
+    let [AttemptCoverage::Incomplete { known, reason }] = attempts(replaced) else {
+        panic!("{:?}", attempts(replaced))
+    };
+    assert!(reason.contains("test process"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "helper")));
+    assert!(known.items.contains(&item(MAIN, "read")));
+    assert!(!known.items.contains(&item(CALLS, replaced)));
 
     let stray = fs::read_dir(built.root.join("app"))
         .unwrap()
@@ -685,13 +710,15 @@ fn results_come_only_from_the_report_of_this_run() {
          [profile.child]\ninherits = \"parent\"\ndefault-filter = \"not test(=two)\"\n\
          [[profile.child.scripts]]\nfilter = \"all()\"\nsetup = \"prepare\"\n",
     );
-    for nextest in [built.nextest(&["-P", "child"]), {
-        let mut nextest = built.nextest(&[]);
-        nextest
-            .environment
-            .insert("NEXTEST_PROFILE".into(), Some("child".into()));
-        nextest
-    }] {
+    let mut by_environment = built.nextest(&[]);
+    by_environment
+        .environment
+        .insert("NEXTEST_PROFILE".into(), Some("child".into()));
+    for nextest in [
+        built.nextest(&["-P", "child"]),
+        by_environment,
+        built.nextest(&["-vPchild"]),
+    ] {
         let report = built.root.join("kept/child/mine.xml");
         built.collect(&nextest, &plan, &[]).unwrap();
         let written = fs::read(&report).unwrap();
