@@ -3,6 +3,7 @@
 
 mod context;
 mod current;
+pub(crate) mod fit;
 pub(crate) mod history;
 mod identity;
 mod settings;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
 pub use current::{ContextError, CurrentInputs};
+pub use fit::{Differences, FitError};
 pub use history::Relation;
 pub use identity::Identity;
 

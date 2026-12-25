@@ -162,19 +162,33 @@ pub enum Reason<'a> {
     },
 }
 
+/// The caller could not list the tests. The first step still has its result.
+#[derive(Clone, Debug)]
+pub struct Unlisted<'a, E> {
+    /// Every changed path.
+    pub changes: BTreeMap<&'a SourcePath, PathEffect<'a>>,
+    pub error: E,
+}
+
 /// Give each changed path its effect. If all are bounded, call `list` and judge each eligible test.
 /// `list` usually builds the tests, so an unbounded change must not reach it.
 // @mara implements ADR-CHANGE-EFFECTS
 pub fn select<'a, E>(
     comparison: Comparison<'a>,
     list: impl FnOnce() -> Result<Listing, E>,
-) -> Result<Selection<'a>, E> {
+) -> Result<Selection<'a>, Unlisted<'a, E>> {
     let Effects { paths, differing } = Effects::of(comparison);
     let unbounded = |path: &PathEffect| matches!(path.effect, Effect::Unbounded { .. });
     let answer = if paths.values().any(unbounded) {
         Answer::FullSuite
     } else {
-        let Listing { eligible, rules } = list()?;
+        let Listing { eligible, rules } = match list() {
+            Ok(listing) => listing,
+            Err(error) => {
+                let changes = paths;
+                return Err(Unlisted { changes, error });
+            }
+        };
         let tests = eligible.into_iter().filter_map(|test| {
             let reasons = reasons(&test, comparison.baseline, &paths, &differing, &rules);
             Some((test, Reasons::new(reasons)?))

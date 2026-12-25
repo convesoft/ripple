@@ -607,7 +607,7 @@ impl Stop {
 }
 
 impl TestName {
-    fn of(test: &TestId) -> Self {
+    pub(crate) fn of(test: &TestId) -> Self {
         Self {
             package: test.binary.package.0.clone(),
             binary: test.binary.nextest_id.clone(),

@@ -6,10 +6,12 @@ pub mod capabilities;
 pub mod collect;
 pub mod collection;
 pub mod config;
+pub mod decision;
 pub mod items;
 pub mod nextest;
 mod process;
 pub mod report;
+pub mod select;
 pub mod selection;
 pub mod status;
 

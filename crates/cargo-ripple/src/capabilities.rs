@@ -13,10 +13,11 @@ use crate::config::CONFIGURATION_VERSION;
 use crate::report::{
     Content, EXIT_STATUS_VERSION, Failure, FailureCode, PreviousBaseline, Report, Usage,
 };
+use crate::select::Selected;
 use crate::status::Status;
 
 /// The commands of this build. A test of the binary compares them with its parser.
-pub const OPERATIONS: &[&str] = &["capabilities", "collect", "status"];
+pub const OPERATIONS: &[&str] = &["capabilities", "collect", "select", "status"];
 
 /// Optional behavior that a caller can reach through one of the [`OPERATIONS`].
 ///
@@ -66,6 +67,7 @@ pub fn capabilities() -> Report<Capabilities> {
                 reports: BTreeMap::from([
                     version_of::<Capabilities>(),
                     version_of::<Collected>(),
+                    version_of::<Selected>(),
                     version_of::<Status>(),
                     version_of::<Usage>(),
                 ]),
