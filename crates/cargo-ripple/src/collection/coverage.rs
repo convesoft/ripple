@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -150,14 +150,14 @@ impl Snapshot {
                         .directory
                         .path()
                         .join(raw_name(snapshot.profiles.len()));
-                    // An empty copy is written again or removed with the directory.
-                    if io::copy(&mut profile, &mut File::create(copy)?)? == 0 {
-                        snapshot.lost = Some("a process left an empty profile".to_owned());
-                    } else {
-                        snapshot.profiles.push(name);
+                    // An empty or partial copy is written again or removed with the directory.
+                    match copy_profile(&mut profile, &mut File::create(copy)?)? {
+                        Ok(0) => snapshot.lost = Some("a process left an empty profile".to_owned()),
+                        Ok(_) => snapshot.profiles.push(name),
+                        Err(error) => snapshot.lost = Some(unreadable(&error)),
                     }
                 }
-                Err(error) => snapshot.lost = Some(format!("a profile is unreadable: {error}")),
+                Err(error) => snapshot.lost = Some(unreadable(&error)),
             }
         }
         if owner.is_none() {
@@ -170,6 +170,31 @@ impl Snapshot {
         let mut command = Command::new(tool);
         command.current_dir(self.directory.path());
         command
+    }
+}
+
+fn unreadable(error: &io::Error) -> String {
+    format!("a profile is unreadable: {error}")
+}
+
+/// Returns the number of bytes copied. A profile that cannot be read costs its own hits, so that
+/// error is the inner one. A copy that cannot be written stops the collection.
+fn copy_profile(
+    profile: &mut impl Read,
+    copy: &mut impl Write,
+) -> io::Result<Result<u64, io::Error>> {
+    let mut buffer = vec![0; 1 << 16];
+    let mut copied = 0;
+    loop {
+        match profile.read(&mut buffer) {
+            Ok(0) => return Ok(Ok(copied)),
+            Ok(count) => {
+                copy.write_all(&buffer[..count])?;
+                copied += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Ok(Err(error)),
+        }
     }
 }
 
@@ -582,6 +607,41 @@ mod tests {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
     use super::*;
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("failed"))
+        }
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // @mara verifies REQ-PROFILE-RECOVERY
+    #[test]
+    fn only_a_copy_that_cannot_be_written_stops_the_collection() {
+        let mut copy = Vec::new();
+        // The profile fails after its first bytes. What was copied is not a profile.
+        let lost = copy_profile(&mut b"start".chain(Failing), &mut copy).unwrap();
+        assert_eq!(lost.unwrap_err().to_string(), "failed");
+        assert_eq!(
+            copy_profile(&mut &b"whole"[..], &mut copy)
+                .unwrap()
+                .unwrap(),
+            5
+        );
+        assert_eq!(copy_profile(&mut &b""[..], &mut copy).unwrap().unwrap(), 0);
+        assert!(copy_profile(&mut &b"whole"[..], &mut Failing).is_err());
+    }
 
     // @mara verifies ADR-PROFILE-CHECKS
     #[test]
