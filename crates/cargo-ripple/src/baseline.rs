@@ -108,10 +108,12 @@ pub enum Gap {
     NoProfile,
     /// No profile of an attempt was readable.
     UnusableProfile,
-    /// Some profiles of an attempt were unreadable.
-    PartialProfile,
-    /// A hit names a file outside the root, for example through `--remap-path-prefix`. No
-    /// input can stand for that file.
+    /// An attempt kept some hits and is known to have lost others. The collection reports why.
+    LostHits,
+    /// A hit matches no compiled file, for example after `--remap-path-prefix`. Nothing tells
+    /// which input ran.
+    UnresolvedSource,
+    /// A hit names a compiled file outside the root. No input can stand for that file.
     OutsideRoot,
 }
 
@@ -178,7 +180,7 @@ impl TestCoverage {
             let coverage = match attempt {
                 AttemptCoverage::Recorded(coverage) => coverage,
                 AttemptCoverage::Incomplete { known, .. } => {
-                    gaps.insert(Gap::PartialProfile);
+                    gaps.insert(Gap::LostHits);
                     known
                 }
                 AttemptCoverage::Missing => {
@@ -191,6 +193,9 @@ impl TestCoverage {
                 }
             };
             usable = true;
+            if !coverage.unresolved.is_empty() {
+                gaps.insert(Gap::UnresolvedSource);
+            }
             if !known.add(coverage, snapshot) {
                 gaps.insert(Gap::OutsideRoot);
             }
@@ -204,7 +209,7 @@ impl TestCoverage {
 }
 
 impl Hits {
-    /// `false` if a hit names a file outside the root, which nothing here can record.
+    /// `false` if a compiled file with hits lies outside the root, which nothing here can record.
     fn add(&mut self, coverage: &Coverage, snapshot: &WorkspaceSnapshot) -> bool {
         for id in &coverage.items {
             let hashes: BTreeSet<_> = match snapshot.inputs.get(&id.source) {

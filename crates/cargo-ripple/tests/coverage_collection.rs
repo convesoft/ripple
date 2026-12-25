@@ -585,7 +585,8 @@ fn a_remapped_hit_stays_visible_even_if_the_destination_exists() {
         .unwrap();
     assert!(result.tests[&one].passed);
     let hits = recorded(&result.tests[&one].attempts[0]);
-    assert_eq!(hits.unmapped, [copy.join(path)].into());
+    assert_eq!(hits.unresolved, [copy.join(path)].into());
+    assert!(hits.unmapped.is_empty());
     assert!(hits.items.is_empty());
 }
 

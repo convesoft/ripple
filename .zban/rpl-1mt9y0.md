@@ -19,3 +19,5 @@ See [REQ-PROFILE-RECOVERY, REQ-COLLECTION-RESULTS, RISK-LOST-CHILD](../docs/coll
 ## Shared contracts
 
 `baseline::TestCoverage::of` turns the attempts of a test into complete, incomplete, or missing coverage ([ADR-BASELINE-VALUE](../docs/baseline.mara.md)). Keep the meaning of each `AttemptCoverage` variant, or change both together.
+
+`Gap::LostHits` covers every incomplete attempt without naming its cause. If status needs the cause, give `AttemptCoverage::Incomplete` a fixed code and add the matching `Gap` values.

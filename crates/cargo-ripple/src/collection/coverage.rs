@@ -27,9 +27,12 @@ pub struct Coverage {
     /// Test binaries, executables and examples that ran, including as copies. Loading a shared
     /// library does not count as running a program that links it.
     pub programs: BTreeSet<ArtifactId>,
-    /// Files with hits that match no known item. This includes macros outside every
-    /// function, generated code and source paths rewritten by the compiler.
+    /// Compiled files with hits that match no known item, such as a macro outside every
+    /// function. Canonical paths.
     pub unmapped: BTreeSet<PathBuf>,
+    /// Paths with hits that match no compiled file, as LLVM names them. This includes generated
+    /// code and source paths rewritten by the compiler. Nothing tells which file ran.
+    pub unresolved: BTreeSet<PathBuf>,
 }
 
 /// Only `Recorded` can support leaving a test out.
@@ -336,7 +339,7 @@ impl Mapper {
                     .entry(path)
                     .or_insert_with(|| self.sources.get_key_value(&path.canonicalize().ok()?));
                 let Some((path, source)) = *source else {
-                    coverage.unmapped.insert(path.clone());
+                    coverage.unresolved.insert(path.clone());
                     continue;
                 };
                 let range = source.range((line, column), (end_line, end_column));

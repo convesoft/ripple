@@ -73,8 +73,9 @@ impl Encoder {
             self.number(match gap {
                 Gap::NoProfile => 0,
                 Gap::UnusableProfile => 1,
-                Gap::PartialProfile => 2,
-                Gap::OutsideRoot => 3,
+                Gap::LostHits => 2,
+                Gap::UnresolvedSource => 3,
+                Gap::OutsideRoot => 4,
             });
         }
     }
@@ -96,6 +97,7 @@ impl Encoder {
         self.positions(&items.outside_positions);
         self.number(items.functions.len());
         for function in &items.functions {
+            self.path(function.item.id.source.as_path());
             self.bytes(&function.item.id.qualified_name);
             self.bytes(function.item.hash.as_bytes());
             let range = function.item.byte_range();
@@ -110,7 +112,8 @@ impl Encoder {
                 });
             }
             self.positions(&function.positions);
-            self.number(function.macro_scope.map_or(0, |scope| scope + 1));
+            self.number(usize::from(function.macro_scope.is_some()));
+            self.number(function.macro_scope.unwrap_or_default());
             self.bytes(function.context.as_bytes());
             self.bytes(function.resolution.as_bytes());
         }

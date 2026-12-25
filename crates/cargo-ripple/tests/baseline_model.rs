@@ -151,6 +151,13 @@ fn each_kind_of_evidence_changes_the_identity() {
         other.content = original.content;
         b.inputs.insert(path("src/io.rs"), Input::Rust(other));
     });
+    change("stored item source", &|b| {
+        let Some(Input::Rust(source)) = b.inputs.get_mut(&path("src/io.rs")) else {
+            panic!("no Rust input");
+        };
+        let moved = RustSource::parse(path("src/other.rs"), SOURCE.as_bytes());
+        source.items = moved.items;
+    });
     change("unparsed input", &|b| {
         let Some(Input::Rust(source)) = b.inputs.get_mut(&path("src/io.rs")) else {
             panic!("no Rust input");
@@ -290,7 +297,7 @@ fn the_attempts_of_a_test_combine_into_one_outcome() {
     let TestCoverage::Incomplete { gaps, .. } = recovered else {
         panic!("a truncated profile cannot give complete coverage");
     };
-    assert_eq!(gaps, [Gap::PartialProfile].into());
+    assert_eq!(gaps, [Gap::LostHits].into());
 
     let lost = TestCoverage::of(&[AttemptCoverage::Missing, unusable], &snapshot);
     let gaps = BTreeSet::from([Gap::NoProfile, Gap::UnusableProfile]);
@@ -314,9 +321,10 @@ fn stored_hits_name_no_local_directory() {
         programs: [program()].into(),
         unmapped: [
             PathBuf::from("/home/a/project/build.rs"),
-            PathBuf::from("/home/a/.cargo/registry/src/dep/lib.rs"),
+            PathBuf::from("/home/a/shared/lib.rs"),
         ]
         .into(),
+        unresolved: BTreeSet::new(),
     };
 
     let stored = TestCoverage::of(&[AttemptCoverage::Recorded(coverage.clone())], &snapshot);
@@ -335,8 +343,20 @@ fn stored_hits_name_no_local_directory() {
         unmapped: [PathBuf::from("/home/a/project/build.rs")].into(),
         ..coverage
     };
-    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(inside)], &snapshot);
+    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(inside.clone())], &snapshot);
     assert!(matches!(stored, TestCoverage::Complete(_)));
+
+    // A remapped path can point into the root. It still names no file that the build compiled.
+    let remapped = Coverage {
+        unresolved: [PathBuf::from("/home/a/project/copy/io.rs")].into(),
+        ..inside
+    };
+    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(remapped)], &snapshot);
+    let TestCoverage::Incomplete { known, gaps } = &stored else {
+        panic!("an unresolved hit was taken for evidence: {stored:?}");
+    };
+    assert_eq!(*gaps, [Gap::UnresolvedSource].into());
+    assert!(!known.files.contains(&path("copy/io.rs")));
 }
 
 // @mara verifies ADR-BASELINE-VALUE
