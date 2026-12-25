@@ -135,6 +135,22 @@ impl Request<'_> {
             versions.insert(first_line(&output));
             hosts.insert(host.to_owned());
         }
+        // A wrapper outside the checkout, such as a compiler cache, has another place on each
+        // machine, so its file name stands for it. Inside the checkout the place tells two apart.
+        for (name, value) in &mut sources {
+            let is_wrapper = matches!(
+                name.strip_prefix("CARGO_BUILD_").unwrap_or(name),
+                "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "build.rustc-wrapper"
+                    | "build.rustc-workspace-wrapper"
+            );
+            let path = value.as_str().map(Path::new);
+            let outside = path.filter(|path| path.is_absolute() && !path.starts_with(self.root));
+            if let (true, Some(file)) = (is_wrapper, outside.and_then(Path::file_name)) {
+                *value = text_of(file).into();
+            }
+        }
         // These name one program. The command of a runner has arguments.
         self.hide(&mut sources, |name| {
             matches!(

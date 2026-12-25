@@ -1104,6 +1104,46 @@ fn equal_checkouts_in_two_places_agree() {
     assert_eq!(flags, "{\"RUSTFLAGS\":\"-L<root>/lib\"}");
 }
 
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_wrapper_outside_the_checkout_counts_by_its_file_name() {
+    let mut project = Project::new();
+    let root = project.root();
+    let outside = project.dir.path().join("outside");
+    let mut context = |wrapper: &Path| {
+        project.set("RUSTC_WRAPPER", wrapper.to_str());
+        project.context(&root, &[])
+    };
+    let cache = context(&outside.join("bin/cache"));
+    // A compiler cache has another place on each machine.
+    assert_eq!(
+        cache.differences(&context(&outside.join("other/cache"))),
+        []
+    );
+    let toolchain = cache.0[&InputName::Toolchain].to_string();
+    assert!(
+        toolchain.contains("\"RUSTC_WRAPPER\":\"cache\""),
+        "{toolchain}"
+    );
+    let named = |other: &Context| {
+        let differences = cache.differences(other);
+        differences
+            .iter()
+            .map(|mismatch| mismatch.input.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        named(&context(&outside.join("bin/another"))),
+        [InputName::Toolchain]
+    );
+    // Inside the checkout, the place tells two wrappers of one name apart.
+    let inside = context(&root.join("tools/cache"));
+    assert_eq!(named(&inside), [InputName::Toolchain]);
+    let differences = inside.differences(&context(&root.join("other/cache")));
+    assert_eq!(differences.len(), 1, "{differences:?}");
+}
+
 // @mara verifies ADR-STATUS-STATES
 #[test]
 fn a_cargo_that_cannot_show_its_configuration_is_an_error() {
