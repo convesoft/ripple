@@ -31,11 +31,18 @@ See [ADR-CONTEXT-INPUTS, REQ-CONTEXT](../docs/baseline.mara.md), [ADR-RUN-EVIDEN
 
 ## Summary of Changes
 
-The input `nextest-profile` no longer holds the settings of nextest's JUnit report. `JUNIT_REPORT` in `src/baseline/current.rs` names all six keys that nextest 0.9.152 has under `junit`: `path`, `report-name`, `store-success-output`, `store-failure-output`, `report-skipped`, and `flaky-fail-status`. Ripple removes them from profiles, overrides, and setup scripts, in the repository's configuration and in tool configurations. An unknown key under `junit` and every setting beside it still count. ADR-CONTEXT-INPUTS states the rule.
+The input `nextest-profile` no longer holds the settings of nextest's JUnit report that change no result. `src/baseline/current.rs` lists the keys for each place where nextest 0.9.152 reads them:
+
+- Profiles: `path`, `report-name`, `store-success-output`, `store-failure-output`, `report-skipped`
+- Overrides: `store-success-output`, `store-failure-output`, `report-skipped`
+- Setup scripts, under `[scripts.setup.<name>]` or the deprecated `[script.<name>]`: `store-success-output`, `store-failure-output`
+
+This applies to the repository's configuration and to tool configurations. Any other key under `junit` and every setting beside it still count. So does `flaky-fail-status`, because with `"success"` the report shows a flaky failure as passed, and Ripple then reports another outcome. `rpl-bsvv8r` tracks that defect. ADR-CONTEXT-INPUTS states the rule.
 
 Proof: `pnpm run checks` passes. Before the fix, these tests failed with the reason `nextest-profile`, and they pass now:
 
 - `the_junit_report_is_no_input_but_everything_beside_it_is` in `tests/baseline_status.rs`
+- `only_the_output_settings_of_a_setup_script_are_no_input` in `tests/baseline_status.rs`
 - `a_caller_can_choose_another_report_for_each_run` in `tests/run_command.rs`
 - `each run can write its report to a path of its own` in `packages/ripple/tests/task-runner.test.ts`
 
@@ -43,6 +50,7 @@ A report over the baseline or in the place of a directory is still refused, now 
 
 Ruled out:
 
+- The first version left out all six keys in every place. A review found that this ignored `flaky-fail-status` and keys that nextest does not read there, and missed `[script.<name>]`.
 - Removing the whole `junit` table would also ignore a key that a later nextest adds, whatever it does.
 - Ignoring tool configurations would miss their filters, overrides, and scripts.
 - Leaving out `store.dir` is not needed. It moves everything that nextest stores, not only the report.

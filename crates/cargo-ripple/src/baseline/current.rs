@@ -683,20 +683,22 @@ fn real(path: &Path) -> PathBuf {
         })
 }
 
-/// The settings of nextest's JUnit report. Nextest reads them only to write the report, so they
-/// change neither which tests exist or are eligible nor what they execute.
-const JUNIT_REPORT: [&str; 6] = [
-    // Where the report goes, and its name.
+/// The settings of nextest's JUnit report that change neither which tests exist or are eligible, nor
+/// what they execute, nor their result in the report. Each place has the keys that nextest reads
+/// there. `flaky-fail-status` is not among them, because it can report a failed test as passed.
+const PROFILE_JUNIT: [&str; 5] = [
     "path",
     "report-name",
-    // Whether it holds the output of a test or a setup script.
     "store-success-output",
     "store-failure-output",
-    // Whether it lists the tests that did not run.
     "report-skipped",
-    // How it shows a flaky test that nextest counts as failed. `flaky-result` decides that.
-    "flaky-fail-status",
 ];
+const OVERRIDE_JUNIT: [&str; 3] = [
+    "store-success-output",
+    "store-failure-output",
+    "report-skipped",
+];
+const SETUP_SCRIPT_JUNIT: [&str; 2] = ["store-success-output", "store-failure-output"];
 
 /// Drop what only decides when and how often a test runs or what the JUnit report holds, and every
 /// table that this leaves empty.
@@ -711,27 +713,23 @@ fn drop_without_effect(config: &mut toml::Table) {
         groups.retain(|_, group| !empty(group));
     }
     let setup = config.get_mut("scripts").and_then(|it| it.get_mut("setup"));
-    if let Some(toml::Value::Table(scripts)) = setup {
-        for (_, script) in scripts.iter_mut() {
-            if let Some(script) = script.as_table_mut() {
-                drop_junit_report(script);
-            }
-        }
-    }
+    drop_setup_script_junit(setup);
+    // Nextest still accepts the old name of the table.
+    drop_setup_script_junit(config.get_mut("script"));
     if let Some(toml::Value::Table(profiles)) = config.get_mut("profile") {
         for (_, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_table_mut() else {
                 continue;
             };
             drop_retries_and_threads(profile);
-            drop_junit_report(profile);
+            drop_junit(profile, &PROFILE_JUNIT);
             if let Some(toml::Value::Array(overrides)) = profile.get_mut("overrides") {
                 overrides.retain_mut(|item| {
                     let Some(item) = item.as_table_mut() else {
                         return true;
                     };
                     drop_retries_and_threads(item);
-                    drop_junit_report(item);
+                    drop_junit(item, &OVERRIDE_JUNIT);
                     // The rest only says where the override applies.
                     item.keys().any(|key| key != "filter" && key != "platform")
                 });
@@ -751,9 +749,19 @@ fn drop_retries_and_threads(table: &mut toml::Table) {
     }
 }
 
-fn drop_junit_report(table: &mut toml::Table) {
+fn drop_setup_script_junit(scripts: Option<&mut toml::Value>) {
+    if let Some(toml::Value::Table(scripts)) = scripts {
+        for (_, script) in scripts.iter_mut() {
+            if let Some(script) = script.as_table_mut() {
+                drop_junit(script, &SETUP_SCRIPT_JUNIT);
+            }
+        }
+    }
+}
+
+fn drop_junit(table: &mut toml::Table, names: &[&str]) {
     if let Some(toml::Value::Table(report)) = table.get_mut("junit") {
-        report.retain(|name, _| !JUNIT_REPORT.iter().any(|key| name == *key));
+        report.retain(|name, _| !names.contains(&name));
         if report.is_empty() {
             table.remove("junit");
         }
