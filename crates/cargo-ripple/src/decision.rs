@@ -3,11 +3,13 @@
 //! here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::baseline::fit::{Differences, Fit, FitError, Place};
 use crate::baseline::store::{BaselineFiles, StoreError, load};
 use crate::baseline::{Baseline, Context, Identity};
+use crate::collection::requested;
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
@@ -112,7 +114,7 @@ pub fn decide<T>(
     };
     let mut suite = None;
     let (effects, answer) = compared.select(&baseline, Judged::Eligible, &mut suite, || {
-        list(nextest).map_err(Stop::Discovery)
+        list(nextest, &compared.fit.workspace.root, &file).map_err(Stop::Discovery)
     });
     let effects = effects.into_iter();
     let changes = effects.map(|(path, effect)| (path, (&compared.changes[path], effect)));
@@ -125,10 +127,17 @@ pub fn decide<T>(
     }))
 }
 
-/// Build the tests that `nextest` requests and list them.
-pub(crate) fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
+/// Build the tests that `nextest` requests and list them, unless that would damage `baseline`.
+pub(crate) fn list(
+    nextest: &Nextest,
+    workspace: &Path,
+    baseline: &Path,
+) -> Result<TestSuite, DiscoveryError> {
     // Unsorted, the caller's filters would count as part of the build and of each rule.
     let request = nextest.for_listing().map_err(DiscoveryError::Unsupported)?;
+    let report = requested(&request, workspace).map_err(DiscoveryError::Unsupported)?;
+    let apart = report.require_listing_apart(baseline);
+    apart.map_err(|error| DiscoveryError::Unsupported(io::Error::other(error)))?;
     request.discover()
 }
 

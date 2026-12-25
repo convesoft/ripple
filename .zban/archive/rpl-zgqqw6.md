@@ -1,10 +1,11 @@
 ---
 title: Handle unusual JUnit destinations and tool configurations safely
-status: todo
+status: done
 type: bug
 parent: rpl-9ybw0t
 discovered_from: rpl-nwp9nj
 created_at: 2026-12-25T15:05:29Z
+closed_at: 2026-12-25T16:07:11Z
 ---
 
 `Destination::choose` in `crates/cargo-ripple/src/collection/report.rs` accepts three setups that it cannot handle. `run` and `collect --full` share it.
@@ -38,7 +39,22 @@ Pass `--tool-config-file ripple:<path>` with a profile that writes no JUnit repo
 
 ## Tasks
 
-- [ ] Refuse a report whose directories would take the place of the baseline or a file that belongs to it.
-- [ ] Refuse a report destination that is not a regular file, without opening it.
-- [ ] Keep Ripple's tool configuration apart from one that the caller names `ripple`, or refuse that name with a clear reason.
-- [ ] Test each case through `run` and `collect --full`, and remove the limits from ADR-RUN-REPORT.
+- [x] Refuse a report whose directories would take the place of the baseline or a file that belongs to it.
+- [x] Refuse a report destination that is not a regular file, without opening it.
+- [x] Keep Ripple's tool configuration apart from one that the caller names `ripple`, or refuse that name with a clear reason.
+- [x] Test each case through `run` and `collect --full`, and remove the limits from ADR-RUN-REPORT.
+
+## Summary of Changes
+
+- A report whose directories would take the place of the baseline or a file that belongs to it is refused. Ripple walks the path as nextest creates it, so a directory before a `..` counts. This also covers the store of nextest, `<store.dir>/<profile>`, which nextest creates for every profile with a report, even to list tests. The original report did not name that case. `run` and `select` check it before a listing.
+- A destination that exists and is not a regular file is refused without being opened. Ripple reads the report with `open_file`, so a pipe that appears during the run cannot block it either.
+- Ripple gives its tool configuration the first free name among `ripple`, `ripple-1`, and so on.
+- Items: ADR-RUN-REPORT, ADR-COLLECT-REPORT, ADR-RUN-EVIDENCE, REQ-READ-ONLY.
+
+Proof: `pnpm run checks` passed, 271 of 271 tests. The new cases failed on 2eaa3ad. Without the check before a listing, the store check, the check for a regular file, or `open_file`, a regression test fails or hangs. With the real nextest and a pipe that a test creates at the destination, SIGTERM ended `run` after 14 seconds.
+
+Ruled out:
+
+- `open_file` alone does not solve the pipe. Ripple would go on, and nextest would then wait for a reader.
+- Refusing the tool name `ripple` is not needed, because nextest accepts any other free name.
+- Overriding `store.dir` in Ripple's tool configuration does not work, because the user's file has priority.

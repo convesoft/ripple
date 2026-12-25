@@ -425,6 +425,7 @@ fn replace(
     let report = report.map_err(|error| Stop::Context(error.into()))?;
     // The run checks this again, since the build can change it. This spares the user the wait.
     report.require_apart(file).map_err(Stop::of_run)?;
+    report.require_regular().map_err(Stop::of_run)?;
     let lockfile = base.workspace.join("Cargo.lock");
     let had_lockfile = base.root.join(&lockfile).exists();
     // Cargo resolves the dependencies here and writes a missing lockfile. Everything below
@@ -678,8 +679,14 @@ impl Stop {
             Self::Run(error @ CollectError::ReportConflict { .. }) => (
                 Cause::ConflictingReport,
                 error.to_string(),
-                "Change `junit.path` in the nextest profile, or name another file with \
-                 `--baseline`, then collect again",
+                "Change `junit.path` or `store.dir` in the nextest configuration, or name \
+                 another file with `--baseline`, then collect again",
+            ),
+            Self::Run(error @ CollectError::UnusableReport { .. }) => (
+                Cause::ConflictingReport,
+                error.to_string(),
+                "Change `junit.path` in the nextest profile, or move away what is at this path, \
+                 then collect again",
             ),
             Self::Setup(error) => (
                 Cause::SetupFailed,
