@@ -12,6 +12,9 @@ use cargo_ripple::baseline::store::DEFAULT_PATH;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value as Json, json};
 
+#[path = "common/bounded.rs"]
+mod bounded;
+use bounded::bounded;
 mod common;
 use common::{git, write};
 #[path = "common/listing.rs"]
@@ -95,9 +98,25 @@ case "$1 $2 $MODE" in
     "nextest run add") exec cargo "$@" -E 'test(ignored)' ;;
     "nextest run break") exit 101 ;;
     "nextest run skip") exit 0 ;;
+    "nextest run pipe") mkfifo target/nextest/ci/junit.xml; exit 0 ;;
+    "nextest run wait")
+        mkfifo target/nextest/ci/junit.xml
+        echo $$ > "$SCRATCH/staged"; mv "$SCRATCH/staged" "$SCRATCH/blocked"
+        exec cat /dev/null > target/nextest/ci/junit.xml ;;
     "nextest run damage") echo '<testsuites' > target/nextest/ci/junit.xml; exit 0 ;;
 esac
 exec cargo "$@"
+"#;
+
+/// Replaces the configuration of nextest during a build with `late.toml`, unless that is empty.
+const BUILD_SCRIPT: &str = r#"fn main() {
+    let late = std::path::PathBuf::from(std::env::var_os("SCRATCH").unwrap()).join("late.toml");
+    println!("cargo::rerun-if-changed={}", late.display());
+    let config = std::fs::read_to_string(late).unwrap();
+    if !config.is_empty() {
+        std::fs::write("../.config/nextest.toml", config).unwrap();
+    }
+}
 "#;
 
 const ELIGIBLE: [&str; 4] = [
@@ -207,7 +226,7 @@ impl Project {
             (listing(store.parent().unwrap()), lockfile)
         };
         let before = state();
-        let output = self.command(RIPPLE, args).output().unwrap();
+        let output = bounded(self.command(RIPPLE, args));
         assert_eq!(before, state(), "{output:?}");
         self.assert_no_temporary_files();
         assert!(!self.base.join("profiled").exists());
@@ -261,6 +280,14 @@ impl Project {
         assert_eq!(report["executed"], names.len());
         assert!(differences(&report).iter().all(Vec::is_empty));
         names
+    }
+}
+
+fn wait_until(failure: &str, mut done: impl FnMut() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(120);
+    while !done() {
+        assert!(Instant::now() < limit, "{failure}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -554,6 +581,185 @@ fn an_error_of_select_or_a_report_over_the_baseline_runs_nothing() {
     assert_eq!(project.take_ran(), [""; 0]);
 }
 
+/// Nextest creates the directories on the way to its report, and its store before it lists tests.
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn nextest_creates_no_directory_in_the_place_of_a_baseline_file() {
+    let project = collected(&[]);
+    let report = |path: &str| format!("[profile.default.junit]\npath = \"{path}\"\n");
+    let store = "[store]\ndir = \"target/ripple/baseline.sqlite-wal\"\n";
+    for (config, name) in [
+        (report("../../ripple/baseline.sqlite-wal/junit.xml"), "-wal"),
+        (
+            report("../../ripple/baseline.sqlite-shm/a/junit.xml"),
+            "-shm",
+        ),
+        (
+            report("../../ripple/baseline.sqlite.lock/junit.xml"),
+            ".lock",
+        ),
+        // Nextest creates this directory too, although the report lies elsewhere.
+        (
+            report("../../ripple/baseline.sqlite-journal/../../junit.xml"),
+            "-journal",
+        ),
+        (store.to_owned(), "-wal"),
+        (format!("{store}{}", report("../../../junit.xml")), "-wal"),
+    ] {
+        project.write("ws/.config/nextest.toml", &config);
+        let report = project.run(&[]);
+        assert_eq!(report["outcome"], "error", "{report}");
+        let name = format!("ripple/baseline.sqlite{name}, which belongs to the baseline");
+        assert!(reason(&report).contains(&name), "{report}");
+    }
+
+    // This baseline fits, so the tests are listed for the selection.
+    let elsewhere = [
+        "collect",
+        "--full",
+        "--baseline",
+        "target/other.sqlite",
+        "--json",
+    ];
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "change"]);
+    let output = project.command(RIPPLE, &elsewhere).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::remove_file(project.base.join("profiled")).unwrap();
+    let target = project.root().join("target");
+    fs::copy(
+        target.join("other.sqlite"),
+        project.root().join(DEFAULT_PATH),
+    )
+    .unwrap();
+    fs::remove_dir_all(target.join("ripple/baseline.sqlite-wal")).unwrap();
+    project.take_ran();
+    project.edit("{ 1 }", "{ 9 }");
+    for command in ["select", "run"] {
+        let output = project.untouched(&[command, "--json"]);
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(&report).contains("baseline.sqlite-wal"), "{report}");
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+/// The first listing builds the tests, so a build script can change what the second one reads.
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_build_cannot_lead_the_store_of_nextest_to_the_baseline() {
+    let project = checkout();
+    project.write("ws/app/build.rs", BUILD_SCRIPT);
+    project.write("late.toml", "");
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "change"]);
+    let collect = project.command(RIPPLE, &["collect", "--full", "--json"]);
+    let output = bounded(collect);
+    assert!(output.status.success(), "{output:?}");
+    fs::remove_file(project.base.join("profiled")).unwrap();
+    project.take_ran();
+    project.edit("{ 1 }", "{ 9 }");
+
+    for command in ["select", "run"] {
+        let config = "[store]\ndir = \"target/ripple/baseline.sqlite-wal\"\n\
+                      [profile.default.junit]\npath = \"../../../junit.xml\"\n";
+        project.write("late.toml", config);
+        let output = project.untouched(&[command, "--json"]);
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["outcome"], "error", "{report}");
+        let name = "ripple/baseline.sqlite-wal, which belongs to the baseline";
+        assert!(reason(&report).contains(name), "{report}");
+        let used = fs::read_to_string(project.root().join(".config/nextest.toml")).unwrap();
+        assert_eq!(used, config, "the build changed nothing");
+        git(&project.root(), &["checkout", "-q", "--", ".config"]);
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+/// Nextest creates the missing directory first, so the path then leads to what exists.
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_looks_for_a_pipe_where_nextest_will_write_the_report() {
+    let project = collected(&[]);
+    let store = project.root().join("target/nextest/default");
+    fs::create_dir_all(store.join("directory")).unwrap();
+    let made = Command::new("mkfifo").arg(store.join("pipe")).status();
+    assert!(made.unwrap().success());
+    for name in ["pipe", "directory"] {
+        let config = format!("[profile.default.junit]\npath = \"missing/../{name}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        let report = project.run(&[]);
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(&report).contains("not a regular file"), "{report}");
+        assert!(!store.join("missing").exists());
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_never_waits_for_a_pipe_in_the_place_of_the_report() {
+    let mut project = checkout();
+    project.wrap_cargo();
+    let ci = ["--", "--profile", "ci"];
+    let pipe = project.root().join("target/nextest/ci/junit.xml");
+    fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    project.mode("");
+    let report = project.run(&ci);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(reason(&report).contains("not a regular file"), "{report}");
+    assert_no_results(&report, &ELIGIBLE[..3]);
+    assert_eq!(project.take_ran(), [""; 0]);
+
+    // The pipe appears while nextest runs.
+    fs::remove_file(&pipe).unwrap();
+    project.mode("pipe");
+    let report = project.run(&ci);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(reason(&report).contains("not a regular file"), "{report}");
+
+    // Nextest waits for a reader of the pipe until a signal stops it.
+    fs::remove_file(&pipe).unwrap();
+    project.mode("wait");
+    let mut command = project.command(RIPPLE, &["run", "--json", "--", "--profile", "ci"]);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut ripple = command.spawn().unwrap();
+    wait_until("nextest did not start", || {
+        project.base.join("blocked").exists()
+    });
+    kill_process(Pid::from_child(&ripple), Signal::TERM).unwrap();
+    wait_until("SIGTERM did not end the run", || {
+        ripple.try_wait().unwrap().is_some()
+    });
+    let output = ripple.wait_with_output().unwrap();
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reason(&report), "SIGTERM stopped the run");
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-RUN-EVIDENCE
+#[test]
+fn a_caller_can_name_a_tool_configuration_like_that_of_ripple() {
+    let project = checkout();
+    project.write("tool.toml", "[profile.tool]\nretries = 1\n");
+    project.write("other.toml", "");
+    let file = |name: &str| project.base.join(name).display().to_string();
+    let first = format!("ripple:{}", file("tool.toml"));
+    let second = format!("ripple-1:{}", file("other.toml"));
+    let option = "--tool-config-file";
+    let args = ["--", "--profile", "tool", option, &first, option, &second];
+    let report = project.run(&args);
+    assert_eq!(report["outcome"], "success", "{report}");
+    assert_eq!(report["executed"], 4);
+    assert_eq!(project.take_ran(), ELIGIBLE);
+}
+
 // @mara verifies ADR-RUN-REPORT
 #[test]
 fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
@@ -563,11 +769,7 @@ fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
     let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let ripple = command.spawn().unwrap();
     let blocked = project.base.join("blocked");
-    let limit = Instant::now() + Duration::from_secs(120);
-    while !blocked.exists() {
-        assert!(Instant::now() < limit, "no test started");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until("no test started", || blocked.exists());
     let test = fs::read_to_string(blocked).unwrap();
     kill_process(Pid::from_child(&ripple), Signal::TERM).unwrap();
     let output = ripple.wait_with_output().unwrap();

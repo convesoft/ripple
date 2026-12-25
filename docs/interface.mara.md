@@ -346,7 +346,7 @@ A `collect --full` that runs no test is refused with `no-tests`, whether a basel
 
 A baseline that Ripple may not read is `unreadable-baseline` for `collect --diff`, because a refresh starts from it. For `collect --full`, it is `storage-failed`, because Ripple cannot tell what it would replace.
 
-`conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, its temporary file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. It checks before the build, and again right before nextest starts, since a build script can change the configuration. The second check uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
+`conflicting-report` means that nextest would write its JUnit report over the baseline, its lock file, its temporary file, or one of the names that SQLite uses beside it (`-wal`, `-journal`, and `-shm`). It also means that nextest would create a directory in the place of one of them, either on the way to the report or for its store, `<store.dir>/<profile>`. A path such as `<baseline>-wal/../junit.xml` counts, because nextest creates the directory before the `..`. The cause is the same if something other than a regular file, such as a named pipe or a directory, has the place of the report. Ripple does not open it. Ripple follows symbolic links and recognizes a hard link to an existing file. It does not recognize a link whose target exists only once nextest has created a directory on the way to it. The path counts as nextest finds it after it has created the missing directories, so `missing/../pipe` leads to `pipe`. Ripple checks before the build, and again right before each start of nextest, since a build script can change the configuration. Before nextest lists tests, the check covers only its store, because a listing writes no report. The check before the run uses the path where Ripple then expects the report. The check covers only this path, as Ripple reads it from the nextest configuration at the start of the run. It does not cover a configuration that changes after that, or any other file that nextest, a setup script, or a test writes.
 
 `changed-inputs` lists the changed files in `paths` and the changed inputs in `inputs`, where `revision` stands for a new commit.
 
@@ -445,16 +445,13 @@ With `selection: tests`, the plan is the list in `tests`. With `selection: full-
 
 `run` never reports `no-safe-selection`, because it runs the full suite itself.
 
-Ripple reads the results from nextest's JUnit report, as a collection does. If the profile writes no report, Ripple adds one in a private temporary directory. It is an `error` if nextest would write its report over the baseline or a file that belongs to it. No collection runner takes part, so nothing but its UUID tells a new report from an old one. If two runs of one profile write their report to the same file at the same time, Ripple can read the results of the other run.
+Ripple reads the results from nextest's JUnit report, as a collection does. If the profile writes no report, Ripple adds one in a private temporary directory, under a tool name that the caller does not use. It is an `error` if the report would conflict with the baseline or is not a regular file, as [ADR-COLLECT-REPORT](#01MAPJPR6F1278MJTGXGQ6CYDT) describes for `conflicting-report`. Nextest creates its store even to list the tests of a profile with a report. If that directory would take the place of the baseline or a file that belongs to it, `run` and `select` report an `error`. They check this right before each listing, since the first one builds the tests and a build script can change the configuration. No collection runner takes part, so nothing but its UUID tells a new report from an old one. If two runs of one profile write their report to the same file at the same time, Ripple can read the results of the other run.
 
 On SIGINT or SIGTERM, Ripple stops the tools as a collection does and reports an `error`.
 
 Known limits:
 
 - A plan whose names exceed Linux's limit for all arguments of a command cannot start, and `run` reports an `error`.
-- If the profile puts its JUnit report below a path that belongs to the baseline, such as `<baseline>-wal/junit.xml`, nextest creates a directory there and later commands reject the baseline.
-- If the JUnit destination is a named pipe without a writer, `run` blocks before the tests start and SIGTERM does not end it.
-- If the caller passes `--tool-config-file ripple:<path>` and the profile writes no JUnit report, nextest rejects the run, because Ripple's own configuration uses the same tool name.
 
 Rejected alternatives:
 

@@ -140,22 +140,27 @@ impl Request {
     /// The error means that there is no plan.
     // @mara implements REQ-EXECUTED-SET
     fn execute(self, nextest: &Nextest) -> Result<(Results, Option<Problem>), Problem> {
+        let workspace = Workspace::read(nextest)
+            .map_err(|error| Problem::of_stop(&Stop::Unknown(FitError::Workspace(error))))?;
         let suite = match self.suite {
             Some(suite) => suite,
-            None => list(nextest).map_err(|error| Problem::of_stop(&Stop::Discovery(error)))?,
+            None => list(nextest, &workspace.root, &self.baseline)
+                .map_err(|error| Problem::of_stop(&Stop::Discovery(error)))?,
         };
         let plan = suite.plan(self.tests.as_ref().unwrap_or(suite.eligible()));
         if plan.tests().is_empty() {
             return Ok((Results::default(), None));
         }
         Ok(
-            execute_plan(nextest, &plan, &self.baseline).unwrap_or_else(|problem| {
-                let results = Results {
-                    missing: plan.tests().iter().map(TestName::of).collect(),
-                    ..Results::default()
-                };
-                (results, Some(problem))
-            }),
+            execute_plan(nextest, &plan, &workspace.root, &self.baseline).unwrap_or_else(
+                |problem| {
+                    let results = Results {
+                        missing: plan.tests().iter().map(TestName::of).collect(),
+                        ..Results::default()
+                    };
+                    (results, Some(problem))
+                },
+            ),
         )
     }
 }
@@ -165,17 +170,16 @@ impl Request {
 fn execute_plan(
     nextest: &Nextest,
     plan: &TestPlan<'_>,
+    workspace: &Path,
     baseline: &Path,
 ) -> Result<(Results, Option<Problem>), Problem> {
-    let workspace = Workspace::read(nextest)
-        .map_err(|error| Problem::of_stop(&Stop::Unknown(FitError::Workspace(error))))?;
     let run_args = nextest
         .parts()
         .map_err(|error| Problem::of_stop(&Stop::Discovery(DiscoveryError::Unsupported(error))))?
         .run;
 
     let nothing = BTreeSet::new();
-    Ok(match execute(plan, &workspace.root, &run_args, baseline) {
+    Ok(match execute(plan, workspace, &run_args, baseline) {
         Ok((status, verdicts)) => judge(status, &verdicts, &nothing, &nothing),
         Err(CollectError::Mismatch(found)) => judge(
             found.status,
@@ -262,8 +266,13 @@ impl Problem {
             CollectError::Store(error) => Self::of_stop(&Stop::Unreadable(error)),
             CollectError::ReportConflict { .. } => Self::error(
                 error.to_string(),
-                "Change `junit.path` in the nextest profile, or name another file with \
-                 `--baseline`, then run again.",
+                "Change `junit.path` or `store.dir` in the nextest configuration, or name \
+                 another file with `--baseline`, then run again.",
+            ),
+            CollectError::UnusableReport { .. } => Self::error(
+                error.to_string(),
+                "Change `junit.path` in the nextest profile, or move away what is at this path, \
+                 then run again.",
             ),
             error => Self::error(
                 error.to_string(),

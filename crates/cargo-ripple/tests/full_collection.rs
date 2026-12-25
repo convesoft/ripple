@@ -24,6 +24,9 @@ use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 use serde_json::{Value as Json, json};
 
+#[path = "common/bounded.rs"]
+mod bounded;
+use bounded::bounded;
 mod common;
 use common::{git, write};
 #[path = "common/listing.rs"]
@@ -169,6 +172,13 @@ fn main() {
             // The program starts in the directory of the package.
             std::fs::create_dir_all(".config").unwrap();
             let config = "[profile.default.junit]\npath = \"../../../../store/baseline.sqlite\"\n";
+            std::fs::write(".config/nextest.toml", config).unwrap();
+            return;
+        }
+        "store" => {
+            std::fs::create_dir_all(".config").unwrap();
+            let config = "[store]\ndir = \"../store/baseline.sqlite-wal\"\n\
+                          [profile.default.junit]\npath = \"../../../junit.xml\"\n";
             std::fs::write(".config/nextest.toml", config).unwrap();
             return;
         }
@@ -1330,6 +1340,15 @@ fn nextest_never_writes_its_report_over_the_baseline() {
         ("../../../../store/.baseline.sqlite.partial", true),
         ("../../../../store/missing/../baseline.sqlite", true),
         ("../../../../link/baseline.sqlite", true),
+        // Nextest creates the directories on the way to its report.
+        ("../../../../store/baseline.sqlite/junit.xml", true),
+        ("../../../../store/baseline.sqlite-wal/junit.xml", true),
+        ("../../../../store/baseline.sqlite.lock/a/junit.xml", true),
+        (
+            "../../../../store/baseline.sqlite-shm/../../junit.xml",
+            true,
+        ),
+        ("../../../../link/baseline.sqlite-journal/junit.xml", true),
         ("../../../../store/other.sqlite", false),
     ] {
         let config = format!("[profile.default.junit]\npath = \"{path}\"\n");
@@ -1366,6 +1385,63 @@ fn nextest_never_writes_its_report_over_the_baseline() {
     }
 }
 
+/// Nextest creates its store as soon as a profile has a report, and Ripple adds one.
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn the_store_of_nextest_never_takes_the_place_of_a_baseline_file() {
+    let project = workspace();
+    project.collected();
+    let store = "[store]\ndir = \"../store/baseline.sqlite-wal\"\n";
+    let report = "[profile.default.junit]\npath = \"../../../junit.xml\"\n";
+    for config in [store.to_owned(), format!("{store}{report}")] {
+        project.write("ws/.config/nextest.toml", &config);
+        let report = project.refused_suite(&[], "conflicting-report");
+        assert_failure(&report, "baseline.sqlite-wal", "`store.dir`");
+    }
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_collection_never_waits_for_a_pipe_in_the_place_of_the_report() {
+    let project = workspace();
+    project.collected();
+    let pipe = project.base.join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::create_dir(project.base.join("directory")).unwrap();
+    let before = listing(&project.store());
+    // Nextest creates the missing directory first, so the path then leads to the pipe.
+    for path in ["pipe", "missing/../pipe", "missing/../directory"] {
+        let config = format!("[profile.default.junit]\npath = \"../../../../{path}\"\n");
+        project.write("ws/.config/nextest.toml", &config);
+        let output = bounded(project.command(&project.root(), &COLLECT));
+        let report = project.report(&output);
+        assert_stopped(&report, &output, "conflicting-report", "intact");
+        assert_failure(&report, "not a regular file", "`junit.path`");
+        assert_eq!(before, listing(&project.store()));
+        assert!(!project.base.join("missing").exists());
+    }
+}
+
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies ADR-RUN-EVIDENCE
+#[test]
+fn a_collection_accepts_a_tool_configuration_named_like_that_of_ripple() {
+    let project = workspace();
+    project.write("tool.toml", "[profile.tool]\nretries = 1\n");
+    let tool = format!("ripple:{}", project.base.join("tool.toml").display());
+    let suite = ["--profile", "tool", "--tool-config-file", &tool];
+    let (report, output) = project.collect_suite(&suite);
+    assert_eq!(report["outcome"], "success", "{report} {output:?}");
+}
+
 /// Ripple checks the report before the build, but nextest reads its configuration after it.
 // @mara verifies REQ-PUBLISH-BASELINE
 // @mara verifies ADR-COLLECT-REPORT
@@ -1379,6 +1455,13 @@ fn a_build_cannot_lead_the_report_of_nextest_to_the_baseline() {
     project.set("MODE", "report");
     let report = project.stopped("conflicting-report", "intact");
     assert_failure(&report, "profile `default`", "`junit.path`");
+    assert_eq!(before, listing(&project.store()));
+
+    // Nextest would create this directory even to list the tests.
+    fs::remove_dir_all(project.root().join(".config")).unwrap();
+    project.set("MODE", "store");
+    let report = project.stopped("conflicting-report", "intact");
+    assert_failure(&report, "baseline.sqlite-wal", "`store.dir`");
     assert_eq!(before, listing(&project.store()));
 }
 

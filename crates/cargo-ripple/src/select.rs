@@ -7,11 +7,11 @@ use serde::Serialize;
 
 use crate::baseline::fit::FitError;
 use crate::collect::TestName;
-use crate::config::{Configuration, RuleMatch};
+use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::decision::{Answer, Changes, Decision, Fallback, Stop, decide};
 use crate::items::SourcePath;
 use crate::items::workspace::InputChange;
-use crate::nextest::Nextest;
+use crate::nextest::{DiscoveryError, Nextest};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::selection::{Cause, Effect, PathEffect, Reason};
 use crate::status::{Program, Reasons as Incompatibility};
@@ -220,6 +220,15 @@ pub(crate) fn explain_stop(stop: &Stop) -> (String, String) {
         Stop::Unreadable(error) => return (error.reason(), format!("{}.", error.recovery())),
         Stop::Unknown(error) => (error.to_string(), error.recovery()),
         Stop::Moved(error) => (error.to_string(), "Try again."),
+        Stop::Discovery(DiscoveryError::Conflict(error))
+        | Stop::Rule(RuleError {
+            source: DiscoveryError::Conflict(error),
+            ..
+        }) => (
+            error.to_string(),
+            "Change `store.dir` in the nextest configuration, or name another file with \
+             `--baseline`, then try again.",
+        ),
         Stop::Discovery(error) => (
             error.to_string(),
             "Correct the build, the suite, or its options, then try again.",

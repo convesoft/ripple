@@ -11,8 +11,8 @@ use quick_junit::{Report, TestCaseStatus};
 use toml::Value;
 
 use super::{AttemptId, CollectError};
-use crate::baseline::store::overwrites;
-use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite};
+use crate::baseline::store::{destination, displaced_by, overwrites};
+use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite, open_file};
 
 /// Nextest's verdict on one test.
 pub(super) struct TestResult {
@@ -25,19 +25,68 @@ pub(crate) struct UserReport {
     pub profile: String,
     /// `None` if the profile writes no report.
     pub path: Option<PathBuf>,
+    /// Nextest creates this directory for a profile with a report, even if the report lies
+    /// elsewhere and even if it only lists tests.
+    store: PathBuf,
 }
 
 impl UserReport {
-    /// Fail if nextest would write the report over the baseline or a file that belongs to it.
+    /// Fail if a run would write the report over the baseline or a file that belongs to it, or
+    /// create a directory in the place of one.
+    // @mara implements REQ-READ-ONLY
     pub fn require_apart(&self, baseline: &Path) -> Result<(), CollectError> {
-        match &self.path {
-            Some(path) if overwrites(path, baseline).map_err(CollectError::Store)? => {
-                Err(CollectError::ReportConflict {
-                    profile: self.profile.clone(),
-                    report: path.clone(),
-                    baseline: baseline.into(),
-                })
-            }
+        // A run has a report even if the profile has none, since Ripple adds one.
+        self.require_free(&self.store, baseline)?;
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(directory) = path.parent() {
+            self.require_free(directory, baseline)?;
+        }
+        match overwrites(path, baseline).map_err(CollectError::Store)? {
+            true => Err(self.conflict(path.clone(), baseline)),
+            false => Ok(()),
+        }
+    }
+
+    /// The same for a listing, which writes no report.
+    // @mara implements REQ-READ-ONLY
+    pub fn require_listing_apart(&self, baseline: &Path) -> Result<(), CollectError> {
+        match self.path {
+            Some(_) => self.require_free(&self.store, baseline),
+            None => Ok(()),
+        }
+    }
+
+    fn require_free(&self, directory: &Path, baseline: &Path) -> Result<(), CollectError> {
+        match displaced_by(directory, baseline).map_err(CollectError::Store)? {
+            Some(taken) => Err(self.conflict(taken, baseline)),
+            None => Ok(()),
+        }
+    }
+
+    fn conflict(&self, path: PathBuf, baseline: &Path) -> CollectError {
+        CollectError::ReportConflict {
+            profile: self.profile.clone(),
+            path,
+            baseline: baseline.into(),
+        }
+    }
+
+    /// Fail if something that is not a regular file has the place of the report. Nextest would wait
+    /// for a reader of a pipe, and Ripple could not read the results from a device.
+    pub fn require_regular(&self) -> Result<(), CollectError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        // Nextest first creates the missing directories, even one before a `..`.
+        let file = destination(path).map_err(CollectError::Store)?;
+        // Opening a pipe would already disturb a program that writes to it.
+        match fs::metadata(&file) {
+            Ok(found) if !found.is_file() => Err(CollectError::UnusableReport {
+                profile: self.profile.clone(),
+                path: file,
+            }),
             _ => Ok(()),
         }
     }
@@ -46,15 +95,16 @@ impl UserReport {
 /// Where nextest writes the JUnit report of this run.
 pub(super) struct Destination {
     path: PathBuf,
-    /// Set unless the user's profile already writes a report.
-    tool_config: Option<PathBuf>,
+    /// A tool configuration, with the name of the tool. Set unless the user's profile already
+    /// writes a report.
+    tool_config: Option<String>,
     /// The run whose report was there before.
     previous: Option<String>,
 }
 
 impl Destination {
     /// Use the active profile's report if it has one, so the user still gets it. Refuse one that
-    /// would write over `baseline`.
+    /// would damage `baseline` or that is not a regular file.
     // @mara implements ADR-RUN-EVIDENCE
     // @mara implements ADR-COLLECT-REPORT
     pub fn choose(
@@ -67,7 +117,8 @@ impl Destination {
         if let Some(baseline) = baseline {
             report.require_apart(baseline)?;
         }
-        let UserReport { profile, path } = report;
+        report.require_regular()?;
+        let UserReport { profile, path, .. } = report;
         if let Some(path) = path {
             return Ok(Self {
                 previous: read_report(&path).ok().and_then(|report| run_id(&report)),
@@ -84,18 +135,17 @@ impl Destination {
             &tool_config,
             format!("[profile.{name}.junit]\npath = {file}\n"),
         )?;
+        let tool = free_tool_name(suite.nextest());
         Ok(Self {
             path,
-            tool_config: Some(tool_config),
+            tool_config: Some(format!("{tool}:{}", tool_config.display())),
             previous: None,
         })
     }
 
     pub fn nextest_args(&self) -> impl Iterator<Item = String> {
-        self.tool_config.iter().flat_map(|path| {
-            let config = format!("ripple:{}", path.display());
-            ["--tool-config-file".to_owned(), config]
-        })
+        let config = self.tool_config.iter();
+        config.flat_map(|config| ["--tool-config-file".to_owned(), config.clone()])
     }
 
     /// Read the report if this run wrote it. `run_ids` come from the runner's records. Without
@@ -161,8 +211,26 @@ impl Destination {
     }
 }
 
+/// Nextest accepts one configuration file for each tool, and the caller can have named one `ripple`.
+// @mara implements ADR-RUN-EVIDENCE
+fn free_tool_name(nextest: &Nextest) -> String {
+    let taken = nextest.option_values("--tool-config-file");
+    let is_taken = |name: &str| {
+        let prefix = format!("{name}:");
+        let mut taken = taken.iter().map(|value| value.as_encoded_bytes());
+        taken.any(|value| value.starts_with(prefix.as_bytes()))
+    };
+    let mut name = "ripple".to_owned();
+    let mut number = 0;
+    while is_taken(&name) {
+        number += 1;
+        name = format!("ripple-{number}");
+    }
+    name
+}
+
 fn read_report(path: &Path) -> io::Result<Report> {
-    Report::deserialize(BufReader::new(fs::File::open(path)?)).map_err(io::Error::other)
+    Report::deserialize(BufReader::new(open_file(path)?)).map_err(io::Error::other)
 }
 
 fn run_id(report: &Report) -> Option<String> {
@@ -173,25 +241,34 @@ fn run_id(report: &Report) -> Option<String> {
 pub(crate) fn requested(nextest: &Nextest, workspace: &Path) -> io::Result<UserReport> {
     let config = nextest.nextest_config(workspace)?;
     let profile = config.profile.to_string_lossy().into_owned();
-    let path = configured_report(&config.layers, workspace, &profile);
-    Ok(UserReport { profile, path })
+    let store = setting(&config.layers, &["store", "dir"]).unwrap_or("target/nextest");
+    let store = workspace.join(store).join(&profile);
+    let path = configured_report(&config.layers, &profile).map(|path| store.join(path));
+    Ok(UserReport {
+        profile,
+        path,
+        store,
+    })
+}
+
+/// The first value of a setting, as nextest merges the files.
+fn setting<'a>(layers: &'a [ConfigLayer], keys: &[&str]) -> Option<&'a str> {
+    layers.iter().find_map(|layer| {
+        let (first, rest) = keys.split_first()?;
+        rest.iter()
+            .try_fold(layer.table.get(*first)?, |value, key| value.get(*key))
+            .and_then(Value::as_str)
+    })
 }
 
 /// Resolve `junit.path` as nextest does. A wrong answer leaves the expected report absent.
-fn configured_report(layers: &[ConfigLayer], workspace: &Path, profile: &str) -> Option<PathBuf> {
-    let setting = |keys: &[&str]| {
-        layers.iter().find_map(|layer| {
-            let (first, rest) = keys.split_first()?;
-            rest.iter()
-                .try_fold(layer.table.get(*first)?, |value, key| value.get(*key))
-                .and_then(Value::as_str)
-        })
-    };
+fn configured_report<'a>(layers: &'a [ConfigLayer], profile: &'a str) -> Option<&'a str> {
+    let setting = |keys: &[&str]| setting(layers, keys);
     let mut seen = BTreeSet::new();
     let mut current = profile;
-    let path = loop {
+    loop {
         if let Some(path) = setting(&["profile", current, "junit", "path"]) {
-            break path;
+            return Some(path);
         }
         if current == "default" {
             return None;
@@ -200,9 +277,7 @@ fn configured_report(layers: &[ConfigLayer], workspace: &Path, profile: &str) ->
         current = setting(&["profile", current, "inherits"])
             .filter(|parent| !seen.contains(parent))
             .unwrap_or("default");
-    };
-    let store = setting(&["store", "dir"]).unwrap_or("target/nextest");
-    Some(workspace.join(store).join(profile).join(path))
+    }
 }
 
 /// A run whose results differ from its plan or from the runner's records.
