@@ -109,6 +109,19 @@ function edit(before: string, after: string): void {
   writeFileSync(path.join(workspace.directory, "math/src/lib.rs"), MATH.replace(before, after));
 }
 
+/** A tool configuration that sends nextest's report to a file of this name. */
+function reportTo(name: string): { config: string; junit: string } {
+  const junit = path.join(scratch, `${name}.xml`);
+  const config = path.join(scratch, `${name}.toml`);
+  writeFileSync(config, `[profile.default.junit]\npath = ${JSON.stringify(junit)}\n`);
+  return { config, junit };
+}
+
+function reported(junit: string): string[] {
+  const cases = readFileSync(junit, "utf8").matchAll(/<testcase name="([^"]+)" classname="([^"]+)"/g);
+  return [...cases].map(([, name, binary]) => `${binary} ${name}`).sort();
+}
+
 // @mara verifies REQ-BASELINE-IDENTITY
 // @mara verifies REQ-NODE-API
 test("a baseline replaced at the same commit changes the key", async () => {
@@ -136,9 +149,7 @@ test("one selection serves a group of crates, with its own report for each", () 
   assert.equal(`affected:${report.identity}`, key);
   assert.deepEqual(names(tests), ["app::api doubles", "math doubles"]);
 
-  const junit = path.join(scratch, "junit.xml");
-  const config = path.join(scratch, "junit.toml");
-  writeFileSync(config, `[profile.default.junit]\npath = ${JSON.stringify(junit)}\n`);
+  const { config, junit } = reportTo("group");
   const plan = tests.map((t) => `(binary_id(=${t.binary}) & test(=${t.test}))`);
   const packages = [...new Set(tests.map((t) => t.package)), "whole"].flatMap((p) => ["-p", p]);
   const filter = [...plan, "package(whole)"].join(" | ");
@@ -146,9 +157,24 @@ test("one selection serves a group of crates, with its own report for each", () 
   const run = cargo(...args, ...packages);
   assert.equal(run.status, 0, run.stderr);
 
-  const cases = readFileSync(junit, "utf8").matchAll(/<testcase name="([^"]+)" classname="([^"]+)"/g);
-  const ran = [...cases].map(([, name, binary]) => `${binary} ${name}`).sort();
-  assert.deepEqual(ran, ["app::api doubles", "math doubles", "whole runs"]);
+  assert.deepEqual(reported(junit), ["app::api doubles", "math doubles", "whole runs"]);
+});
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies REQ-NODE-API
+test("each run can write its report to a path of its own", async () => {
+  edit("x * 2", "x + x");
+  const expected = ["app::api doubles", "math doubles"];
+  for (const name of ["first", "second"]) {
+    const { config, junit } = reportTo(name);
+    const nextestArgs = [...options.nextestArgs, `--tool-config-file=runner:${config}`];
+    const result = await ripple.run({ ...options, nextestArgs });
+    assert(result.kind === "report" && result.report.outcome === "success", JSON.stringify(result));
+    assert.equal(result.report.selection, "tests");
+    assert.deepEqual(names(result.report.tests), expected);
+    assert.equal(result.report.executed, expected.length);
+    assert.deepEqual(reported(junit), expected);
+  }
 });
 
 // @mara verifies REQ-SELECTION-REPORT

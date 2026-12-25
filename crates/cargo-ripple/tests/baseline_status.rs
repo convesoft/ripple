@@ -1093,6 +1093,98 @@ fn a_tool_configuration_counts() {
 }
 
 // @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_junit_report_is_no_input_but_everything_beside_it_is() {
+    const SCRIPT: &str = "experimental = ['setup-scripts']\n\
+                          [scripts.setup.seed]\ncommand = 'seed'\n";
+    let project = Project::new();
+    let root = project.root();
+    let own = root.join(".config/nextest.toml");
+    let tool = project.dir.path().join("tool.toml");
+    let option = format!("--tool-config-file=runner:{}", tool.display());
+    write(&root, &own, SCRIPT);
+    fs::write(&tool, "").unwrap();
+    project.publish(&root, None);
+
+    // Each text follows the script, in the file of the repository or of a tool.
+    let differ = |text: &str| {
+        write(&root, &own, &format!("{SCRIPT}{text}"));
+        let in_repository = project.reasons(&[]);
+        write(&root, &own, SCRIPT);
+        fs::write(&tool, text).unwrap();
+        assert_eq!(project.reasons(&["--", &option]), in_repository, "{text}");
+        in_repository
+    };
+    let junit = "[profile.default.junit]\npath = '/some/where/junit.xml'\n";
+    let every_key = "[profile.default.junit]\npath = 'junit.xml'\nreport-name = 'mine'\n\
+                     store-success-output = true\nstore-failure-output = false\n\
+                     report-skipped = 'all'\n";
+    let override_only = "[[profile.default.overrides]]\nfilter = 'all()'\n\
+                         junit.store-success-output = true\njunit.store-failure-output = false\n\
+                         junit.report-skipped = 'ignored'\n";
+    for text in [junit, every_key, override_only] {
+        assert_eq!(differ(text), [""; 0], "{text}");
+    }
+    for more in [
+        "future-key = true\n",
+        // Nextest does not know these keys in an override.
+        "[[profile.default.overrides]]\nfilter = 'all()'\njunit.path = 'junit.xml'\n",
+        "[[profile.default.overrides]]\nfilter = 'all()'\njunit.report-name = 'mine'\n",
+        // Ripple reads from the report whether a flaky test failed.
+        "flaky-fail-status = 'success'\n",
+        "[[profile.default.overrides]]\nfilter = 'all()'\njunit.flaky-fail-status = 'success'\n",
+        "[profile.default]\ndefault-filter = 'none()'\n",
+        "[[profile.default.overrides]]\nfilter = 'all()'\nrun-extra-args = ['--nocapture']\n",
+        "[[profile.default.overrides]]\nplatform = 'cfg(unix)'\ndefault-filter = 'none()'\n",
+        "[[profile.default.scripts]]\nfilter = 'all()'\nsetup = 'seed'\n",
+        "[scripts.setup.other]\ncommand = 'other'\n",
+        "[store]\ndir = 'elsewhere'\n",
+    ] {
+        assert_eq!(
+            differ(&format!("{junit}{more}")),
+            ["nextest-profile"],
+            "{more}"
+        );
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn only_the_output_settings_of_a_setup_script_are_no_input() {
+    // Nextest still accepts the old name of the table.
+    for table in ["script", "scripts.setup"] {
+        let script =
+            format!("experimental = ['setup-scripts']\n[{table}.seed]\ncommand = 'seed'\n");
+        let project = Project::new();
+        let root = project.root();
+        let own = root.join(".config/nextest.toml");
+        write(&root, &own, &script);
+        project.publish(&root, None);
+
+        let output = "junit.store-success-output = false\njunit.store-failure-output = false\n";
+        write(&root, &own, &format!("{script}{output}"));
+        assert_eq!(project.reasons(&[]), [""; 0], "{table}");
+        for unknown in [
+            "path = 'junit.xml'",
+            "report-name = 'mine'",
+            "report-skipped = 'all'",
+            "flaky-fail-status = 'success'",
+        ] {
+            write(&root, &own, &format!("{script}junit.{unknown}\n"));
+            assert_eq!(
+                project.reasons(&[]),
+                ["nextest-profile"],
+                "{table} {unknown}"
+            );
+        }
+        write(&root, &own, &script.replace("'seed'", "'other'"));
+        assert_eq!(project.reasons(&[]), ["nextest-profile"], "{table}");
+    }
+}
+
+// @mara verifies REQ-CONTEXT
 #[test]
 fn the_line_endings_of_the_lockfile_do_not_count() {
     let mut project = Project::new();
