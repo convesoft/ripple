@@ -99,7 +99,7 @@ When `run` falls back to the full suite, report the outcome of that run. A faile
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-STATUS |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Inspect the baseline without building or listing tests. Report availability, identity, age, format, path base, collection context, and reasons for incompatibility. Name the tests with known gaps and the executables the baseline observed. The collector's ability to follow an executable does not prove that a test ran it.
@@ -306,7 +306,7 @@ If a baseline exists and Ripple cannot find out the current inputs, the outcome 
 | Type | Decision |
 | --- | --- |
 | ID | ADR-COLLECT-REPORT |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 | Justifies | [REQ-REFRESH-OUTCOME](baseline.mara.md#01MAN08938BTGV3SSKN55W4D4B) |
