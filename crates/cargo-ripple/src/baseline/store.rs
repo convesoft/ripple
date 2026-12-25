@@ -5,7 +5,7 @@ mod tables;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, Permissions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{self, Component, Path, PathBuf};
@@ -28,6 +28,9 @@ const SIDE_FILES: [&str; 4] = [LOCK, JOURNALS[0], JOURNALS[1], "-shm"];
 const LOCK: &str = ".lock";
 /// Either can hold changes that the database lacks.
 const JOURNALS: [&str; 2] = ["-wal", "-journal"];
+/// How many random letters and digits end the name of a temporary file. A name that a user picks
+/// is unlikely to have this form.
+const RANDOM_LENGTH: usize = 16;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -155,8 +158,12 @@ pub(crate) fn publish_unless(
     }
 
     let prefix = joined(&[OsStr::new("."), name, OsStr::new(".partial-")]);
+    // Every writer takes the lock before it creates its file and holds it until the rename, so the
+    // files that exist now belong to writers that are gone.
+    remove_abandoned(directory, &prefix);
     let partial = tempfile::Builder::new()
         .prefix(&prefix)
+        .rand_bytes(RANDOM_LENGTH)
         // The default allows only the owner to read it. This leaves the choice to the umask.
         .permissions(Permissions::from_mode(0o666))
         .tempfile_in(directory)
@@ -177,6 +184,62 @@ pub(crate) fn publish_unless(
         .persist(path)
         .map_err(|error| io_error(path)(error.error))?;
     Ok(identity)
+}
+
+/// Remove the temporary files that killed writers of this baseline left. Only the writer that holds
+/// the lock may call this. A failure costs disk space only, so it is a warning.
+// @mara implements ADR-PUBLISH-RENAME
+fn remove_abandoned(directory: &Path, prefix: &OsStr) {
+    let warn = |path: &Path, error: io::Error| {
+        // `eprintln!` would panic if standard error is closed.
+        let _ = writeln!(
+            io::stderr(),
+            "cargo-ripple: cannot remove what an interrupted collection left at {}: {error}",
+            path.display()
+        );
+    };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => return warn(directory, error),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return warn(directory, error),
+        };
+        let name = entry.file_name();
+        let random = name.as_bytes().strip_prefix(prefix.as_bytes());
+        if !random.is_some_and(|random| {
+            random.len() == RANDOM_LENGTH && random.iter().all(u8::is_ascii_alphanumeric)
+        }) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = entry.file_type().and_then(|kind| {
+            if kind.is_file() && is_partial(&path)? {
+                fs::remove_file(&path)?;
+            }
+            Ok(())
+        });
+        match removed {
+            Err(error) if error.kind() != ErrorKind::NotFound => warn(&path, error),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a killed writer can have left this content. SQLite writes the application ID with the
+/// first page, so the file has it or is still empty.
+fn is_partial(path: &Path) -> io::Result<bool> {
+    // The offset that SQLite's file format gives the application ID.
+    const ID: usize = 68;
+    let mut start = Vec::new();
+    File::open(path)?
+        .take(ID as u64 + 4)
+        .read_to_end(&mut start)?;
+    Ok(start.is_empty()
+        || start.starts_with(b"SQLite format 3\0")
+            && start.get(ID..) == Some(&APPLICATION_ID.to_be_bytes()[..]))
 }
 
 /// Whether a file that another program writes at `other` would change the baseline at `path` or a

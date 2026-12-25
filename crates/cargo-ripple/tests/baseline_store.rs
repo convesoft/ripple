@@ -462,19 +462,123 @@ fn an_interrupted_write_keeps_the_previous_baseline() {
     let identity = publish(&file, &baseline('a'), None).unwrap();
     let before = fs::read(&file).unwrap();
     let test = "an_interrupted_write_keeps_the_previous_baseline";
-    for (killed, blocks) in [1, 100, 400].into_iter().enumerate() {
+    for blocks in [1, 100, 400] {
         // The kernel kills the child at the first write past the limit.
         let output = publish_with_little_space(test, &file, "", blocks);
         assert!(output.status.signal().is_some(), "{output:?}");
         assert_eq!(fs::read(&file).unwrap(), before);
         assert!(load(&file).unwrap().is_some());
-        // No later writer can tell such a file from one that the user keeps.
-        assert_eq!(leftovers(&file).len(), killed + 1);
+        // Each child removes what the one before it left.
+        assert_eq!(leftovers(&file).len(), 1);
     }
     // The dead writers hold no lock.
-    let kept = leftovers(&file);
+    let replaced = publish(&file, &baseline('b'), Some(identity)).unwrap();
+    assert_eq!(leftovers(&file), Vec::<PathBuf>::new());
+    assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
+}
+
+/// The name of a temporary file for the baseline `name`.
+fn partial(name: &str) -> String {
+    format!(".{name}.partial-aB3dE6gH9jK2mN5p")
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn only_a_publication_removes_what_a_killed_writer_left() {
+    let (_directory, file) = directory();
+    let identity = publish(&file, &baseline('a'), None).unwrap();
+    let store = file.parent().unwrap();
+    let whole = fs::read(&file).unwrap();
+    let abandoned = store.join(partial("baseline.sqlite"));
+
+    // A writer can stop before its first write, during a later one, or before the rename.
+    for content in [&whole[..0], &whole[..whole.len() / 2], &whole[..]] {
+        fs::write(&abandoned, content).unwrap();
+        read_header(&file).unwrap().unwrap();
+        load(&file).unwrap().unwrap();
+        // A refused writer changes nothing.
+        let stale = publish(&file, &baseline('b'), None).unwrap_err();
+        assert!(matches!(stale, StoreError::Stale { .. }), "{stale:?}");
+        assert_eq!(fs::read(&abandoned).unwrap(), content);
+
+        publish(&file, &baseline('a'), Some(identity)).unwrap();
+        assert_eq!(names(store), ["baseline.sqlite", "baseline.sqlite.lock"]);
+        assert_eq!(load(&file).unwrap().unwrap().identity(), identity);
+    }
+
+    // Each of these differs from a temporary file of this baseline in one way.
+    let kept = [
+        ".baseline.sqlite.partial-backup".to_owned(),
+        partial("other.sqlite"),
+        partial("baseline.sqlite.partial-other"),
+    ];
+    for name in &kept {
+        fs::write(store.join(name), &whole).unwrap();
+    }
+    symlink(&kept[0], &abandoned).unwrap();
+    let foreign = abandoned.with_file_name(".baseline.sqlite.partial-0123456789abcdef");
+    fs::write(&foreign, "from another program").unwrap();
+    let before = names(store);
     publish(&file, &baseline('b'), Some(identity)).unwrap();
-    assert_eq!(leftovers(&file), kept);
+    assert_eq!(names(store), before);
+    for name in &kept {
+        assert_eq!(fs::read(store.join(name)).unwrap(), whole);
+    }
+    assert_eq!(fs::read(&foreign).unwrap(), b"from another program");
+}
+
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn an_abandoned_file_that_stays_does_not_fail_the_publication() {
+    if let Some(file) = env::var_os(CHILD) {
+        publish(file.as_ref(), &baseline('a'), None).unwrap();
+        return;
+    }
+    let (_directory, file) = directory();
+    let abandoned = file.with_file_name(partial("baseline.sqlite"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&abandoned, "").unwrap();
+    // Ripple cannot check the content of this file.
+    fs::set_permissions(&abandoned, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["an_abandoned_file_that_stays_does_not_fail_the_publication"])
+        .args(["--exact", "--nocapture"])
+        .env(CHILD, &file)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(warning.contains(abandoned.to_str().unwrap()), "{warning}");
+    assert!(abandoned.exists());
+    let stored = load(&file).unwrap().unwrap();
+    assert_eq!(stored.identity(), baseline('a').identity());
+}
+
+// @mara verifies REQ-PUBLISH-BASELINE
+// @mara verifies ADR-PUBLISH-RENAME
+#[test]
+fn a_writer_leaves_the_file_of_a_running_writer_alone() {
+    let (_directory, file) = directory();
+    let start = publish(&file, &baseline('a'), None).unwrap();
+    // The second is ready in advance, so that it starts while the first still writes.
+    let (first, second) = (large('b'), baseline('c'));
+    let identity = first.identity();
+    let replaced = thread::scope(|scope| {
+        let running = scope.spawn(|| publish(&file, &first, Some(start)));
+        // SQLite would create an empty file again, which would hide that it was removed.
+        let has_content = |path: &PathBuf| fs::metadata(path).is_ok_and(|found| found.len() > 0);
+        while !leftovers(&file).iter().any(has_content) && !running.is_finished() {
+            thread::yield_now();
+        }
+        // This one succeeds only after the first has published, so it also reaches the cleanup.
+        let replaced = publish(&file, &second, Some(identity)).unwrap();
+        assert_eq!(running.join().unwrap().unwrap(), identity);
+        replaced
+    });
+    assert_eq!(leftovers(&file), Vec::<PathBuf>::new());
+    assert_eq!(load(&file).unwrap().unwrap().identity(), replaced);
 }
 
 // @mara verifies REQ-PUBLISH-BASELINE
