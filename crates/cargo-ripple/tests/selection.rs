@@ -484,6 +484,15 @@ fn an_edit_to_code_that_runs_at_compile_time_selects_the_package() {
     let expected = "packages app core tool: CompileTime";
     assert_eq!(effect(&world.select(), LIB), expected);
 
+    // A build script need not be a Rust file, and a rule does not bound it.
+    let script = "crates/core/generate";
+    let mut other = World::new(SOURCE, &[(script, Some("2"))]);
+    other.explained = paths(&[script]);
+    let tool = other.packages.0.get_mut(&PathBuf::from("crates/tool"));
+    tool.unwrap().compile_time.insert(script.into());
+    let expected = "packages app core tool: CompileTime";
+    assert_eq!(effect(&other.select(), script), expected);
+
     // Outside every local package.
     world.packages.0.remove(&core);
     let selection = world.select();
@@ -960,10 +969,14 @@ fn the_context_reads_a_cargo_configuration_that_sets_nothing() {
 // @mara verifies ADR-CHANGE-EFFECTS
 #[test]
 fn the_executable_bit_of_a_declared_file_counts() {
-    let declared = "[workspace.metadata.ripple]\nversion = 1\nruntime = [\"tools/schema\"]\n";
+    let declared = "[workspace.metadata.ripple]\nversion = 1\n\
+                    runtime = [\"tools/schema\", \".cargo/config.toml\"]\n";
     let (project, current) = current_inputs(&format!("{MEMBERS}{declared}"), |project| {
         project.write("ws/tools/schema", "1");
+        project.write("ws/.cargo/config.toml", "");
     });
+    // Cargo reads this file too, and the declaration still wins.
+    assert!(paths(&[".cargo/config.toml"]).is_disjoint(&current.files));
     let root = project.base.join("ws");
     let before = WorkspaceSnapshot::capture(&root, None, None).unwrap();
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);

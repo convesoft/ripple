@@ -258,16 +258,16 @@ impl<'a> Effects<'a> {
         let paths = changes.iter().map(|(path, change)| {
             let mut causes = causes.remove(path).unwrap_or_default();
             let mut compiling = BTreeSet::new();
+            // Such code leaves no hit in any test. A build script need not be a Rust file.
+            if !change.rust().is_some_and(SourceChanges::is_empty) {
+                compiling.extend(comparison.packages.compiling_with(path));
+                if !compiling.is_empty() {
+                    causes.insert(Cause::CompileTime);
+                }
+            }
             let bounded = match change.rust() {
                 Some(rust) if rust.is_empty() => Effect::Harmless,
-                Some(_) => {
-                    // Such code leaves no hit in any test.
-                    compiling.extend(comparison.packages.compiling_with(path));
-                    if !compiling.is_empty() {
-                        causes.insert(Cause::CompileTime);
-                    }
-                    Effect::Tests
-                }
+                Some(_) => Effect::Tests,
                 None if covered.contains_key(path) => Effect::Tests,
                 None if comparison.context_files.contains(path) => Effect::Harmless,
                 None => {

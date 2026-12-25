@@ -131,10 +131,18 @@ impl CurrentInputs {
         request.hide(&mut rest, |_| false);
         inputs.insert(InputName::CargoConfiguration, request.text_or(rest, "none"));
         let files = request.files.into_inner();
-        let files = files.iter().flat_map(|path| below(root, path));
+        let mut files: BTreeSet<_> = files.iter().flat_map(|path| below(root, path)).collect();
+        // The digest of a declared file leaves out its executable bit, so the context does not
+        // explain a change to it, whatever else reads the file.
+        let declared = workspace.configuration.runtime.iter();
+        for name in declared.filter(|name| name.contains('/')) {
+            for path in below(root, &root.join(name)) {
+                files.remove(&path);
+            }
+        }
         Ok(Self {
             context: Context(inputs),
-            files: files.collect(),
+            files,
             packages,
         })
     }
@@ -155,9 +163,11 @@ impl Request<'_> {
         let files = inside.flat_map(|directory| {
             [".cargo/config.toml", ".cargo/config"].map(|name| directory.join(name))
         });
-        files
-            .filter(|path| path.exists())
-            .for_each(|path| self.note(&path));
+        // A link could lead to a file that a test reads, and that file would count as read here.
+        let is_file = |path: &PathBuf| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        };
+        files.filter(is_file).for_each(|path| self.note(&path));
     }
 
     /// The digest of a file, or `missing`.
