@@ -10,6 +10,7 @@ pub mod items;
 pub mod nextest;
 mod process;
 pub mod report;
+pub mod selection;
 pub mod status;
 
 /// The workspace package name. Cargo's full package ID can contain a checkout path.

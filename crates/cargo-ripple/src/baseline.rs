@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
-pub use current::ContextError;
+pub use current::{ContextError, CurrentInputs};
 pub use history::Relation;
 pub use identity::Identity;
 
@@ -174,11 +174,7 @@ impl Baseline {
         let mut gaps = BTreeMap::new();
         let mut programs = BTreeSet::new();
         for (test, evidence) in &self.tests {
-            let (hits, lost) = match &evidence.coverage {
-                TestCoverage::Complete(hits) => (Some(hits), None),
-                TestCoverage::Incomplete { known, gaps } => (Some(known), Some(gaps)),
-                TestCoverage::Missing { gaps } => (None, Some(gaps)),
-            };
+            let (hits, lost) = (evidence.coverage.known(), evidence.coverage.gaps());
             programs.extend(hits.into_iter().flat_map(|hits| &hits.programs).cloned());
             if let Some(lost) = lost {
                 gaps.insert(test.clone(), lost.clone());
@@ -201,6 +197,22 @@ impl Baseline {
 }
 
 impl TestCoverage {
+    /// The hits that are certain. `None` if no attempt left a usable profile.
+    pub fn known(&self) -> Option<&Hits> {
+        match self {
+            Self::Complete(hits) | Self::Incomplete { known: hits, .. } => Some(hits),
+            Self::Missing { .. } => None,
+        }
+    }
+
+    /// `None` for complete coverage.
+    pub fn gaps(&self) -> Option<&Gaps> {
+        match self {
+            Self::Complete(_) => None,
+            Self::Incomplete { gaps, .. } | Self::Missing { gaps } => Some(gaps),
+        }
+    }
+
     /// Combine the attempts of one test. `snapshot` holds the sources that the build compiled.
     ///
     /// A retry can take another path through the code, so the hits of all attempts count. One

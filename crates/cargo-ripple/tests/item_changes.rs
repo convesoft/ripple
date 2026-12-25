@@ -369,6 +369,10 @@ fn a_line_shift_is_uncertain_only_where_code_can_observe_it() {
             position(Some("f"), Explicit),
         ),
         ("const L: u32 = line!();", position(None, Explicit)),
+        (
+            "fn f() { std::panic::Location::caller(); }",
+            position(Some("f"), Explicit),
+        ),
         ("fn f() { custom!(a) }", position(Some("f"), UnknownMacro)),
         ("#[derive(Custom)]\nstruct S;", position(None, UnknownMacro)),
         (

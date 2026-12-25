@@ -174,7 +174,7 @@ A build script can read a fixture, a constant can be inlined, and a browser can 
 
 A selection takes two steps, and one function owns both. `select` prints its answer, `run` executes it, and `collect --diff` collects it.
 
-The first step needs no build. Compare the current inputs with those of the refresh point and give each changed path the widest effect that applies.
+The first step needs no build. Compare the current inputs with those of the refresh point and give each changed path the widest effect that applies. An edit to only comments or formatting of a Rust file is always `harmless`, even if tests have hits in the file that name no function, because nothing compiled differs.
 
 | Effect | When | Tests |
 | --- | --- | --- |
@@ -185,14 +185,18 @@ The first step needs no build. Compare the current inputs with those of the refr
 
 A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
 
-A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains the paths it matches. A rule with the filterset `none()` therefore declares that its paths affect no test. A package depends on another through its normal, development, and build dependencies, directly or not.
+A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. With an attribute macro or a declaration in its body it stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains the paths it matches. A rule with the filterset `none()` therefore declares that its paths affect no test. A package depends on another through its normal, development, and build dependencies, directly or not. A local package that enters through `paths`, `[patch]`, or `[replace]` counts as a dependency of every local package, since it can stand for any other package.
+
+A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file of a package with a `proc-macro` target. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. Two limits remain. Ripple does not recognize a module that a build script includes from another file, or a local library that a build script or a procedural macro calls. A rule must name such files.
+
+The context leaves out the `metadata` tables of a manifest, so a change to them is `harmless`. A build script that reads the `metadata` tables of a manifest needs a rule for that manifest. A rule adds its tests whatever the effect of the path is. A declared `runtime` file does not count as read by the context, because its digest leaves out the executable bit. If only that bit changes, no evidence explains the path.
 
 The second step needs the eligible tests, so Ripple builds and lists them only if no path is `unbounded`. Each eligible test gets every reason that applies. A test without a reason is left out.
 
 | Reason | Meaning |
 | --- | --- |
 | `changed-item` | The test recorded a function that differs. |
-| `changed-file` | The test has hits in a changed file that name no function. |
+| `changed-file` | The test has hits in a changed file that name no function, and the change is not `harmless`. |
 | `uncertain-change` | The test belongs to a package that a change can reach. `cause` says why. |
 | `path-rule` | A rule matches a changed path, and its filterset matches the test. |
 | `new-test` | The baseline has no evidence for the test. |

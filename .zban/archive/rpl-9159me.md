@@ -24,7 +24,7 @@ A baseline stored before this fix can list such a path. `capture` records each l
 Limits:
 
 - Ripple recognizes only the baseline in use. An old baseline that lists itself and is then read from another path below the root still reports the old path as removed.
-- A symbolic or hard link that leads to the baseline is an input. If `--baseline` names the file through a link, the file under its real path is an input too.
+- A symbolic or hard link that leads to the baseline is an input. If `--baseline` names the file through a link, the file that the link names is left out and the link itself is an input.
 - `Cargo.toml` and `Cargo.lock` always count. With `--baseline Cargo`, Ripple still locks `Cargo.lock`, but no longer leaves it out.
 - A baseline that Git tracks inside a submodule still marks the submodule as changed for the clean check.
 

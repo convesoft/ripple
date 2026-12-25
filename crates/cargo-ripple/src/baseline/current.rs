@@ -9,6 +9,7 @@
 //! A value is readable only if Ripple knows its option or setting by name and knows that it holds
 //! no secret. Any other is a digest beside the readable name of what sets it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
@@ -23,12 +24,24 @@ use super::settings::{Settings, is_target_field};
 use super::{Context, InputName, Value};
 use crate::build::wrapper::INSTRUMENTATION;
 use crate::capabilities;
-use crate::config::{Workspace, without_dots};
+use crate::config::{LocalPackage, LocalPackages, Workspace, without_dots};
+use crate::items::SourcePath;
 use crate::nextest::{Nextest, open_file, read_table, run};
 
 /// An input that cannot be found out. It never stands for an absent one.
 #[derive(Debug)]
 pub struct ContextError(io::Error);
+
+/// The context with what finding it tells about the checkout.
+#[derive(Clone, Debug)]
+pub struct CurrentInputs {
+    pub context: Context,
+    /// Every file below the reported root that the context read, or found absent. An equal context
+    /// accounts for any change to one of them. It does not for a declared `runtime` file, whose
+    /// digest leaves out the executable bit, so none is here.
+    pub files: BTreeSet<SourcePath>,
+    pub packages: LocalPackages,
+}
 
 /// What decides one input, by the name of the option, variable or setting.
 type Sources = Map<String, Json>;
@@ -40,16 +53,30 @@ struct Request<'a> {
     root: &'a Path,
     /// Every Cargo setting that no input holds yet.
     settings: Settings,
+    /// The files read so far, as named.
+    files: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl Context {
+    /// The context alone. See [`CurrentInputs::read`].
+    pub fn current(
+        nextest: &Nextest,
+        workspace: &Workspace,
+        root: &Path,
+    ) -> Result<Self, ContextError> {
+        CurrentInputs::read(nextest, workspace, root).map(|current| current.context)
+    }
+}
+
+impl CurrentInputs {
     /// The inputs that a collection of `nextest` would record now.
     ///
     /// Pass the user's own request, since an instrumented build adds options of its own. `root` is
     /// the reported root. A missing lockfile is an input too, and a build creates it.
     // @mara implements REQ-CONTEXT
     // @mara implements ADR-CONTEXT-INPUTS
-    pub fn current(
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub fn read(
         nextest: &Nextest,
         workspace: &Workspace,
         root: &Path,
@@ -60,7 +87,11 @@ impl Context {
             workspace,
             root,
             settings: Settings::read(nextest)?,
+            files: RefCell::default(),
         };
+        let configuration = std::mem::take(&mut request.settings.files);
+        request.files.borrow_mut().extend(configuration);
+        request.note_configuration();
         let (toolchain, hosts) = request.toolchain()?;
         let mut version = nextest.cargo();
         version.args(["nextest", "--version"]);
@@ -68,6 +99,7 @@ impl Context {
         let executable = Path::new("/proc/self/exe");
         let build = capabilities::build_identifier().map_err(io_error(executable))?;
 
+        let (manifests, packages) = request.manifests()?;
         let mut inputs = BTreeMap::from([
             (InputName::CollectorBuild, build),
             (
@@ -77,7 +109,7 @@ impl Context {
             (InputName::Toolchain, toolchain),
             (InputName::Nextest, Value::Text(version)),
             (InputName::Target, request.target(&hosts)?),
-            (InputName::Manifests, request.manifests()?),
+            (InputName::Manifests, manifests),
             (InputName::Lockfile, request.lockfile()?),
             (InputName::Packages, request.packages()),
             (InputName::Features, request.features()),
@@ -98,11 +130,51 @@ impl Context {
         let mut rest = request.settings.take(|_| true);
         request.hide(&mut rest, |_| false);
         inputs.insert(InputName::CargoConfiguration, request.text_or(rest, "none"));
-        Ok(Self(inputs))
+        let files = request.files.into_inner();
+        let mut files: BTreeSet<_> = files.iter().flat_map(|path| below(root, path)).collect();
+        // The digest of a declared file leaves out its executable bit, so the context does not
+        // explain a change to it, whatever else reads the file.
+        let declared = workspace.configuration.runtime.iter();
+        for name in declared.filter(|name| name.contains('/')) {
+            for path in below(root, &root.join(name)) {
+                files.remove(&path);
+            }
+        }
+        Ok(Self {
+            context: Context(inputs),
+            files,
+            packages,
+        })
     }
 }
 
 impl Request<'_> {
+    fn note(&self, path: &Path) {
+        self.files.borrow_mut().insert(path.into());
+    }
+
+    /// Cargo names only the configuration files that set something. It also reads the others in the
+    /// requested directory and above.
+    fn note_configuration(&self) {
+        let directory = real(&self.nextest.working_directory);
+        let inside = directory
+            .ancestors()
+            .take_while(|directory| directory.starts_with(self.root));
+        let files = inside.flat_map(|directory| {
+            [".cargo/config.toml", ".cargo/config"].map(|name| directory.join(name))
+        });
+        // A link could lead to a file that a test reads, and that file would count as read here.
+        let is_file =
+            |path: &PathBuf| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+        files.filter(is_file).for_each(|path| self.note(&path));
+    }
+
+    /// The digest of a file, or `missing`.
+    fn file(&self, path: &Path) -> Result<Value, ContextError> {
+        self.note(path);
+        file(path)
+    }
+
     /// Every setting that names a tool, with the version and host of each compiler. Also returns
     /// the hosts.
     fn toolchain(&mut self) -> Result<(Value, BTreeSet<String>), ContextError> {
@@ -197,7 +269,7 @@ impl Request<'_> {
                 // The content of a specification of the user's own counts too.
                 if name.ends_with(".json") {
                     let path = self.nextest.working_directory.join(name);
-                    *target = format!("{name} {}", file(&path)?).into();
+                    *target = format!("{name} {}", self.file(&path)?).into();
                 }
             }
         }
@@ -205,8 +277,9 @@ impl Request<'_> {
         Ok(self.text(sources))
     }
 
-    /// One digest over the parsed manifests of all local packages, inside the workspace or not.
-    fn manifests(&mut self) -> Result<Value, ContextError> {
+    /// One digest over the parsed manifests of all local packages, inside the workspace or not. Also
+    /// returns those packages.
+    fn manifests(&mut self) -> Result<(Value, LocalPackages), ContextError> {
         // A patch adds a path dependency that no package lists.
         let workspace = read_table(&self.workspace.root.join("Cargo.toml"))?;
         let mut tables: Vec<_> = workspace.get("replace").into_iter().collect();
@@ -231,13 +304,14 @@ impl Request<'_> {
             .iter()
             .filter(|(name, _)| name.starts_with("patch.") && name.ends_with(".path"));
         replaced.extend(patches.filter_map(|(_, path)| path.as_str().map(PathBuf::from)));
-        let paths = self
+        let local = self
             .workspace
-            .manifests(self.nextest, patched.chain(replaced))
+            .local_code(self.nextest, patched.chain(replaced))
             .map_err(io::Error::other)?;
 
         let mut manifests = Sources::new();
-        for path in paths {
+        for path in local.manifests {
+            self.note(&path);
             let mut manifest = read_table(&path)?;
             // Cargo ignores these when it builds. Ripple's own configuration is in one of them.
             for table in ["package", "project", "workspace"] {
@@ -250,11 +324,27 @@ impl Request<'_> {
         }
         let settings = self.portable(Json::Object(settings));
         manifests.insert("configuration".into(), settings);
-        Ok(digest_of(manifests))
+        let packages = local.packages.into_iter().map(|(directory, package)| {
+            let dependencies = package.dependencies.iter();
+            let compile_time = package.compile_time.iter();
+            let package = LocalPackage {
+                dependencies: dependencies.map(|path| relative(self.root, path)).collect(),
+                compile_time: compile_time
+                    .flat_map(|path| below(self.root, path))
+                    .map(|path| path.as_path().to_owned())
+                    .collect(),
+                ..package
+            };
+            (relative(self.root, &directory), package)
+        });
+        let packages = LocalPackages(packages.collect());
+        Ok((digest_of(manifests), packages))
     }
 
     fn lockfile(&self) -> Result<Value, ContextError> {
-        match read_table(&self.workspace.root.join("Cargo.lock")) {
+        let path = self.workspace.root.join("Cargo.lock");
+        self.note(&path);
+        match read_table(&path) {
             Ok(table) => Ok(digest_of(table)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(missing()),
             Err(error) => Err(error.into()),
@@ -334,7 +424,7 @@ impl Request<'_> {
             options.push(text);
         }
         for argument in self.nextest.option_values("--config") {
-            let tables = config_tables(&self.nextest.working_directory, &argument)?;
+            let tables = self.config_tables(&argument)?;
             let digest = self.digest(json!([text_of(&argument), tables]));
             options.push(format!("--config {digest}"));
         }
@@ -342,6 +432,38 @@ impl Request<'_> {
             return Ok(Value::Text("none".into()));
         }
         Ok(Value::Text(json!(options).to_string()))
+    }
+
+    /// The table that a `--config` argument holds or names, and every table that it includes. Cargo
+    /// has read them all before, so none includes itself.
+    fn config_tables(&self, argument: &OsStr) -> io::Result<Vec<toml::Table>> {
+        let directory = &self.nextest.working_directory;
+        let file = directory.join(argument);
+        let (mut tables, mut pending) = (Vec::new(), Vec::new());
+        let mut add = |table: toml::Table, directory: &Path, pending: &mut Vec<PathBuf>| {
+            let includes = table.get("include").and_then(toml::Value::as_array);
+            for include in includes.into_iter().flatten() {
+                let path = include.get("path").unwrap_or(include).as_str();
+                pending.extend(path.map(|path| directory.join(path)));
+            }
+            tables.push(table);
+        };
+        if !argument.is_empty() && file.exists() {
+            pending.push(file);
+        } else {
+            let table = argument.to_str().and_then(|text| toml::from_str(text).ok());
+            add(table.unwrap_or_default(), directory, &mut pending);
+        }
+        while let Some(path) = pending.pop() {
+            self.note(&path);
+            match read_table(&path) {
+                Ok(table) => add(table, path.parent().unwrap_or(directory), &mut pending),
+                // An include can be optional.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(tables)
     }
 
     /// The manifests hold the settings of the profile. This adds what overrides them.
@@ -366,6 +488,7 @@ impl Request<'_> {
     /// how many tests run at once or how often.
     fn nextest_profile(&self) -> Result<Value, ContextError> {
         let config = self.nextest.nextest_config(&self.workspace.root)?;
+        config.files.iter().for_each(|path| self.note(path));
         let layers = config.layers.into_iter().filter_map(|mut layer| {
             drop_scheduling(&mut layer.table);
             (!layer.table.is_empty()).then(|| json!([layer.tool, layer.table]))
@@ -392,7 +515,8 @@ impl Request<'_> {
         digest_of(self.portable(json!([given, entry])))
     }
 
-    /// The content of a declared program or file.
+    /// The content of a declared program or file. This does not note the file, since a change of
+    /// its executable bit alone leaves the digest equal.
     // @mara implements ADR-DECLARED-INPUTS
     fn runtime(&self, name: &str) -> Result<Value, ContextError> {
         if name.contains('/') {
@@ -486,36 +610,6 @@ impl Request<'_> {
     }
 }
 
-/// The table that a `--config` argument holds or names, and every table that it includes. Cargo
-/// has read them all before, so none includes itself.
-fn config_tables(directory: &Path, argument: &OsStr) -> io::Result<Vec<toml::Table>> {
-    let file = directory.join(argument);
-    let (mut tables, mut pending) = (Vec::new(), Vec::new());
-    let mut add = |table: toml::Table, directory: &Path, pending: &mut Vec<PathBuf>| {
-        let includes = table.get("include").and_then(toml::Value::as_array);
-        for include in includes.into_iter().flatten() {
-            let path = include.get("path").unwrap_or(include).as_str();
-            pending.extend(path.map(|path| directory.join(path)));
-        }
-        tables.push(table);
-    };
-    if !argument.is_empty() && file.exists() {
-        pending.push(file);
-    } else {
-        let table = argument.to_str().and_then(|text| toml::from_str(text).ok());
-        add(table.unwrap_or_default(), directory, &mut pending);
-    }
-    while let Some(path) = pending.pop() {
-        match read_table(&path) {
-            Ok(table) => add(table, path.parent().unwrap_or(directory), &mut pending),
-            // An include can be optional.
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(tables)
-}
-
 /// Put `<root>` in place of `root` wherever it starts a path.
 fn replace_root(text: &str, root: &str) -> String {
     let mut result = String::new();
@@ -545,6 +639,27 @@ fn relative(root: &Path, path: &Path) -> PathBuf {
     let shared = shared.take_while(|(one, other)| one == other).count();
     let up = root.components().skip(shared).map(|_| Component::ParentDir);
     up.chain(path.components().skip(shared)).collect()
+}
+
+/// The names below `root` of a file: the one given and, for a symbolic link, the one it leads to.
+/// `root` is canonical.
+fn below(root: &Path, path: &Path) -> BTreeSet<SourcePath> {
+    let given = match (path.parent(), path.file_name()) {
+        (Some(directory), Some(name)) => real(directory).join(name),
+        _ => real(path),
+    };
+    let names = [given, real(path)];
+    let names = names.iter().filter_map(|path| path.strip_prefix(root).ok());
+    names.filter_map(SourcePath::new).collect()
+}
+
+/// The canonical path, also of a file or directory that does not exist.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(directory), Some(name)) => real(directory).join(name),
+            _ => path.into(),
+        })
 }
 
 /// Drop what only decides when and how often a test runs, and every table that this leaves empty.

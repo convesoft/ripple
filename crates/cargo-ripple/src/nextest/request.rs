@@ -35,6 +35,8 @@ pub(crate) struct NextestConfig {
     pub profile: OsString,
     /// Highest priority first.
     pub layers: Vec<ConfigLayer>,
+    /// Every file that was read, or would be if it existed.
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -178,6 +180,7 @@ impl Nextest {
         let explicit = first("--config-file").map(|path| self.working_directory.join(path));
         let optional = explicit.is_none();
         let path = explicit.unwrap_or_else(|| workspace.join(".config/nextest.toml"));
+        let mut files = vec![path.clone()];
         match read_table(&path) {
             Ok(table) => layers.push(ConfigLayer { tool: None, table }),
             Err(error)
@@ -190,12 +193,17 @@ impl Nextest {
             let (tool, path) = value.split_once(':').ok_or_else(|| {
                 io::Error::other(format!("`--tool-config-file {value}` names no tool"))
             })?;
+            files.push(path.into());
             layers.push(ConfigLayer {
                 tool: Some(tool.into()),
                 table: read_table(path.as_ref())?,
             });
         }
-        Ok(NextestConfig { profile, layers })
+        Ok(NextestConfig {
+            profile,
+            layers,
+            files,
+        })
     }
 }
 
@@ -207,9 +215,15 @@ pub(crate) fn origin_base(line: &str, working_directory: &Path) -> Option<PathBu
         return Some(working_directory.into());
     }
     // A path in `<base>/.cargo/config.toml` is relative to `<base>`.
+    let base = origin_file(line)?.parent()?.parent();
+    base.map(Path::to_owned)
+}
+
+/// The configuration file that such a line names. `None` for a value from the command line.
+pub(crate) fn origin_file(line: &str) -> Option<&Path> {
+    let (_, origin) = line.rsplit_once(" # ")?;
     let origin = Path::new(origin);
-    let base = origin.is_absolute().then(|| origin.parent()?.parent());
-    base.flatten().map(Path::to_owned)
+    origin.is_absolute().then_some(origin)
 }
 
 /// Run a tool and return its output. The error names the tool and holds its [`message`].

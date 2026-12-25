@@ -69,7 +69,7 @@ pub enum Reach {
 /// Digests of the source positions that the code can observe.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Positions {
-    /// Where the code invokes `line!()` or `column!()`.
+    /// Where the code invokes `line!()` or `column!()`, or names `Location`.
     pub explicit: Option<Vec<u8>>,
     /// Where every token is, if a macro that Ripple does not know could read a position.
     pub opaque: Option<Vec<u8>>,
@@ -450,6 +450,11 @@ impl TokenHasher {
             match token {
                 TokenTree::Ident(ident) => {
                     self.leaf(b'i', &ident.to_string());
+                    // `std::panic::Location::caller()` reports where it is called. Another type
+                    // of this name only selects more tests.
+                    if !template && ident == "Location" {
+                        position(self.explicit.get_or_insert_default(), token);
+                    }
                     if !template {
                         match invocation(ident, &tokens[index + 1..]) {
                             Some(Invocation::Definition) => template_body = Some(index + 3),
