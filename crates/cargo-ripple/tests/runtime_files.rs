@@ -22,6 +22,7 @@ const RIPPLE: &str = env!("CARGO_BIN_EXE_cargo-ripple");
 const FULL: [&str; 3] = ["collect", "--full", "--json"];
 const DIFF: [&str; 3] = ["collect", "--diff", "--json"];
 const TOOL: &str = "target/tool-1.0/tool";
+const ADDON: &str = "target/debug/libaddon.so";
 
 const LIBRARY: &str = "\
 pub fn first() -> u8 { 1 }
@@ -92,15 +93,27 @@ fn project(runtime: &[&str], look: &str) -> Project {
     project
 }
 
+/// Like [`project`], with the paths under `built`.
+fn building(built: &[&str], look: &str) -> Project {
+    let project = project(&[], look);
+    project.configure(&format!("built = {built:?}"));
+    project.commit();
+    project
+}
+
 impl Project {
     fn root(&self) -> PathBuf {
         self.base.join("ws")
     }
 
     fn declare(&self, runtime: &[&str]) {
+        self.configure(&format!("runtime = {runtime:?}"));
+    }
+
+    fn configure(&self, fields: &str) {
         let manifest = format!(
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [package.metadata.ripple]\nversion = 1\nruntime = {runtime:?}\n"
+             [package.metadata.ripple]\nversion = 1\n{fields}\n"
         );
         write(&self.root(), "Cargo.toml", &manifest);
     }
@@ -163,6 +176,11 @@ impl Project {
         tests
             .map(|test| test["test"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    fn assert_usable(&self) {
+        let (status, output) = self.report(&["status", "--json"]);
+        assert_eq!(status["state"], "usable", "{output:?}");
     }
 
     /// `select` asks for the full suite because the declared input differs.
@@ -620,4 +638,195 @@ fn a_collection_waits_for_another_one_in_its_build_directory() {
     let output = ripple.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(project.seen(), "../tool-1.0/tool: 1\n");
+}
+
+// @mara verifies ADR-BUILT-FILES
+#[test]
+fn a_rebuilt_file_leaves_the_baseline_usable_and_selects_nothing() {
+    let project = building(&[ADDON], "libaddon.so");
+    let root = project.root();
+    let library = format!("{LIBRARY}{LOOK}");
+    write(&root, ADDON, "v1");
+    assert_eq!(project.collected(&FULL), "libaddon.so: v1\n");
+    // Git does not ignore the target directory here, so the file could show up in these.
+    let (select, _) = project.report(&["select", "--json"]);
+    assert_eq!(select["tests"], json!([]), "{select}");
+    assert_eq!(select["changes"], json!([]), "{select}");
+
+    write(&root, "src/lib.rs", &library.replace("{ 3 }", "{ 1 + 2 }"));
+    assert_eq!(project.selected(), ["another"]);
+    write(&root, ADDON, "v2");
+    project.assert_usable();
+    assert_eq!(project.selected(), ["another"]);
+    write(&root, "src/lib.rs", &library);
+    assert_eq!(project.selected(), [""; 0]);
+    assert_eq!(project.collected(&DIFF), "");
+
+    // Whatever runs sees the current file.
+    write(&root, "src/lib.rs", &library.replace("{ 2 }", "{ 1 + 1 }"));
+    assert_eq!(project.selected(), ["looks"]);
+    let (run, output) = project.report(&["run", "--json"]);
+    assert_eq!(run["outcome"], "success", "{output:?}");
+    assert_eq!(run["selection"], "tests", "{run}");
+    assert_eq!(project.seen(), "libaddon.so: v2\n");
+    project.commit();
+    let (diff, output) = project.report(&DIFF);
+    assert_eq!(diff["outcome"], "success", "{output:?}");
+    assert_eq!(diff["ran"], 1, "{diff}");
+    assert_eq!(diff["retained"], 1, "{diff}");
+    assert_eq!(project.seen(), "libaddon.so: v2\n");
+    write(&root, ADDON, "v3");
+    assert_eq!(project.collected(&FULL), "libaddon.so: v3\n");
+}
+
+// @mara verifies ADR-BUILT-FILES
+#[test]
+fn a_missing_built_file_leaves_the_baseline_usable_and_gets_no_link() {
+    let project = building(&[ADDON], "libaddon.so");
+    let root = project.root();
+    write(&root, ADDON, "v1");
+    assert_eq!(project.collected(&FULL), "libaddon.so: v1\n");
+    let places = ["target", "build"].map(|directory| {
+        let place = project.private().join(directory);
+        place.join("debug/libaddon.so")
+    });
+    assert!(places.iter().all(|place| place.is_symlink()));
+
+    fs::remove_dir_all(root.join("target/debug")).unwrap();
+    project.assert_usable();
+    assert_eq!(project.selected(), [""; 0]);
+    let library = format!("{LIBRARY}{LOOK}");
+    write(&root, "src/lib.rs", &library.replace("{ 2 }", "{ 1 + 1 }"));
+    assert_eq!(project.selected(), ["looks"]);
+    write(&root, "src/lib.rs", &library);
+
+    assert_eq!(project.collected(&FULL), "libaddon.so: nothing\n");
+    assert!(!places.iter().any(|place| place.is_symlink()));
+}
+
+// @mara verifies ADR-BUILT-FILES
+// @mara verifies REQ-INPUT-RULES
+#[test]
+fn a_path_rule_for_the_sources_of_a_built_file_selects_its_tests() {
+    let project = building(&[ADDON], "libaddon.so");
+    let root = project.root();
+    project.configure(&format!(
+        "built = [{ADDON:?}]\n[[package.metadata.ripple.rule]]\npaths = [\"addon/**\"]\n\
+         filterset = \"test(looks)\""
+    ));
+    write(&root, "addon/lib.c", "1");
+    git(&root, &["add", "addon"]);
+    project.commit();
+    write(&root, ADDON, "v1");
+    project.collected(&FULL);
+    write(&root, "addon/lib.c", "2");
+    assert_eq!(project.selected(), ["looks"]);
+    write(&root, ADDON, "v2");
+    assert_eq!(project.selected(), ["looks"]);
+}
+
+// @mara verifies ADR-BUILT-FILES
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_change_to_the_list_of_built_files_makes_the_baseline_incompatible() {
+    let project = building(&[ADDON], "libaddon.so");
+    write(&project.root(), ADDON, "v1");
+    project.collected(&FULL);
+    let differing = || {
+        let (status, output) = project.report(&["status", "--json"]);
+        assert_eq!(status["state"], "incompatible", "{output:?}");
+        let reasons = status["reasons"].as_array().unwrap().iter();
+        let names = reasons.map(|reason| reason["input"].as_str().unwrap().to_owned());
+        names.collect::<Vec<_>>()
+    };
+    let (built, runtime) = (format!("built:{ADDON}"), format!("runtime:{ADDON}"));
+    project.configure("");
+    assert_eq!(differing(), [built.as_str()]);
+    project.configure(&format!("built = [{ADDON:?}, {TOOL:?}]"));
+    assert_eq!(differing(), [format!("built:{TOOL}")]);
+    project.declare(&[ADDON]);
+    let mut names = differing();
+    names.sort();
+    assert_eq!(names, [built, runtime]);
+
+    // The other key still compares the content.
+    project.commit();
+    project.collected(&FULL);
+    write(&project.root(), ADDON, "v2");
+    project.assert_input_changed(&format!("runtime:{ADDON}"));
+}
+
+// @mara verifies ADR-BUILT-FILES
+#[test]
+fn a_built_path_that_ripple_cannot_link_is_refused() {
+    let project = building(&[ADDON], "libaddon.so");
+    let root = project.root();
+    // No target directory exists yet.
+    assert_eq!(project.collected(&FULL), "libaddon.so: nothing\n");
+    let refused = |fields: &str, parts: &[&str]| {
+        project.configure(fields);
+        for args in [&FULL[..], &["select", "--json"], &["status", "--json"]] {
+            let (report, output) = project.report(args);
+            assert_eq!(report["outcome"], "error", "{output:?}");
+            let reason = report["failure"]["reason"].as_str().unwrap();
+            for part in parts {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+        assert_eq!(project.seen(), "", "a test ran");
+    };
+    for alias in [ADDON, "./target/debug/libaddon.so"] {
+        let both = format!("built = [{ADDON:?}]\nruntime = [{alias:?}]");
+        refused(&both, &["ripple.built`", ADDON, "`runtime`"]);
+    }
+    fs::create_dir_all(root.join("kit")).unwrap();
+    let absolute = project.base.join("libaddon.so");
+    for outside in [
+        "kit/libaddon.so",
+        "libaddon.so",
+        "target",
+        "target/../kit/libaddon.so",
+        "target/debug/../libaddon.so",
+        absolute.to_str().unwrap(),
+    ] {
+        let place = root.join("target");
+        let place = place.to_str().unwrap();
+        let fields = format!("built = [{outside:?}]");
+        refused(&fields, &["ripple.built`", outside, place, "`runtime`"]);
+    }
+
+    let refused = |built: &str, part: &str| {
+        project.configure(&format!("built = [{built:?}]"));
+        project.commit();
+        let reason = project.refused(&FULL, "setup-failed");
+        assert!(reason.contains(&format!("`{built}`")), "{reason}");
+        assert!(reason.contains(part), "{reason}");
+    };
+    refused("target/debug/app", "from `built`");
+    fs::create_dir_all(root.join("target/kit")).unwrap();
+    refused("target/kit", "no regular file");
+}
+
+// @mara verifies ADR-BUILT-FILES
+#[test]
+fn a_built_path_starts_at_the_reported_root_and_can_name_the_requested_target_directory() {
+    let project = building(&[ADDON], "libaddon.so");
+    let root = project.root();
+    fs::rename(root.join(".git"), project.base.join(".git")).unwrap();
+    project.write(".gitignore", "cargo-home\nseen\n");
+    project.configure("built = [\"ws/target/debug/libaddon.so\", \"ws/out/debug/libaddon.so\"]");
+    let refused = project.report(&FULL).0;
+    let reason = refused["failure"]["reason"].as_str().unwrap();
+    assert!(reason.contains("`ws/out/debug/libaddon.so`"), "{reason}");
+
+    git(
+        &project.base,
+        &["add", "-A", ".gitignore", "ws/src", "ws/tests"],
+    );
+    git(&project.base, &["add", "ws/Cargo.toml", "ws/.gitignore"]);
+    git(&project.base, &["commit", "-qam", "move"]);
+    write(&root, ADDON, "usual");
+    write(&root, "out/debug/libaddon.so", "moved");
+    let args = [&FULL[..], &["--", "--target-dir", "out"]].concat();
+    assert_eq!(project.collected(&args), "libaddon.so: moved\n");
 }

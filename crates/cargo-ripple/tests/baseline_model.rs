@@ -260,12 +260,20 @@ fn every_input_name_survives_its_text_form() {
         (InputName::CargoConfiguration, "cargo-configuration"),
         (InputName::Environment("TMPDIR".into()), "env:TMPDIR"),
         (InputName::Runtime("souffle".into()), "runtime:souffle"),
+        (InputName::Built("target/a.so".into()), "built:target/a.so"),
     ];
     for (name, text) in names {
         assert_eq!(name.to_string(), text);
         assert_eq!(text.parse(), Ok(name));
     }
-    for unknown in ["", "env:", "runtime:", "test-threads", "Toolchain"] {
+    for unknown in [
+        "",
+        "env:",
+        "runtime:",
+        "built:",
+        "test-threads",
+        "Toolchain",
+    ] {
         assert!(unknown.parse::<InputName>().is_err(), "{unknown}");
     }
 }

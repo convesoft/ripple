@@ -107,7 +107,7 @@ Keep instrumentation for workspace members, path dependencies, vendored sources,
 
 An ordinary build and an instrumented one lie in different directories. A test that finds a file by its place beside a built program must find the same file in both.
 
-If a path declared under `runtime` lies below the ordinary target directory, the instrumented programs find that file at the same relative place before any test starts. With `target/tool-1.0/tool` declared, `../tool-1.0/tool` leads from the directory of the ordinary `target/debug/app` and of its instrumented counterpart to the same file. This also holds for a directory of a `--target`, for a file beside a program, and for a test that starts from the place of its own binary.
+If a path declared under `runtime` or `built` lies below the ordinary target directory, the instrumented programs find that file at the same relative place before any test starts. With `target/tool-1.0/tool` declared, `../tool-1.0/tool` leads from the directory of the ordinary `target/debug/app` and of its instrumented counterpart to the same file. This also holds for a directory of a `--target`, for a file beside a program, and for a test that starts from the place of its own binary.
 
 A declared path that does not exist is absent from the instrumented directory too. So is a path that an earlier collection placed and that is no longer declared.
 
@@ -129,7 +129,7 @@ Placing the files writes nothing into the ordinary target directory. The placed 
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-RUNTIME-FILES](#01MAQGACHAKG02PEWA1GJQWJBB) |
 
-Each declared path below the ordinary target directory gets one symbolic link at the same relative path in the instrumented one. `runtime` names single files, so a link never leads to a directory. The baseline holds a digest of the file, so a test sees the content that a later `select` compares. The target of a link is absolute, because a test can hard-link or move it.
+Each declared path below the ordinary target directory gets one symbolic link at the same relative path in the instrumented one. Each declaration names a single file, so a link never leads to a directory. For a path under `runtime`, the baseline holds a digest of the file, so a test sees the content that a later `select` compares. The target of a link is absolute, because a test can hard-link or move it.
 
 Cargo keeps programs in the target directory and test binaries in the build directory, which is the same directory by default. Ripple uses one private directory for each, so it links a path into both. The ordinary target directory is the one that `--target-dir` names, or else the one that Cargo reports. If a declaration goes up again with `..` or reaches the target directory only through a link, its file gets the place of the directory that the path resolves to, or no link if that directory lies elsewhere.
 
@@ -152,7 +152,7 @@ The links and the record lie in the private directory, so placing them writes no
 Limits:
 
 - A test can still miss a file that is not declared. If a program needs the files around it, declare each of them.
-- Nextest starts Cargo again to list and run the tests. If a build script writes to the place of a declared path only then, it writes through the link into the ordinary file. If that changes the content, the collection stores nothing, because an input changed.
+- Nextest starts Cargo again to list and run the tests. If a build script writes to the place of a declared path only then, it writes through the link into the ordinary file. If that changes the content of a `runtime` file, the collection stores nothing, because an input changed. For a file under `built`, nothing notices it.
 - If a test creates a file at the place of a declared path beside its binary, the next collection meets that file and ends with `setup-failed`. Remove the file that the error names, then collect again.
 
 Rejected alternatives:
@@ -160,6 +160,55 @@ Rejected alternatives:
 - An option that lets the caller choose the build directory, such as `--build-dir`. Cargo and Ripple would then write into a directory that someone else also controls. Reviews of two versions found ways to lose files of the caller and to store evidence about other files than the tests saw.
 - Copies would cost time and space for large programs. A copy also stays as it was if the ordinary file changes during the run.
 - Keeping the build output and reporting it would store a digest that does not describe what the test saw.
+
+---
+
+<a id="01MAQNGDKRMY7HY58BXFQ5ER9J"></a>
+
+## Link files that the workspace builds without comparing them
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-BUILT-FILES |
+| Status | Accepted |
+| Enforcement | behavioral |
+| Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-RUNTIME-FILES](#01MAQGACHAKG02PEWA1GJQWJBB) |
+| Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+`built` in the `ripple` table lists files that the workspace builds itself and that tests find beside their programs. A collection links them as ADR-RUNTIME-LINKS describes for `runtime`, but no command compares them. Mara declares its Node addon and a rule for the sources of the addon:
+
+```toml
+[workspace.metadata.ripple]
+version = 1
+built = ["target/debug/libmara_node.so"]
+
+[[workspace.metadata.ripple.rule]]
+paths = ["crates/mara-engine/src/**", "crates/mara/src/**", "crates/mara-node/**"]
+filterset = "binary_id(=mara::hosts)"
+```
+
+The addon is built from the code under test, and two builds of one commit differ. As a `runtime` file it made every baseline incompatible after each build.
+
+A change that shows only in a built file selects no test. Write a path rule that selects the tests of the file when its sources change. Ripple does not check that such a rule exists.
+
+- The content of the file, its absence, and a new build of it leave a baseline usable, select no test, and stop no collection.
+- The list is part of the context. Each entry adds the input `built:<path>` with the value `declared`, so adding or removing one makes the baseline incompatible. The tests of a baseline collected before the change could have taken another way through the code.
+- An entry is a path from the reported root, or an absolute path. It must lead down from the target directory that Cargo reports or that `--target-dir` names, without a `..` below it. Ripple refuses any other path, because it could not link it. `runtime` is for a file that Ripple should compare. A file that is absent does not change the answer.
+- `built` and `runtime` must not name the same path. Ripple refuses that too. Both refusals are errors in the configuration, so every command that reads it reports them.
+- If the request moves the target directory with `--target-dir`, a file below the usual one gets no link. An ordinary run does not find it beside its programs either.
+
+Limits:
+
+- A collection without the file describes tests that did not find it. The baseline stays usable once the file exists, so build the file before you collect.
+- A file that Git tracks is an input of the workspace wherever it lies. Do not track a built file.
+
+Rejected alternatives:
+
+- Treating a changed `runtime` file as a changed path, so that a rule names its tests. Two builds of one commit differ, so those tests would run on nearly every selection.
+- Checking that a rule covers the sources. Ripple does not know which sources a file is built from.
+- A new version of the configuration format. Nothing has been released, and a build that lacks the key rejects it by name.
 
 ---
 

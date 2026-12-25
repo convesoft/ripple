@@ -195,7 +195,7 @@ Each report, the database, the configuration, and the exit status contract has i
 | Justifies | [REQ-FORMAT-VERSIONS](#01MAN08Z91Y1A71A8BTV44AY25) |
 | Justifies | [REQ-INPUT-RULES](selection.mara.md#01MAN06ZC0V1V70D1DP820SEM9) |
 
-Ripple reads its configuration from `[workspace.metadata.ripple]` in the workspace manifest. A project with a single crate can use `[package.metadata.ripple]`. The table holds `version = 1`, the path rules under `rule`, and the declared environment and runtime inputs. Reject an unknown field and name it.
+Ripple reads its configuration from `[workspace.metadata.ripple]` in the workspace manifest. A project with a single crate can use `[package.metadata.ripple]`. The table holds `version = 1`, the path rules under `rule`, the declared environment and runtime inputs, and the files that the workspace builds under `built`. Reject an unknown field and name it.
 
 ```toml
 [workspace.metadata.ripple]
@@ -206,7 +206,7 @@ paths = ["packages/**"]
 filterset = "binary(host)"
 ```
 
-Mara keeps its cargo-affected rules in the same place. Moving them means renaming the table, renaming `globs` to `paths`, and adding `version = 1`. An edit to a path rule leaves the collection context as it was. Declaring an input adds a name to the context, so the next comparison reports it.
+Mara keeps its cargo-affected rules in the same place. Moving them means renaming the table, renaming `globs` to `paths`, and adding `version = 1`. An edit to a path rule leaves the collection context as it was. Declaring an input or a built file adds a name to the context, so the next comparison reports it.
 
 - A separate `ripple.toml` would add a file to find in a nested workspace and a second place to look for test settings.
 
@@ -262,6 +262,8 @@ runtime = ["souffle", "tools/schema.bin"]
 ```
 
 `environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. Ripple opens a relative path as given and does not remove `..`, because the directory before it can be a symbolic link. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
+
+A file that the workspace builds from the code under test does not belong under `runtime`, because every build would change its digest. `built` declares it without comparing it, as ADR-BUILT-FILES says.
 
 A test runs in the directory of its package, so a relative entry in `PATH` names another directory for each package. If the search for a declared program reaches such an entry, the inputs are unknown, and the error asks for the path of the program. A relative entry after the program has no effect.
 

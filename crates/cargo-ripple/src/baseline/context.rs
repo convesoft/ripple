@@ -37,6 +37,10 @@ pub enum InputName {
     Environment(String),
     /// A declared file or program that tests read, shown as `runtime:<name>`.
     Runtime(String),
+    /// A declared file that the workspace builds, shown as `built:<name>`. Only the declaration is
+    /// an input, so the value never changes.
+    // @mara implements ADR-BUILT-FILES
+    Built(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,6 +153,7 @@ impl fmt::Display for InputName {
         match self {
             Self::Environment(name) => write!(f, "env:{name}"),
             Self::Runtime(name) => write!(f, "runtime:{name}"),
+            Self::Built(name) => write!(f, "built:{name}"),
             fixed => {
                 let text = FIXED.iter().find(|(_, name)| name == fixed);
                 f.write_str(text.map_or("", |(text, _)| text))
@@ -171,6 +176,9 @@ impl FromStr for InputName {
         }
         if let Some(name) = text.strip_prefix("runtime:").and_then(declared) {
             return Ok(Self::Runtime(name));
+        }
+        if let Some(name) = text.strip_prefix("built:").and_then(declared) {
+            return Ok(Self::Built(name));
         }
         FIXED
             .iter()

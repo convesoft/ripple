@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::PackageName;
 use crate::items::SourcePath;
+use crate::items::workspace::PathBase;
 use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, joined, message};
 use crate::process;
 
@@ -72,6 +73,9 @@ pub struct Configuration {
     /// Programs and files that tests depend on. A name without a slash is a program on `PATH`.
     /// Any other name is a path from the reported root, or an absolute path.
     pub runtime: BTreeSet<String>,
+    /// Files that the workspace builds and that tests find beside their programs. Each is a path
+    /// below the target directory, given like one in `runtime`.
+    pub built: BTreeSet<String>,
 }
 
 /// Tests to add when a matching path changes.
@@ -109,7 +113,7 @@ impl Workspace {
             default_members: default_members
                 .map(|package| format!("{}@{}", package.name, package.version))
                 .collect(),
-            configuration: Configuration::find(&metadata)?,
+            configuration: Configuration::find(&metadata, nextest)?,
             members: metadata.members(),
             root: metadata.workspace_root,
         })
@@ -218,10 +222,8 @@ impl Metadata {
             packages.push(canonical(manifest)?);
             packages.push(canonical(manifest.parent().unwrap_or(manifest))?);
         }
-        let requested = nextest.option_values("--target-dir").pop();
-        let requested = requested.map(|path| nextest.working_directory.join(path));
-        let directories = [Some(self.target_directory.clone()), requested];
-        let directories = directories.into_iter().flatten().filter_map(|directory| {
+        let directories = self.target_directories(nextest);
+        let directories = directories.filter_map(|directory| {
             let directory = match directory.strip_prefix(&self.workspace_root) {
                 Ok(below) => root.join(below),
                 Err(_) => directory,
@@ -232,6 +234,15 @@ impl Metadata {
             .filter(|directory| !root.starts_with(directory))
             .filter(|directory| !packages.iter().any(|path| path.starts_with(directory)))
             .collect())
+    }
+
+    /// The configured target directory, and the one that `--target-dir` names.
+    fn target_directories(&self, nextest: &Nextest) -> impl Iterator<Item = PathBuf> {
+        let requested = nextest.option_values("--target-dir").pop();
+        let requested = requested.map(|path| nextest.working_directory.join(path));
+        [Some(self.target_directory.clone()), requested]
+            .into_iter()
+            .flatten()
     }
 
     fn members(&self) -> BTreeMap<PathBuf, Member> {
@@ -264,7 +275,7 @@ impl Configuration {
         Workspace::read(nextest).map(|workspace| workspace.configuration)
     }
 
-    fn find(metadata: &Metadata) -> Result<Self, ConfigError> {
+    fn find(metadata: &Metadata, nextest: &Nextest) -> Result<Self, ConfigError> {
         let workspace = metadata.workspace_root.join("Cargo.toml");
         let shared = metadata.metadata.get("ripple");
         let mut table = shared.map(|value| (workspace, "workspace.metadata.ripple", value));
@@ -287,7 +298,67 @@ impl Configuration {
         let Some((manifest, name, value)) = table else {
             return Ok(Self::default());
         };
-        Self::parse(&manifest, name, value)
+        let configuration = Self::parse(&manifest, name, value)?;
+        if !configuration.built.is_empty() {
+            let table = Table::new(&manifest, name.into(), value)?;
+            configuration.check_built(&table, metadata, nextest)?;
+        }
+        Ok(configuration)
+    }
+
+    /// Refuse a built file that no collection could link, or that `runtime` declares too. The
+    /// answer does not depend on whether the file exists.
+    // @mara implements ADR-BUILT-FILES
+    fn check_built(
+        &self,
+        table: &Table<'_>,
+        metadata: &Metadata,
+        nextest: &Nextest,
+    ) -> Result<(), ConfigError> {
+        let base = PathBase::of(&metadata.workspace_root).map_err(|error| ConfigError::Path {
+            path: metadata.workspace_root.clone(),
+            source: io::Error::other(error),
+        })?;
+        let targets: Vec<_> = metadata
+            .target_directories(nextest)
+            .map(|directory| real(&directory))
+            .collect();
+        let place = |path: &Path| match (path.parent(), path.file_name()) {
+            (Some(directory), Some(name)) => real(directory).join(name),
+            _ => path.into(),
+        };
+        let compared: BTreeSet<_> = self
+            .runtime_paths(&base.root)
+            .map(|(_, path)| place(&path))
+            .collect();
+        for (name, path) in self.built_paths(&base.root) {
+            let is_below = |target: &PathBuf| place_below(target, &path).is_some();
+            if !targets.iter().any(is_below) {
+                let targets: Vec<_> = targets
+                    .iter()
+                    .map(|target| target.display().to_string())
+                    .collect();
+                return Err(table.invalid(
+                    "built",
+                    format!(
+                        "names `{name}`, which does not lead down from the target directory {}, \
+                         so Ripple cannot link it. Correct the path, or declare a file that lies \
+                         elsewhere under `runtime`",
+                        targets.join(" or ")
+                    ),
+                ));
+            }
+            if compared.contains(&place(&path)) {
+                return Err(table.invalid(
+                    "built",
+                    format!(
+                        "names `{name}`, which `runtime` names too. Keep it only in `built` if \
+                         the workspace builds it, and otherwise only in `runtime`"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn parse(manifest: &Path, name: &str, value: &Value) -> Result<Self, ConfigError> {
@@ -303,7 +374,7 @@ impl Configuration {
                 ),
             ));
         }
-        table.reject_unknown(&["version", "rule", "environment", "runtime"])?;
+        table.reject_unknown(&["version", "rule", "environment", "runtime", "built"])?;
 
         let mut rules = Vec::new();
         if let Some(value) = table.fields.get("rule") {
@@ -320,13 +391,29 @@ impl Configuration {
             rules,
             environment: table.names("environment", |name| !name.contains(['=', '\0']))?,
             runtime: table.names("runtime", |name| !name.contains('\0'))?,
+            built: table.names("built", |name| !name.contains('\0'))?,
         })
     }
 
-    /// The declared files, by name and by path.
+    /// The files declared under `runtime`, by name and by path.
     pub(crate) fn runtime_paths(&self, root: &Path) -> impl Iterator<Item = (&String, PathBuf)> {
         let names = self.runtime.iter().filter(|name| name.contains('/'));
         names.map(move |name| (name, root.join(name)))
+    }
+
+    fn built_paths(&self, root: &Path) -> impl Iterator<Item = (&String, PathBuf)> {
+        self.built.iter().map(move |name| (name, root.join(name)))
+    }
+
+    /// Every file that a collection links: the key that declares it, its name, and its path.
+    pub(crate) fn linked_paths(
+        &self,
+        root: &Path,
+    ) -> impl Iterator<Item = (&'static str, &String, PathBuf)> {
+        let runtime = self.runtime_paths(root);
+        let runtime = runtime.map(|(name, path)| ("runtime", name, path));
+        let built = self.built_paths(root);
+        runtime.chain(built.map(|(name, path)| ("built", name, path)))
     }
 
     /// The changed paths that at least one rule names. This needs no build.
@@ -663,4 +750,14 @@ pub(crate) fn real(path: &Path) -> PathBuf {
             (Some(directory), Some(name)) => real(directory).join(name),
             _ => path.into(),
         })
+}
+
+/// Where `path` leads by its text from the canonical `directory`. `None` if it does not start there
+/// or goes up again.
+pub(crate) fn place_below(directory: &Path, path: &Path) -> Option<PathBuf> {
+    let mut above = path.ancestors().skip(1);
+    let above = above.find(|above| real(above) == directory)?;
+    let below = path.strip_prefix(above).ok()?;
+    let goes_up = below.components().any(|part| part == Component::ParentDir);
+    (!goes_up).then(|| below.into())
 }
