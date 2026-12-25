@@ -1190,7 +1190,10 @@ fn conflicting_runners_and_bypassing_wrappers_stop_collection() {
     let suite = host.discover().unwrap();
     let ran = project.base.join("ran");
     assert!(!ran.exists());
-    assert!(suite.plan(plan).run_command().status().unwrap().success());
+    let ordinary = suite.plan(plan);
+    let config = ordinary.nextest_config(&project.base.join("ws")).unwrap();
+    let mut run = ordinary.run_command(&config, &project.base).unwrap();
+    assert!(run.status().unwrap().success());
     assert!(ran.exists(), "ordinary nextest must use the runner");
     let message = conflict(&host);
     assert!(message.contains("cfg(not(debug_assertions))"), "{message}");

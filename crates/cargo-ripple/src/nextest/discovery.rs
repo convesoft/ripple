@@ -11,7 +11,7 @@ use serde::Deserialize;
 use target_spec::summaries::PlatformSummary;
 
 use super::options::Options;
-use super::{Nextest, TestBinaryId, TestId};
+use super::{Nextest, NextestConfig, TestBinaryId, TestId};
 use crate::PackageName;
 use crate::process;
 
@@ -238,43 +238,38 @@ impl TestPlan<'_> {
         self.suite
     }
 
+    /// The configuration that nextest would use now. `workspace` is the root of the Cargo workspace.
+    pub fn nextest_config(&self, workspace: &Path) -> io::Result<NextestConfig> {
+        self.suite.nextest.nextest_config(workspace)
+    }
+
     /// The `cargo nextest run` command for exactly this plan. The caller can append options that
     /// do not filter tests. For an empty plan, nextest runs nothing and exits with status 4.
     ///
-    /// Linux cannot start the command for a large plan. Use [`Self::run_command_in`] for any size.
+    /// `config` comes from [`Self::nextest_config`]. The command can need a file in `scratch`, so
+    /// this directory has to exist until nextest exits. Use it for one command.
     // @mara implements ADR-EXACT-EXECUTION
     // @mara implements ADR-TWO-INVENTORIES
-    pub fn run_command(&self) -> Command {
-        let mut command = self.unrestricted(&self.suite.nextest);
-        command.arg("--ignore-default-filter");
-        for filterset in filtersets(&self.tests) {
-            command.args(["-E", &filterset]);
-        }
-        command
-    }
-
-    /// The same for a plan of any size. A large one goes into a file in `scratch`, which has to
-    /// exist until nextest exits. `workspace` is the root of the Cargo workspace.
-    // @mara implements ADR-EXACT-EXECUTION
-    // @mara implements ADR-TWO-INVENTORIES
-    pub fn run_command_in(&self, workspace: &Path, scratch: &Path) -> io::Result<Command> {
-        let sets = filtersets(&self.tests);
-        if sets.iter().map(String::len).sum::<usize>() < MAX_ARGUMENT_BYTES {
-            return Ok(self.run_command());
-        }
-        let file = scratch.join("plan.toml");
+    pub fn run_command(&self, config: &NextestConfig, scratch: &Path) -> io::Result<Command> {
         let nextest = &self.suite.nextest;
-        let restricted = nextest.with_default_filter(workspace, &union(&sets), &file)?;
-        Ok(self.unrestricted(&restricted))
-    }
-
-    fn unrestricted(&self, nextest: &Nextest) -> Command {
-        let mut command = nextest.command("run");
+        let sets = filtersets(&self.tests);
+        let mut command = if sets.iter().map(String::len).sum::<usize>() < MAX_ARGUMENT_BYTES {
+            let mut command = nextest.command("run");
+            command.arg("--ignore-default-filter");
+            for filterset in &sets {
+                command.args(["-E", filterset]);
+            }
+            command
+        } else {
+            let file = scratch.join("plan.toml");
+            let restricted = nextest.with_default_filter(config, &union(&sets), &file)?;
+            restricted.command("run")
+        };
         command.args(["--run-ignored", "all"]);
         if nextest.no_capture() {
             command.arg("--no-capture");
         }
-        command
+        Ok(command)
     }
 }
 

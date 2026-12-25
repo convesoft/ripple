@@ -12,7 +12,7 @@ use toml::Value;
 
 use super::{AttemptId, CollectError};
 use crate::baseline::store::overwrites;
-use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite};
+use crate::nextest::{ConfigLayer, Nextest, NextestConfig, TestId, TestSuite};
 
 /// Nextest's verdict on one test.
 pub(super) struct TestResult {
@@ -58,12 +58,12 @@ impl Destination {
     // @mara implements ADR-RUN-EVIDENCE
     // @mara implements ADR-COLLECT-REPORT
     pub fn choose(
-        suite: &TestSuite,
+        config: &NextestConfig,
         workspace: &Path,
         scratch: &Path,
         baseline: Option<&Path>,
     ) -> Result<Self, CollectError> {
-        let report = requested(suite.nextest(), workspace)?;
+        let report = configured(config, workspace);
         if let Some(baseline) = baseline {
             report.require_apart(baseline)?;
         }
@@ -171,10 +171,13 @@ fn run_id(report: &Report) -> Option<String> {
 
 /// The report that the user's own configuration asks nextest for.
 pub(crate) fn requested(nextest: &Nextest, workspace: &Path) -> io::Result<UserReport> {
-    let config = nextest.nextest_config(workspace)?;
+    Ok(configured(&nextest.nextest_config(workspace)?, workspace))
+}
+
+fn configured(config: &NextestConfig, workspace: &Path) -> UserReport {
     let profile = config.profile.to_string_lossy().into_owned();
     let path = configured_report(&config.layers, workspace, &profile);
-    Ok(UserReport { profile, path })
+    UserReport { profile, path }
 }
 
 /// Resolve `junit.path` as nextest does. A wrong answer leaves the expected report absent.

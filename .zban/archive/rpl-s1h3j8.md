@@ -53,3 +53,31 @@ Mara items: ADR-EXACT-EXECUTION, ADR-TWO-INVENTORIES, REQ-EXECUTED-SET, REQ-RUN-
 
 - Nextest compares each test with each planned name. In a trial, 200,000 tests with 100,000 planned names did not finish listing in 100 s.
 - With `--ignore-default-filter`, `default()` in the user's own overrides stands for a large plan. ADR-TWO-INVENTORIES records this.
+
+## Review Fixes
+
+Two reviews of the first version found that a large plan could behave differently from a small one. The copy of the configuration stays, but Ripple now edits the user's text in place and names the profile.
+
+- Under `MIRI_SYSROOT`, Ripple put the plan into the profile `default` while nextest used `default-miri`, so unplanned tests ran. Ripple now follows the same order as nextest and passes the profile with `--profile`, which nextest prefers to both environment variables.
+- The copy sorted its tables, which reordered setup scripts. `toml_edit` now adds one override and leaves the rest of the file as it is.
+- Other users could read the copy. Its directory now has mode 0700 for `run` as well as `collect`, and the file has mode 0600.
+- One read of the configuration serves the copy and the check of the JUnit destination.
+- `TestPlan::run_command` is the only builder. It can fail, computes the expressions once, and picks `-E` or the file itself.
+
+### Proof
+
+- With the new tests on the source of 445b8c4, three fail: `a_large_plan_restricts_the_profile_that_nextest_picks_under_miri` (other tests ran), `a_large_plan_keeps_the_order_of_setup_scripts` (`aconsume` ran first), and `only_the_owner_can_read_the_configuration_of_a_large_plan` (modes 755 and 644). All pass now.
+- `a_collection_and_a_selection_above_the_argument_limit_run_exactly` now covers `collect --diff`. It also passes on 445b8c4.
+- `the_override_comes_first_in_every_form_and_nothing_else_moves` covers the forms that TOML allows for the profile and its overrides.
+
+### Ruled out, tried with nextest 0.9.152
+
+- The plan in a tool configuration for the active profile: the user's override won, and all 3 tests ran instead of 1.
+- A profile of Ripple's own that inherits from the active one, in a tool configuration: the plan was exact, but tests and setup scripts saw `NEXTEST_PROFILE=ripple`.
+- The user's file as a tool configuration below Ripple's: nextest rejected its setup scripts, since those of a tool need other names.
+- Asking nextest for the active profile: neither `show-config` nor `list` reports it. Only tests and scripts see it.
+
+### Limits
+
+- No test edits the configuration between the check of the JUnit destination and the start. One value now serves both. Nextest still reads the user's file itself for a small plan, and tool configurations for any plan.
+- No test shows the effect of `--profile` alone, since Ripple's own order agrees with nextest 0.9.152. It protects the plan if a later nextest picks another profile.

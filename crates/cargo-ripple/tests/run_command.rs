@@ -198,7 +198,7 @@ impl Project {
         names
     }
 
-    /// Run the command. The baseline, everything beside it, and the lockfile stay as they are.
+    /// Run the command with a umask that lets others read new files. The baseline, everything beside it, and the lockfile stay as they are.
     fn untouched(&self, args: &[&str]) -> Output {
         let store = self.root().join(DEFAULT_PATH);
         // The time of the directory also shows a file that existed only for a moment.
@@ -207,7 +207,9 @@ impl Project {
             (listing(store.parent().unwrap()), lockfile)
         };
         let before = state();
-        let output = self.command(RIPPLE, args).output().unwrap();
+        let shell = ["-c", "umask 022; exec \"$0\" \"$@\"", RIPPLE];
+        let mut command = self.command("sh", &[&shell, args].concat());
+        let output = command.output().unwrap();
         assert_eq!(before, state(), "{output:?}");
         self.assert_no_temporary_files();
         assert!(!self.base.join("profiled").exists());
@@ -240,6 +242,15 @@ impl Project {
             assert!(report[list].is_array(), "{report}");
         }
         (report, output)
+    }
+
+    /// Collect with a umask that lets others read new files.
+    fn collect(&self, args: &[&str]) -> Json {
+        let shell = ["-c", "umask 022; exec \"$0\" \"$@\"", RIPPLE, "collect"];
+        let mut command = self.command("sh", &[&shell, args].concat());
+        let output = command.output().unwrap();
+        let _ = fs::remove_file(self.base.join("profiled"));
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {output:?}"))
     }
 
     fn run(&self, args: &[&str]) -> Json {
@@ -580,8 +591,8 @@ fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
     project.assert_no_temporary_files();
 }
 
-/// Few tests with long names, since nextest compares each test with each planned name. All names
-/// together exceed what Linux accepts for the arguments of one command.
+/// `COUNT` tests with long names, since nextest compares each test with each planned name. Each
+/// records itself, and the first one records who can read the configuration of its nextest.
 const MANY: &str = r#"fn main() {
     let args: Vec<_> = std::env::args().collect();
     if !args.iter().any(|arg| arg == "--list") {
@@ -590,34 +601,58 @@ const MANY: &str = r#"fn main() {
         let name = std::env::var("NEXTEST_TEST_NAME").unwrap();
         let line = format!("{} {name}\n", std::env::var("NEXTEST_BINARY_ID").unwrap());
         std::io::Write::write_all(&mut ran.unwrap(), line.as_bytes()).unwrap();
+        if name.starts_with("0000") {
+            let nextest = std::os::unix::process::parent_id();
+            let nextest = std::fs::read_to_string(format!("/proc/{nextest}/cmdline")).unwrap();
+            let mut args = nextest.split('\0').skip_while(|arg| *arg != "--config-file");
+            let file = std::path::Path::new(args.nth(1).unwrap());
+            let mode = |path: &std::path::Path| {
+                let permissions = std::fs::metadata(path).unwrap().permissions();
+                std::os::unix::fs::PermissionsExt::mode(&permissions) & 0o777
+            };
+            let modes = format!("{:o} {:o}", mode(file.parent().unwrap()), mode(file));
+            std::fs::write(scratch.join("modes"), modes).unwrap();
+        }
         if app::write() == 9 && name.starts_with("0000") {
             std::process::exit(1);
         }
     } else if !args.iter().any(|arg| arg == "--ignored") {
-        for index in 0..1100 {
+        for index in 0..COUNT {
             println!("{index:04}{}: test", "m".repeat(2000));
         }
     }
 }
 "#;
 
-/// A checkout with these tests, and the ones that the `ci` profile leaves eligible.
-fn large_checkout() -> (Project, Vec<String>) {
+/// The names of these tests, as each records itself.
+fn many(count: usize) -> Vec<String> {
+    let names = (0..count).map(|index| format!("app::many {index:04}{}", "m".repeat(2000)));
+    names.collect()
+}
+
+/// A checkout with these tests and this nextest configuration.
+fn checkout_with_many(count: usize, config: &str) -> Project {
     let project = checkout();
     let manifest = format!("{MANIFEST}\n[[test]]\nname = \"many\"\nharness = false\n");
     project.write("ws/app/Cargo.toml", &manifest);
-    project.write("ws/app/tests/many.rs", MANY);
+    let tests = MANY.replace("COUNT", &count.to_string());
+    project.write("ws/app/tests/many.rs", &tests);
+    project.write("ws/.config/nextest.toml", config);
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "many"]);
+    project
+}
+
+/// All names together exceed what Linux accepts for the arguments of one command. Also returns the
+/// tests that the `ci` profile leaves eligible.
+fn large_checkout() -> (Project, Vec<String>) {
     // The filter for this platform takes precedence over the plain one of the profile.
     let config = format!(
         "{NEXTEST}\n[[profile.ci.overrides]]\nplatform = \"cfg(unix)\"\n\
          default-filter = \"not test(writes)\"\n"
     );
-    project.write("ws/.config/nextest.toml", &config);
-    git(&project.root(), &["add", "."]);
-    git(&project.root(), &["commit", "-q", "-m", "many"]);
-
-    let many = (0..1100).map(|index| format!("app::many {index:04}{}", "m".repeat(2000)));
-    let mut eligible: Vec<_> = many.collect();
+    let project = checkout_with_many(1100, &config);
+    let mut eligible = many(1100);
     eligible.extend(ELIGIBLE[..3].iter().map(|&test| test.to_owned()));
     eligible.sort();
     (project, eligible)
@@ -647,16 +682,20 @@ fn a_full_suite_above_the_argument_limit_runs_exactly() {
 #[test]
 fn a_collection_and_a_selection_above_the_argument_limit_run_exactly() {
     let (project, mut eligible) = large_checkout();
-    let args = ["collect", "--full", "--json", "--", "--profile", "ci"];
-    let output = project.command(RIPPLE, &args).output().unwrap();
-    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{}", report["failure"]);
+    let report = project.collect(&["--full", "--json", "--", "--profile", "ci"]);
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
     assert!(project.take_ran() == eligible, "other tests ran");
-    fs::remove_file(project.base.join("profiled")).unwrap_or_default();
 
-    // Only the tests of one binary ran this function, and one of them now fails.
-    project.edit("{ 2 }", "{ 9 }");
+    // Only the tests of one binary ran this function.
+    project.edit("{ 2 }", "{ 4 }");
+    git(&project.root(), &["commit", "-qam", "edit"]);
     eligible.retain(|test| test.starts_with("app::many "));
+    let report = project.collect(&["--diff", "--json", "--", "--profile", "ci"]);
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    assert!(project.take_ran() == eligible, "other tests ran");
+
+    // One of them now fails.
+    project.edit("{ 4 }", "{ 9 }");
     let report = project.run(&["--", "--profile", "ci", "--no-fail-fast"]);
     assert_eq!(report["selection"], "tests");
     assert_eq!(report["outcome"], "tests-failed");
@@ -666,4 +705,84 @@ fn a_collection_and_a_selection_above_the_argument_limit_run_exactly() {
         "other results"
     );
     assert!(project.take_ran() == eligible, "other tests ran");
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_restricts_the_profile_that_nextest_picks_under_miri() {
+    let config = |filter: &str| {
+        format!(
+            "[profile.default-miri.junit]\npath = \"junit.xml\"\n\n\
+             [[profile.default-miri.overrides]]\nplatform = \"cfg(unix)\"\n\
+             default-filter = \"{filter}\"\n"
+        )
+    };
+    let mut project = checkout_with_many(60, &config("all()"));
+    let sysroot = project.base.join("sysroot").into();
+    project.environment.insert("MIRI_SYSROOT".into(), sysroot);
+    let planned = ["-E", "binary(many)"];
+
+    let report = project.run(&[&["--"], &planned[..]].concat());
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    let report = project.collect(&[&["--full", "--json", "--"], &planned[..]].concat());
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+
+    // The filter of the profile can also exclude the plan.
+    project.write("ws/.config/nextest.toml", &config("none()"));
+    let args = [&["--", "--ignore-default-filter"], &planned[..]].concat();
+    let report = project.run(&args);
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+}
+
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_keeps_the_order_of_setup_scripts() {
+    let config = r#"experimental = ["setup-scripts"]
+
+[scripts.setup.zprepare]
+command = "sh -c 'echo zprepare >> \"$SCRATCH/scripts\"; echo PREPARED=1 >> \"$NEXTEST_ENV\"'"
+
+[scripts.setup.aconsume]
+command = "sh -c 'echo aconsume >> \"$SCRATCH/scripts\"; grep -q zprepare \"$SCRATCH/scripts\"'"
+
+[[profile.default.scripts]]
+filter = "all()"
+setup = ["zprepare", "aconsume"]
+"#;
+    let project = checkout_with_many(60, config);
+    let scripts = || {
+        let file = project.base.join("scripts");
+        let order = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        order
+    };
+    let planned = ["-E", "binary(many)"];
+
+    let report = project.run(&[&["--"], &planned[..]].concat());
+    assert_eq!(scripts(), "zprepare\naconsume\n");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    let report = project.collect(&[&["--full", "--json", "--"], &planned[..]].concat());
+    assert_eq!(scripts(), "zprepare\naconsume\n");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+}
+
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn only_the_owner_can_read_the_configuration_of_a_large_plan() {
+    let project = checkout_with_many(60, NEXTEST);
+    let modes = || {
+        let file = project.base.join("modes");
+        let modes = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        modes
+    };
+    project.run(&[]);
+    assert_eq!(modes(), "700 600");
+    project.collect(&["--full", "--json"]);
+    assert_eq!(modes(), "700 600");
 }

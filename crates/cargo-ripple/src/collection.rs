@@ -11,15 +11,18 @@ pub mod runner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 pub use coverage::{AttemptCoverage, Coverage};
 pub use report::RunMismatch;
 pub(crate) use report::requested;
+
+use tempfile::TempDir;
 
 use crate::baseline::store::StoreError;
 use crate::build::{ArtifactId, BuildConfig, BuildOutput};
@@ -94,14 +97,15 @@ pub(crate) fn collect_for(
     }
     let mapper = coverage::Mapper::new(plan.suite().platforms(), output, root)?;
     let session = runner::Session::create(config, plan.suite().platforms())?;
+    let nextest_config = plan.nextest_config(config.workspace_root())?;
     let destination = report::Destination::choose(
-        plan.suite(),
+        &nextest_config,
         config.workspace_root(),
         session.directory(),
         baseline,
     )?;
 
-    let mut command = plan.run_command_in(config.workspace_root(), session.directory())?;
+    let mut command = plan.run_command(&nextest_config, session.directory())?;
     command
         .args(session.nextest_args())
         // An outer nextest run sets this. The runner would take a listing for a test.
@@ -148,10 +152,11 @@ pub(crate) fn execute(
     run_args: &[OsString],
     baseline: &Path,
 ) -> Result<(ExitStatus, BTreeMap<TestId, bool>), CollectError> {
-    let scratch = tempfile::tempdir()?;
+    let scratch = private_directory("run-", &std::env::temp_dir())?;
+    let config = plan.nextest_config(workspace)?;
     let destination =
-        report::Destination::choose(plan.suite(), workspace, scratch.path(), Some(baseline))?;
-    let command = plan.run_command_in(workspace, scratch.path())?;
+        report::Destination::choose(&config, workspace, scratch.path(), Some(baseline))?;
+    let command = plan.run_command(&config, scratch.path())?;
     let status = start(command, &destination, run_args)?;
     let results = destination.read(status, plan.suite(), &BTreeSet::new())?;
     let verdicts = report::compare(status, plan.tests(), results, None);
@@ -170,6 +175,14 @@ fn start(
         // Standard output is for the result of Ripple.
         .stdout(io::stderr());
     Ok(process::run(&mut command, process::NEXTEST_GRACE)?.status)
+}
+
+/// A temporary directory that only the user can enter.
+fn private_directory(prefix: &str, parent: &Path) -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 /// Reaches the open file itself, whatever its old path names now. A child process can use it as

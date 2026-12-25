@@ -6,7 +6,7 @@ mod request;
 
 pub use discovery::{DiscoveryError, Presence, TestBinary, TestPlan, TestSuite};
 
-pub use request::Nextest;
+pub use request::{Nextest, NextestConfig};
 
 pub(crate) use discovery::Platforms;
 pub(crate) use request::{

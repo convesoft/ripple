@@ -5,7 +5,7 @@ use std::fs;
 use std::process::{Command, Output};
 
 use cargo_ripple::PackageName;
-use cargo_ripple::nextest::{DiscoveryError, Nextest, Presence, TestBinaryId, TestId};
+use cargo_ripple::nextest::{DiscoveryError, Nextest, Presence, TestBinaryId, TestId, TestPlan};
 use tempfile::TempDir;
 
 const CASES: &str = "#[test] fn read() {}
@@ -82,6 +82,12 @@ fn direct(nextest: &Nextest, subcommand: &str, args: &[&str]) -> Command {
         .args(args)
         .args(&nextest.filter_args);
     command
+}
+
+/// Ripple's command for the plan. A long plan also gets a file in `dir`.
+fn planned(dir: &TempDir, plan: &TestPlan<'_>) -> Command {
+    let config = plan.nextest_config(dir.path()).unwrap();
+    plan.run_command(&config, dir.path()).unwrap()
 }
 
 /// Run nextest and read the tests that passed from its JUnit report, as `<binary ID>$<test name>`.
@@ -162,7 +168,7 @@ fn eligible_tests_and_their_plan_match_direct_nextest_runs() {
         assert_eq!(expected.len(), count, "{common:?} {filters:?}");
         assert_eq!(names(suite.eligible()), expected, "{common:?} {filters:?}");
 
-        let planned = suite.plan(suite.eligible()).run_command();
+        let planned = planned(&dir, &suite.plan(suite.eligible()));
         assert_eq!(executed(&dir, planned), expected, "{common:?} {filters:?}");
     }
 }
@@ -201,10 +207,10 @@ fn a_plan_runs_only_its_eligible_identities() {
 
     let plan = suite.plan(&selected);
     assert_eq!(plan.tests(), &selected[..3].iter().cloned().collect());
-    let run = plan.run_command();
+    let run = planned(&dir, &plan);
     assert_eq!(executed(&dir, run), names(&selected[..3]));
 
-    let empty = suite.plan(&selected[3..]).run_command().output().unwrap();
+    let empty = planned(&dir, &suite.plan(&selected[3..])).output().unwrap();
     assert_eq!(empty.status.code(), Some(4), "{}", stderr(&empty));
     assert!(stderr(&empty).contains("Starting 0 tests"));
 }
@@ -247,8 +253,8 @@ fn each_plan_runs_under_its_own_profile() {
     let perf = test("second", "second::perf", "read");
     let all = default.plan([&read, &perf]);
     let limited = quick.plan(all.tests());
-    assert_eq!(executed(&dir, limited.run_command()), names([&read]));
-    assert_eq!(executed(&dir, all.run_command()), names([&read, &perf]));
+    assert_eq!(executed(&dir, planned(&dir, &limited)), names([&read]));
+    assert_eq!(executed(&dir, planned(&dir, &all)), names([&read, &perf]));
 }
 
 // @mara verifies ADR-EXACT-EXECUTION
@@ -268,7 +274,8 @@ fn planned_runs_preserve_nextests_capture_mode() {
         let request = nextest(&dir, &["-p", "first", "--lib"], args);
         let suite = request.discover().unwrap();
         let direct = direct(&request, "run", &[]).output().unwrap();
-        let planned = suite.plan(suite.eligible()).run_command().output().unwrap();
+        let mut run = planned(&dir, &suite.plan(suite.eligible()));
+        let planned = run.output().unwrap();
         assert!(direct.status.success(), "{}", stderr(&direct));
         assert!(planned.status.success(), "{}", stderr(&planned));
         let printed =
@@ -320,10 +327,10 @@ fn a_skipped_binary_stays_in_the_inventory_and_a_renamed_one_leaves_it() {
     assert_eq!(after.presence(&skipped[0]), Presence::Excluded);
 
     // Nextest rejects the stale ID. The current plan omits it and keeps the live test.
-    let stale = before.plan([&old]).run_command().output().unwrap();
+    let stale = planned(&dir, &before.plan([&old])).output().unwrap();
     assert_eq!(stale.status.code(), Some(94));
     assert!(stderr(&stale).contains("didn't match any binary IDs"));
-    let run = after.plan([&old, &new]).run_command();
+    let run = planned(&dir, &after.plan([&old, &new]));
     assert_eq!(executed(&dir, run), names([&new]));
 }
 
@@ -415,14 +422,11 @@ fn a_plan_can_name_unusual_and_very_many_tests() {
 
     let unusual = ["a b", "p(q), r", "back\\slash", "é/x", " lead"]
         .map(|name| test("second", "second::custom", name));
-    let run = suite.plan(&unusual).run_command();
+    let run = planned(&dir, &suite.plan(&unusual));
     assert_eq!(executed(&dir, run), names(&unusual));
 
     // Leave one test out so an unrestricted run would differ.
     let many: BTreeSet<_> = suite.eligible().iter().skip(1).cloned().collect();
-    let scratch = tempfile::tempdir().unwrap();
-    let plan = suite.plan(&many);
-    let run = plan.run_command_in(dir.path(), scratch.path()).unwrap();
-    assert!(scratch.path().join("plan.toml").exists());
+    let run = planned(&dir, &suite.plan(&many));
     assert_eq!(executed(&dir, run), names(&many));
 }
