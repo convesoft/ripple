@@ -505,12 +505,13 @@ impl Request<'_> {
     }
 
     /// The name of the profile and a digest of the files that define it, without what only changes
-    /// how many tests run at once or how often.
+    /// how many tests run at once, how often, or what the JUnit report holds.
+    // @mara implements ADR-CONTEXT-INPUTS
     fn nextest_profile(&self) -> Result<Value, ContextError> {
         let config = self.nextest.nextest_config(&self.workspace.root)?;
         config.files.iter().for_each(|path| self.note(path));
         let layers = config.layers.into_iter().filter_map(|mut layer| {
-            drop_scheduling(&mut layer.table);
+            drop_without_effect(&mut layer.table);
             (!layer.table.is_empty()).then(|| json!([layer.tool, layer.table]))
         });
         let layers: Vec<_> = layers.collect();
@@ -723,8 +724,26 @@ fn real(path: &Path) -> PathBuf {
         })
 }
 
-/// Drop what only decides when and how often a test runs, and every table that this leaves empty.
-fn drop_scheduling(config: &mut toml::Table) {
+/// The settings of nextest's JUnit report that change neither which tests exist or are eligible, nor
+/// what they execute, nor their result in the report. Each place has the keys that nextest reads
+/// there. `flaky-fail-status` is not among them, because it can report a failed test as passed.
+const PROFILE_JUNIT: [&str; 5] = [
+    "path",
+    "report-name",
+    "store-success-output",
+    "store-failure-output",
+    "report-skipped",
+];
+const OVERRIDE_JUNIT: [&str; 3] = [
+    "store-success-output",
+    "store-failure-output",
+    "report-skipped",
+];
+const SETUP_SCRIPT_JUNIT: [&str; 2] = ["store-success-output", "store-failure-output"];
+
+/// Drop what only decides when and how often a test runs or what the JUnit report holds, and every
+/// table that this leaves empty.
+fn drop_without_effect(config: &mut toml::Table) {
     let empty = |value: &toml::Value| value.as_table().is_some_and(toml::Table::is_empty);
     if let Some(toml::Value::Table(groups)) = config.get_mut("test-groups") {
         for (_, group) in groups.iter_mut() {
@@ -734,18 +753,24 @@ fn drop_scheduling(config: &mut toml::Table) {
         }
         groups.retain(|_, group| !empty(group));
     }
+    let setup = config.get_mut("scripts").and_then(|it| it.get_mut("setup"));
+    drop_setup_script_junit(setup);
+    // Nextest still accepts the old name of the table.
+    drop_setup_script_junit(config.get_mut("script"));
     if let Some(toml::Value::Table(profiles)) = config.get_mut("profile") {
         for (_, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_table_mut() else {
                 continue;
             };
             drop_retries_and_threads(profile);
+            drop_junit(profile, &PROFILE_JUNIT);
             if let Some(toml::Value::Array(overrides)) = profile.get_mut("overrides") {
                 overrides.retain_mut(|item| {
                     let Some(item) = item.as_table_mut() else {
                         return true;
                     };
                     drop_retries_and_threads(item);
+                    drop_junit(item, &OVERRIDE_JUNIT);
                     // The rest only says where the override applies.
                     item.keys().any(|key| key != "filter" && key != "platform")
                 });
@@ -762,6 +787,25 @@ fn drop_scheduling(config: &mut toml::Table) {
 fn drop_retries_and_threads(table: &mut toml::Table) {
     for name in ["test-threads", "threads-required", "retries"] {
         table.remove(name);
+    }
+}
+
+fn drop_setup_script_junit(scripts: Option<&mut toml::Value>) {
+    if let Some(toml::Value::Table(scripts)) = scripts {
+        for (_, script) in scripts.iter_mut() {
+            if let Some(script) = script.as_table_mut() {
+                drop_junit(script, &SETUP_SCRIPT_JUNIT);
+            }
+        }
+    }
+}
+
+fn drop_junit(table: &mut toml::Table, names: &[&str]) {
+    if let Some(toml::Value::Table(report)) = table.get_mut("junit") {
+        report.retain(|name, _| !names.contains(&name));
+        if report.is_empty() {
+            table.remove("junit");
+        }
     }
 }
 
