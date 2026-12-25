@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 /// Finding the plan through the link avoids another variable that tests would inherit.
 pub(super) const LINK_NAME: &str = "ripple-rustc-wrapper";
 pub(super) const PLAN_NAME: &str = "wrapper-plan.json";
+/// The codegen option for each instrumented crate. The collection context names it.
+pub(crate) const INSTRUMENTATION: &str = "instrument-coverage";
 pub(super) const PLAN_VERSION: u32 = 1;
 
 /// Never changes within one build directory, because its content names the directory.
@@ -78,7 +80,7 @@ fn compiler(build_root: &Path, args: &[OsString]) -> io::Result<Command> {
     if output_dir(rustc_args)?.is_some_and(|dir| dir.starts_with(build_root))
         && package.is_none_or(|package| plan.instruments(&package))
     {
-        command.args(["-C", "instrument-coverage"]);
+        command.args(["-C", INSTRUMENTATION]);
     }
     Ok(command)
 }

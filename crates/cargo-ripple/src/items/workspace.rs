@@ -35,6 +35,17 @@ pub struct WorkspaceSnapshot {
     pub inputs: BTreeMap<SourcePath, Input>,
 }
 
+/// The directory that every reported path starts from, found without reading the inputs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathBase {
+    /// See [`WorkspaceSnapshot::root`].
+    pub root: PathBuf,
+    /// See [`WorkspaceSnapshot::workspace`].
+    pub workspace: PathBuf,
+    /// Whether `root` is a Git checkout that holds the workspace.
+    pub git: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum Input {
     /// A file with the extension `rs`.
@@ -71,23 +82,8 @@ impl WorkspaceSnapshot {
     /// as `known`. Its paths stay inputs even if this listing would leave them out.
     // @mara implements ADR-OPTIONAL-GIT
     pub fn capture(workspace: &Path, known: Option<&Self>) -> Result<Self, SnapshotError> {
-        let workspace = fs::canonicalize(workspace).map_err(io_error(workspace))?;
-        let manifest = workspace.join("Cargo.toml");
-        fs::metadata(&manifest).map_err(io_error(&manifest))?;
-
-        let mut listing = None;
-        if workspace
-            .ancestors()
-            .any(|directory| directory.join(".git").exists())
-        {
-            let root = git_root(&workspace)?;
-            let files = git_files(&root)?;
-            // An unpacked archive can sit in an ignored directory of an unrelated repository.
-            if files.contains(&manifest) {
-                listing = Some((root, files));
-            }
-        }
-        let (root, mut files) = match listing {
+        let workspace = canonical_workspace(workspace)?;
+        let (root, mut files) = match git_listing(&workspace)? {
             Some(listing) => listing,
             None => (workspace.clone(), walk(&workspace)?),
         };
@@ -134,6 +130,57 @@ impl WorkspaceSnapshot {
             })
             .collect())
     }
+}
+
+impl PathBase {
+    /// The path base that [`WorkspaceSnapshot::capture`] gives the same workspace.
+    // @mara implements REQ-PATH-BASE
+    pub fn of(workspace: &Path) -> Result<Self, SnapshotError> {
+        let workspace = canonical_workspace(workspace)?;
+        // Every listing holds the tracked files, so a tracked manifest needs no full one.
+        let tracked = in_repository(&workspace)
+            && !git(&workspace, &["ls-files", "--cached", "--", "Cargo.toml"])?.is_empty();
+        let root = if tracked {
+            Some(git_root(&workspace)?)
+        } else {
+            git_listing(&workspace)?.map(|(root, _)| root)
+        };
+        let git = root.is_some();
+        let root = root.unwrap_or_else(|| workspace.clone());
+        Ok(Self {
+            workspace: workspace
+                .strip_prefix(&root)
+                .unwrap_or(Path::new(""))
+                .into(),
+            root,
+            git,
+        })
+    }
+}
+
+fn canonical_workspace(workspace: &Path) -> Result<PathBuf, SnapshotError> {
+    let workspace = fs::canonicalize(workspace).map_err(io_error(workspace))?;
+    let manifest = workspace.join("Cargo.toml");
+    fs::metadata(&manifest).map_err(io_error(&manifest))?;
+    Ok(workspace)
+}
+
+fn in_repository(workspace: &Path) -> bool {
+    workspace
+        .ancestors()
+        .any(|directory| directory.join(".git").exists())
+}
+
+/// The checkout that holds a canonical workspace, with its files. `None` without one.
+fn git_listing(workspace: &Path) -> Result<Option<(PathBuf, BTreeSet<PathBuf>)>, SnapshotError> {
+    if !in_repository(workspace) {
+        return Ok(None);
+    }
+    let root = git_root(workspace)?;
+    let files = git_files(&root)?;
+    // An unpacked archive can sit in an ignored directory of an unrelated repository.
+    let holds_workspace = files.contains(&workspace.join("Cargo.toml"));
+    Ok(holds_workspace.then_some((root, files)))
 }
 
 impl Input {
@@ -359,7 +406,7 @@ fn git_root(directory: &Path) -> Result<PathBuf, SnapshotError> {
     fs::canonicalize(path).map_err(io_error(path))
 }
 
-fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, SnapshotError> {
+pub(crate) fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, SnapshotError> {
     let failure = |message: String| SnapshotError::Git {
         directory: directory.to_path_buf(),
         message,
@@ -376,6 +423,8 @@ fn git(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>, SnapshotError> {
     ] {
         command.env_remove(name);
     }
+    // A partial clone would otherwise fetch an object that it lacks.
+    command.env("GIT_NO_LAZY_FETCH", "1");
     let output = command
         .output()
         .map_err(|error| failure(error.to_string()))?;

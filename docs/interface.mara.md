@@ -238,3 +238,61 @@ List an operation or feature only when a command provides it. `child-coverage` j
 - A Git revision would give two builds of an edited checkout the same identifier. It is also missing from a crates.io package.
 - The linker's build ID depends on linker options, so some builds have none.
 - Stripping an executable changes its hash. Such a copy counts as another build, which costs a full collection at most.
+
+---
+
+<a id="01MAPDTTQA4CX2DQXBVNKK5CDN"></a>
+
+## Declare inputs in two lists
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-DECLARED-INPUTS |
+| Status | Draft |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-CONTEXT](baseline.mara.md#01MAN0892BGT3V8GBS6Q82RV8S) |
+
+The `ripple` table declares what tests depend on besides the build.
+
+```toml
+[workspace.metadata.ripple]
+version = 1
+environment = ["TMPDIR"]
+runtime = ["souffle", "tools/schema.bin"]
+```
+
+`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. Ripple opens a relative path as given and does not remove `..`, because the directory before it can be a symbolic link. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
+
+A test runs in the directory of its package, so a relative entry in `PATH` names another directory for each package. If the search for a declared program reaches such an entry, the inputs are unknown, and the error asks for the path of the program. A relative entry after the program has no effect.
+
+An unset variable has the text value `unset`, and an absent file has `missing`. A variable that is set always has a digest, so an empty one or one that holds the word `unset` stays distinct. If Cargo's `[env]` table names the variable, the digest covers that entry too. The same holds for `PATH` and a declared program.
+
+This protects a declared value under its own name only. Compiler flags are stored as readable text, so a declared `RUSTFLAGS` is digested as `env:RUSTFLAGS` and still readable as `compiler-flags`.
+
+---
+
+<a id="01MAPDTTQAG7TH2XTEFT026H25"></a>
+
+## Report the state of a baseline and fail only without an answer
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-STATUS-STATES |
+| Status | Draft |
+| Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+| Justifies | [REQ-STATUS](#01MAN08ZA9WTAZCJ7N4VYMH8EY) |
+
+The field `state` of the `status` report holds one of these codes. An inspection that reaches an answer succeeds, even if the answer is that no baseline fits.
+
+| State | Meaning | Outcome |
+| --- | --- | --- |
+| `missing` | No file exists. | `success` |
+| `usable` | The path base and every input match. | `success` |
+| `incompatible` | At least one differs. `reasons` names each. | `success` |
+| `unreadable` | Ripple cannot trust or open the file. `problem` holds a code. | `error` |
+
+`missing` is reported without finding out the current inputs, because there is nothing to compare them with, and the collection that follows meets any error in them itself. With `--baseline`, this runs no tool. Without it, Ripple asks Cargo for the workspace, since the usual place is inside it.
+
+If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The same holds if Git cannot read the current commit of a damaged repository. A repository without a commit is no error. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
+
+- A failing exit status for a missing or incompatible baseline would look the same as a broken tool.

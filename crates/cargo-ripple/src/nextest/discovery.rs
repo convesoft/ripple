@@ -1,7 +1,7 @@
 //! Finds the tests eligible for a nextest run and restricts a run to a subset of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::path::PathBuf;
@@ -10,26 +10,11 @@ use std::process::{Command, ExitStatus};
 use serde::Deserialize;
 use target_spec::summaries::PlatformSummary;
 
-use super::{TestBinaryId, TestId};
+use super::{Nextest, TestBinaryId, TestId};
 use crate::PackageName;
 
 /// Linux rejects a single argument of 128 KiB or more.
 const MAX_FILTERSET_BYTES: usize = 100 * 1024;
-
-/// How to call nextest for one requested suite.
-#[derive(Clone, Debug)]
-pub struct Nextest {
-    pub working_directory: PathBuf,
-    /// Changes to the inherited environment. `None` removes a variable.
-    pub environment: BTreeMap<OsString, Option<OsString>>,
-    /// Options for every call. They choose packages, targets, features, the Cargo profile, the
-    /// nextest profile, and configuration files. Include the deprecated `--platform-filter`
-    /// here because it removes whole binaries. Keep case filters in `filter_args`.
-    pub common_args: Vec<OsString>,
-    /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
-    /// and the test binary arguments starting with `--`.
-    pub filter_args: Vec<OsString>,
-}
 
 /// One test binary with all its cases, including ignored and excluded ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -72,6 +57,8 @@ impl Nextest {
     // @mara implements REQ-TEST-SCOPE
     // @mara implements ADR-TWO-INVENTORIES
     pub fn discover(&self) -> Result<TestSuite, DiscoveryError> {
+        self.require_own_build()
+            .map_err(DiscoveryError::Unsupported)?;
         let (complete, platforms) =
             self.list(&["--ignore-default-filter", "--run-ignored", "all"], &[])?;
         let mut binaries = BTreeMap::new();
@@ -130,54 +117,6 @@ impl Nextest {
             (id, suite)
         });
         Ok((suites.collect(), list.rust_build_meta.platforms))
-    }
-
-    /// Cargo in the requested directory and environment. `environment` can name another Cargo.
-    pub(crate) fn cargo(&self) -> Command {
-        let cargo = self.environment.get(OsStr::new("CARGO")).cloned().flatten();
-        let mut command = Command::new(cargo.unwrap_or_else(|| "cargo".into()));
-        command.current_dir(&self.working_directory);
-        for (name, value) in &self.environment {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        }
-        command
-    }
-
-    /// The value nextest sees for this variable.
-    pub(crate) fn variable(&self, name: &str) -> Option<OsString> {
-        match self.environment.get(OsStr::new(name)) {
-            Some(value) => value.clone(),
-            None => std::env::var_os(name),
-        }
-    }
-
-    /// The values of an option in `common_args`, written as two arguments or one.
-    pub(crate) fn option_values(&self, long: &str, short: Option<char>) -> Vec<OsString> {
-        let mut values = Vec::new();
-        let mut args = self.common_args.iter();
-        while let Some(arg) = args.next() {
-            let Some(text) = arg.to_str() else { continue };
-            if text == long {
-                values.extend(args.next().cloned());
-            } else if let Some(value) = text.strip_prefix(long).and_then(|v| v.strip_prefix('=')) {
-                values.push(value.into());
-            } else if let (Some(short), Some(flags)) = (short, text.strip_prefix('-')) {
-                // Only -v and -r take no value in both list and run. Don't mistake the
-                // P in a package or feature name (-pParser, -FPretty) for a profile.
-                let Some(value) = flags.trim_start_matches(['v', 'r']).strip_prefix(short) else {
-                    continue;
-                };
-                if value.is_empty() {
-                    values.extend(args.next().cloned());
-                } else {
-                    values.push(value.strip_prefix('=').unwrap_or(value).into());
-                }
-            }
-        }
-        values
     }
 
     fn command(&self, subcommand: &str) -> Command {
@@ -385,6 +324,8 @@ fn escape(name: &str) -> String {
 /// Discovery found no trustworthy suite. It never stands for an empty one.
 #[derive(Debug)]
 pub enum DiscoveryError {
+    /// Ripple cannot work with this request.
+    Unsupported(io::Error),
     Start(io::Error),
     /// A build, configuration, filter, or test binary failed.
     Failed {
@@ -401,6 +342,7 @@ pub enum DiscoveryError {
 impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unsupported(error) => error.fmt(f),
             Self::Start(error) => write!(f, "could not start cargo nextest: {error}"),
             Self::Failed { status, stderr } => {
                 write!(f, "cargo nextest list failed ({status}):\n{stderr}")
@@ -428,7 +370,7 @@ impl fmt::Display for DiscoveryError {
 impl std::error::Error for DiscoveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Start(error) => Some(error),
+            Self::Unsupported(error) | Self::Start(error) => Some(error),
             Self::Unreadable(error) => Some(error),
             Self::Failed { .. } | Self::Incomplete(_) | Self::Changed(_) => None,
         }

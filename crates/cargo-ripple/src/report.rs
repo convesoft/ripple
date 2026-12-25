@@ -95,7 +95,7 @@ pub struct Failure {
 pub enum PreviousBaseline {
     Intact,
     Absent,
-    /// The command did not look.
+    /// The command did not look, or could not read the file.
     Unverified,
 }
 

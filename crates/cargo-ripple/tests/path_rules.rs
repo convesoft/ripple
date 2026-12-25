@@ -5,13 +5,15 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::Command;
 
 use cargo_ripple::config::{ConfigError, Configuration, RuleMatch};
 use cargo_ripple::items::SourcePath;
 use cargo_ripple::items::workspace::WorkspaceSnapshot;
 use cargo_ripple::nextest::{DiscoveryError, Nextest, TestSuite};
 use tempfile::TempDir;
+
+mod common;
+use common::{git, write};
 
 const RULES: &str = r#"
 [workspace.metadata.ripple]
@@ -29,28 +31,6 @@ filterset = "binary_id(=cli::signals) & test(/^interrupt::/)"
 paths = ["*.js"]
 filterset = "test(=page) + test(=starts)"
 "#;
-
-fn write(root: &Path, path: &str, text: &str) {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-fn git(directory: &Path, arguments: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-        .args(arguments)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-}
 
 /// A repository with the Cargo workspace in `rust/` and browser files next to it. The `quick`
 /// profile excludes the `host` binary.
@@ -73,10 +53,10 @@ fn repository(rules: &str) -> TempDir {
     for package in ["cli", "core"] {
         write(
             root,
-            &format!("rust/{package}/Cargo.toml"),
+            format!("rust/{package}/Cargo.toml"),
             &format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         );
-        write(root, &format!("rust/{package}/src/lib.rs"), "");
+        write(root, format!("rust/{package}/src/lib.rs"), "");
     }
     write(
         root,
@@ -405,8 +385,8 @@ fn read(members: &[&str], tables: &str, member_tables: &str) -> Result<Configura
     }
     for name in members {
         let manifest = package(name, member_tables);
-        write(dir.path(), &format!("{name}/Cargo.toml"), &manifest);
-        write(dir.path(), &format!("{name}/src/lib.rs"), "");
+        write(dir.path(), format!("{name}/Cargo.toml"), &manifest);
+        write(dir.path(), format!("{name}/src/lib.rs"), "");
     }
     Configuration::read(&nextest(dir.path(), &[], &[]))
 }

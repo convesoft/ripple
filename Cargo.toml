@@ -11,3 +11,7 @@ repository = "https://github.com/convesoft/ripple"
 # Every `test` task runs its crate's tests with cargo-nextest, then its doctests (nx-rust).
 [workspace.metadata.nx]
 testRunner = "nextest"
+
+# Tests hash the executable many times. Unoptimized, each time takes about a second.
+[profile.dev.package.sha2]
+opt-level = 3

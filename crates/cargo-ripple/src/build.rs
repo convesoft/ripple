@@ -28,6 +28,17 @@ pub enum ArtifactId {
     },
 }
 
+impl ArtifactId {
+    /// The kind, package and name. Their text is stable, since the database and the reports use it.
+    pub(crate) fn parts(&self) -> (&'static str, &PackageName, &str) {
+        match self {
+            Self::Test(binary) => ("test", &binary.package, &binary.nextest_id),
+            Self::Executable { package, target } => ("executable", package, target),
+            Self::Example { package, target } => ("example", package, target),
+        }
+    }
+}
+
 /// The file produced for this artifact in one build.
 // @mara implements ADR-SHARED-IDENTITIES
 #[derive(Clone, Debug)]

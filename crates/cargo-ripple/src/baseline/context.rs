@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{self, ErrorKind, Read};
 use std::str::FromStr;
 
 use sha2::{Digest, Sha256};
@@ -22,10 +23,16 @@ pub enum InputName {
     /// Every manifest without its `metadata` tables.
     Manifests,
     Lockfile,
+    /// The packages whose features Cargo unifies.
+    Packages,
     Features,
     CompilerFlags,
     CargoProfile,
     NextestProfile,
+    /// Every option of the request that Ripple does not know.
+    Options,
+    /// Every setting of Cargo that no input above holds.
+    CargoConfiguration,
     /// A declared environment variable, shown as `env:<name>`.
     Environment(String),
     /// A declared file or program that tests read, shown as `runtime:<name>`.
@@ -68,9 +75,59 @@ impl Value {
     pub fn digest_of(bytes: impl AsRef<[u8]>) -> Self {
         Self::Digest(Sha256::digest(bytes).into())
     }
+
+    pub(crate) fn digest_from(mut content: impl Read) -> io::Result<Self> {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match content.read(&mut buffer) {
+                Ok(0) => return Ok(Self::Digest(hasher.finalize().into())),
+                Ok(length) => hasher.update(&buffer[..length]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
-const FIXED: [(&str, InputName); 11] = [
+/// The form for people and reports. A digest reads as `sha256:` and 64 hexadecimal digits.
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Digest(digest) => {
+                f.write_str("sha256:")?;
+                digest.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+            }
+        }
+    }
+}
+
+/// Explains the difference to a person.
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let input = &self.input;
+        match (&self.baseline, &self.current) {
+            (Some(baseline), Some(current)) => {
+                write!(
+                    f,
+                    "`{input}` was {baseline} at the collection and is now {current}"
+                )
+            }
+            (None, Some(current)) => write!(
+                f,
+                "the baseline does not record `{input}`, which is now {current}"
+            ),
+            (Some(baseline), None) => write!(
+                f,
+                "the baseline records `{input}` as {baseline}, but it is no longer an input"
+            ),
+            (None, None) => write!(f, "`{input}` has no value on either side"),
+        }
+    }
+}
+
+const FIXED: [(&str, InputName); 14] = [
     ("collector-build", InputName::CollectorBuild),
     ("instrumentation", InputName::Instrumentation),
     ("toolchain", InputName::Toolchain),
@@ -78,10 +135,13 @@ const FIXED: [(&str, InputName); 11] = [
     ("target", InputName::Target),
     ("manifests", InputName::Manifests),
     ("lockfile", InputName::Lockfile),
+    ("packages", InputName::Packages),
     ("features", InputName::Features),
     ("compiler-flags", InputName::CompilerFlags),
     ("cargo-profile", InputName::CargoProfile),
     ("nextest-profile", InputName::NextestProfile),
+    ("options", InputName::Options),
+    ("cargo-configuration", InputName::CargoConfiguration),
 ];
 
 impl fmt::Display for InputName {

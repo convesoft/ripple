@@ -1,10 +1,15 @@
 //! Test identities shared by discovery and execution.
 
 mod discovery;
+mod options;
+mod request;
 
-pub use discovery::{DiscoveryError, Nextest, Presence, TestBinary, TestPlan, TestSuite};
+pub use discovery::{DiscoveryError, Presence, TestBinary, TestPlan, TestSuite};
+
+pub use request::Nextest;
 
 pub(crate) use discovery::Platforms;
+pub(crate) use request::{ConfigLayer, message, open_file, origin_base, read_table, run};
 
 use std::fmt;
 

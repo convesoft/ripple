@@ -43,7 +43,7 @@ Resolve stored paths, path rules, and changed paths against the same reported ro
 | Status | Draft |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
-Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
+Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
 
 For example, Mara declares `TMPDIR` and the Soufflé executable as inputs. A change to the number of test threads or retries alone preserves compatibility unless the caller declares it as an input.
 
@@ -204,16 +204,36 @@ A writer names the identity it started from, or states that there was no baselin
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
 
-The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, features, compiler flags, Cargo profile, and nextest profile. A declared environment variable or runtime file adds a name of its own.
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own.
 
-Store text for a value that a person can act on, such as a toolchain version. Store a digest for file content and for every declared environment value, so a copied baseline carries no secret.
+Store a value as text only if Ripple knows the option or setting by name and knows that it holds no secret. These are the tool versions, host, target, packages, features, and the names of the Cargo and nextest profiles. So are the compiler, wrapper, and linker settings, which name one program each, and the known sources of compiler flags, which must hold no secret. Everything else is a digest:
+
+- The content of a file, and every declared environment value.
+- The value of an option that Ripple does not know, with the word after it, and every `--config` argument.
+- The command of a runner, every setting of a Cargo profile, and every other Cargo setting or variable.
+
+The name of the option, setting, or variable stays readable, so a mismatch says what changed. Do not put a secret in a name. When `cargo metadata` or `cargo config get` fails for a request with `--config`, Cargo's message can repeat the argument. The error then holds the command and its exit status, and asks the user to run the command to see the message.
+
+Record what decides an input without resolving it. A value lists every option, variable, and setting that can influence the input, each as given. Any change to one of them is a mismatch, even if the setting has no effect. Cargo and nextest answer what they can, such as the merged configuration, the default members, and the path dependencies. The packages are an input because Cargo unifies the features of the packages it builds together. The reported root appears as `<root>`, so equal checkouts in two places agree. A relative path of a program or an `[env]` entry follows the directory it starts from, and otherwise stays as given. Removing `..` could name another file, because the directory before it can be a symbolic link.
+
+Include by default and exclude by name. An option of the request that Ripple does not know goes into `options`. So does every `--config` argument, with the content of the file it names and of the files that one includes. The merged configuration does not show whether `--config` or a file set a value, but a variable overrides only the file. A Cargo setting that no other input holds goes into `cargo-configuration`, whether a file, `--config`, or a `CARGO_*` variable sets it. An empty table is a setting too, since it can replace a build script. The code keeps one list of options and one of settings that change neither what a test compiles nor how it runs, such as retries, test filters, and colors. The address of a registry is on the second list, because the checksums in the lockfile fix the content of each registry crate. A replaced source counts, since it can hold another revision of a Git dependency, which has no checksum. A request for tests from an earlier build, such as `--archive-file`, is an error, because its options and files do not describe that build.
+
+The context covers the build request, the tool versions, the configuration of Cargo and nextest, the manifests and lockfile, and the declared inputs. It does not cover everything else that a test can read:
+
+- For a wrapper, linker, or runner, record which program the setting names and the directory a relative path starts from, but not the content. The same holds for a script of nextest. Inside the reported root, a change to the program is a change to the workspace, which [REQ-INPUT-RULES](selection.mara.md#01MAN06ZC0V1V70D1DP820SEM9) and [REQ-UNCERTAIN-CHANGES](selection.mara.md#01MAN06ZC8GHAHRNZH1DWM83SG) handle. Outside the root, the user declares the program under `runtime`.
+- The configuration of a nextest setup script is an input. A value that the script computes when it runs is not.
+- The user declares any other variable that a test or a build script reads under `environment`.
+
+Only `cargo -Zunstable-options config get` shows the merged configuration, and Cargo can change that command. If it fails or its answer is not a table, the inputs are unknown. `status` then reports an `error`, never `usable`.
 
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 
-Digest each manifest after parsing it and removing its `metadata` tables. Cargo ignores them when it builds, and Ripple reads its own configuration from one, so editing a path rule keeps the baseline compatible.
+Digest each manifest after parsing it and removing its `metadata` tables. Cargo ignores them when it builds, and Ripple reads its own configuration from one, so editing a path rule keeps the baseline compatible. Include the path dependencies outside the workspace, since the lockfile does not show their features. Follow the `[patch]` tables and `paths` overrides of Cargo's configuration in the same way. Digest the parsed lockfile too, so its line endings do not count.
 
 - A field for each input would change the schema, the report, and the comparison whenever an input is added.
 - One digest of all inputs could not say which input differs.
+- Working out which setting wins would repeat the rules of Cargo and nextest. A wrong guess reports `usable` for a build that runs other code, and tests are lost without notice.
+- A list of the options and settings that count would ignore each one it lacks, with the same result.
 
 ---
 

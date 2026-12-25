@@ -1,0 +1,237 @@
+//! One requested suite: how to call nextest for it, and what its options and Cargo's configuration
+//! say. Every part of Ripple reads a request here, so two parts cannot disagree about it.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde::de::DeserializeOwned;
+
+use super::options::{Options, Other};
+
+/// How to call nextest for one requested suite.
+#[derive(Clone, Debug)]
+pub struct Nextest {
+    pub working_directory: PathBuf,
+    /// Changes to the inherited environment. `None` removes a variable.
+    pub environment: BTreeMap<OsString, Option<OsString>>,
+    /// Options for every call. They choose packages, targets, features, the Cargo profile, the
+    /// nextest profile, and configuration files. Include the deprecated `--platform-filter`
+    /// here because it removes whole binaries. Keep case filters in `filter_args`.
+    pub common_args: Vec<OsString>,
+    /// Filtersets, test names, partitions, `--run-ignored`, `--ignore-default-filter`,
+    /// and the test binary arguments starting with `--`.
+    pub filter_args: Vec<OsString>,
+}
+
+/// The nextest profile of a request and the files that can define it.
+#[derive(Debug)]
+pub(crate) struct NextestConfig {
+    pub profile: OsString,
+    /// Highest priority first.
+    pub layers: Vec<ConfigLayer>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConfigLayer {
+    /// The tool that supplied the file. `None` for the user's own file.
+    pub tool: Option<String>,
+    pub table: toml::Table,
+}
+
+impl Nextest {
+    /// Cargo in the requested directory and environment. `environment` can name another Cargo.
+    pub(crate) fn cargo(&self) -> Command {
+        let cargo = self.environment.get(OsStr::new("CARGO")).cloned().flatten();
+        self.program(&cargo.unwrap_or_else(|| "cargo".into()))
+    }
+
+    /// Any program in the requested directory and environment.
+    pub(crate) fn program(&self, program: &OsStr) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(&self.working_directory);
+        for (name, value) in &self.environment {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
+    }
+
+    /// The value nextest sees for this variable.
+    pub(crate) fn variable(&self, name: &str) -> Option<OsString> {
+        match self.environment.get(OsStr::new(name)) {
+            Some(value) => value.clone(),
+            None => std::env::var_os(name),
+        }
+    }
+
+    /// Every variable nextest sees.
+    pub(crate) fn variables(&self) -> BTreeMap<OsString, OsString> {
+        let mut variables: BTreeMap<_, _> = std::env::vars_os().collect();
+        for (name, value) in &self.environment {
+            match value {
+                Some(value) => variables.insert(name.clone(), value.clone()),
+                None => variables.remove(name),
+            };
+        }
+        variables
+    }
+
+    /// Whether `common_args` holds an option. Give the long name.
+    pub(crate) fn has_flag(&self, name: &str) -> bool {
+        Options::parse(&self.common_args).has(name)
+    }
+
+    /// The values of an option in `common_args`, in order. Give the long name.
+    pub(crate) fn option_values(&self, name: &str) -> Vec<OsString> {
+        Options::parse(&self.common_args).values(name)
+    }
+
+    /// Every option in `common_args` that Ripple does not know, in order.
+    pub(crate) fn other_options(&self) -> Vec<Other> {
+        Options::parse(&self.common_args).other
+    }
+
+    /// Reject a request for tests that an earlier build made. Nothing here describes that build.
+    pub(crate) fn require_own_build(&self) -> io::Result<()> {
+        match Options::parse(&self.common_args).reused_build() {
+            None => Ok(()),
+            Some(option) => Err(io::Error::other(format!(
+                "`{option}` runs tests from an earlier build, which Ripple does not support. \
+                 Remove it to build the tests here"
+            ))),
+        }
+    }
+
+    /// Cargo's own merged configuration, without the environment. An unreadable one is an error.
+    pub(crate) fn cargo_config<T: DeserializeOwned>(&self) -> io::Result<T> {
+        let output = self.config_get(&["--format=json"])?;
+        serde_json::from_slice(&output)
+            .map_err(|error| io::Error::other(format!("cannot read cargo config get: {error}")))
+    }
+
+    /// The same configuration as lines that also name the file of each value.
+    pub(crate) fn cargo_origins(&self) -> io::Result<String> {
+        let output = self.config_get(&["--show-origin"])?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
+    /// Only Cargo can apply its includes and merging. `cargo config` is unstable, so enable it for
+    /// this process alone.
+    fn config_get(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+        let mut command = self.cargo();
+        command
+            .args(["-Zunstable-options", "config", "get"])
+            .args(args)
+            .env("RUSTC_BOOTSTRAP", "1");
+        for setting in self.option_values("--config") {
+            command.arg("--config").arg(setting);
+        }
+        Ok(run("cargo config get", command)?.stdout)
+    }
+
+    /// The profile and the configuration files that nextest would use in this workspace.
+    pub(crate) fn nextest_config(&self, workspace: &Path) -> io::Result<NextestConfig> {
+        // Nextest accepts each option once, and rejects an empty profile name.
+        let first = |name| self.option_values(name).into_iter().next();
+        let profile = first("--profile")
+            .or_else(|| self.variable("NEXTEST_PROFILE"))
+            .unwrap_or_else(|| "default".into());
+
+        let mut layers = Vec::new();
+        let explicit = first("--config-file").map(|path| self.working_directory.join(path));
+        let optional = explicit.is_none();
+        let path = explicit.unwrap_or_else(|| workspace.join(".config/nextest.toml"));
+        match read_table(&path) {
+            Ok(table) => layers.push(ConfigLayer { tool: None, table }),
+            Err(error)
+                if optional
+                    && matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error),
+        }
+        for value in self.option_values("--tool-config-file") {
+            let value = value.to_string_lossy();
+            let (tool, path) = value.split_once(':').ok_or_else(|| {
+                io::Error::other(format!("`--tool-config-file {value}` names no tool"))
+            })?;
+            layers.push(ConfigLayer {
+                tool: Some(tool.into()),
+                table: read_table(path.as_ref())?,
+            });
+        }
+        Ok(NextestConfig { profile, layers })
+    }
+}
+
+/// The directory that a relative path starts from, given a line of `cargo config get
+/// --show-origin`. `None` if the line does not tell.
+pub(crate) fn origin_base(line: &str, working_directory: &Path) -> Option<PathBuf> {
+    let (_, origin) = line.rsplit_once(" # ")?;
+    if origin == "--config cli option" {
+        return Some(working_directory.into());
+    }
+    // A path in `<base>/.cargo/config.toml` is relative to `<base>`.
+    let origin = Path::new(origin);
+    let base = origin.is_absolute().then(|| origin.parent()?.parent());
+    base.flatten().map(Path::to_owned)
+}
+
+/// Run a tool and return its output. The error names the tool and holds its [`message`].
+pub(crate) fn run(name: &str, mut command: Command) -> io::Result<Output> {
+    let output = command
+        .output()
+        .map_err(|error| io::Error::new(error.kind(), format!("cannot start {name}: {error}")))?;
+    if output.status.success() {
+        return Ok(output);
+    }
+    // Formatting the command would also print the user's environment.
+    Err(io::Error::other(format!(
+        "{name} failed ({}): {}",
+        output.status,
+        message(&command, &output)
+    )))
+}
+
+/// What a failed tool said. Cargo repeats a `--config` argument that it rejects, which can hold
+/// credentials, so an error about a command with one tells how to see the message instead.
+// @mara implements ADR-CONTEXT-INPUTS
+pub(crate) fn message(command: &Command, output: &Output) -> String {
+    let mut args = command.get_args().map(OsStr::as_encoded_bytes);
+    if args.any(|arg| arg == b"--config" || arg.starts_with(b"--config=")) {
+        return "its message can repeat the value of a `--config` option, so it is not shown. Run \
+                the same command with your `--config` options to see it"
+            .into();
+    }
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// Open a regular file. Opening a pipe would wait for a writer, so this never waits, and it
+/// checks the file that it opened, which can differ from the one that had the name before.
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    let flags = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+    let file = File::options().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        let error = "it is not a regular file";
+        return Err(io::Error::new(ErrorKind::InvalidInput, error));
+    }
+    Ok(file)
+}
+
+/// Read a TOML file. The error names it.
+pub(crate) fn read_table(path: &Path) -> io::Result<toml::Table> {
+    let text = open_file(path).and_then(io::read_to_string);
+    let text = text.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })?;
+    toml::from_str(&text)
+        .map_err(|error| io::Error::other(format!("cannot parse {}: {error}", path.display())))
+}
