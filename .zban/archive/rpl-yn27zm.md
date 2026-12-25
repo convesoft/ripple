@@ -1,11 +1,12 @@
 ---
 title: Keep the coverage of tests that use thread_local! complete
-status: in-progress
+status: done
 type: bug
 priority: critical
 parent: rpl-9ybw0t
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-25T17:36:46Z
+closed_at: 2026-12-25T22:21:38Z
 ---
 
 Every test that touches a `thread_local!` gets the gap `unresolved-source`, so each later `select`, `run`, and `collect --diff` runs it again. In Mara at 10968159, a full collection of 1,007 passing tests stored 496 gaps, and 493 of them name only this path:
@@ -36,7 +37,7 @@ See [REQ-PROFILE-RECOVERY, ADR-BUILD-IDS](../docs/collection.mara.md), [ADR-BASE
 
 - [x] Store complete coverage for a test whose only unresolved hits lie in the standard library. Keep the gap for any other unresolved file.
 - [x] Check a toolchain with `rust-src`, where the path can be a real file outside the root.
-- [ ] Collect Mara again and confirm that only the tests with lost child profiles keep a gap.
+- [x] Collect Mara again and confirm that only the tests with lost child profiles keep a gap.
 
 ## Summary of Changes
 
@@ -80,4 +81,6 @@ Limits:
 - A line shift anywhere above code outside the functions of a file with a module-level `thread_local!` selects the package and its dependents.
 - With a compiler wrapper such as sccache, or a setting that names the compiler, every test that uses `thread_local!` keeps its gap.
 
-Mara: ADR-BASELINE-VALUE changed. The collection of Mara is still open.
+Mara: ADR-BASELINE-VALUE changed.
+
+Measured in Mara at 10968159 with 82e5380: `collect --full` passed 1,007 tests and stored 6 gaps, all `lost-hits` from a lost child profile. None is `unresolved-source`. rpl-4j4zz0 has the tables.

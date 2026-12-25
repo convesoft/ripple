@@ -17,3 +17,5 @@ Recommendation: count how many tests this affects in Mara first. If there are ma
 
 - [ ] Decide whether an uncertain change selects the tests that ran a program of the package.
 - [ ] If so, drop the gap for these tests too.
+
+Measured in Mara at 10968159 with 82e5380 under `ci-affected`: 0 of 1,007 tests keep the gap for this reason. No test ran a program of another package. The recommendation to select by program therefore has no case in Mara today. rpl-4j4zz0 has the measurement.
