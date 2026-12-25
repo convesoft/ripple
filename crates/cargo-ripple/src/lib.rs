@@ -11,6 +11,7 @@ pub mod items;
 pub mod nextest;
 mod process;
 pub mod report;
+pub mod run;
 pub mod select;
 pub mod selection;
 pub mod status;

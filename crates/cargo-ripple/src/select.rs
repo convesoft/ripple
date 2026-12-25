@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::baseline::fit::FitError;
 use crate::collect::TestName;
 use crate::config::{Configuration, RuleMatch};
 use crate::decision::{Answer, Changes, Decision, Fallback, Stop, decide};
@@ -112,19 +113,25 @@ impl Content for Selected {
 /// at its usual place. This can build the tests, but it runs none.
 // @mara implements REQ-READ-ONLY
 pub fn select(nextest: &Nextest, path: Option<&Path>) -> Report<Selected> {
-    decide(nextest, path, report).unwrap_or_else(|error| {
-        let (reason, recovery) = (error.to_string(), error.recovery().into());
-        let failure = Failure {
-            code: FailureCode::Error,
-            reason,
-            recovery,
-            previous_baseline: PreviousBaseline::Unverified,
-        };
-        Report::failed(failure, None)
-    })
+    match decide(nextest, path, describe) {
+        Ok((content, None)) => Report::success(content),
+        Ok((content, Some(failure))) => Report::failed(failure, Some(content)),
+        Err(error) => Report::failed(undecided(&error), None),
+    }
 }
 
-fn report(decision: Decision<'_>) -> Report<Selected> {
+/// The failure if not even the place of the baseline is known.
+pub(crate) fn undecided(error: &FitError) -> Failure {
+    Failure {
+        code: FailureCode::Error,
+        reason: error.to_string(),
+        recovery: error.recovery().into(),
+        previous_baseline: PreviousBaseline::Unverified,
+    }
+}
+
+/// What `select` reports. The failure says why there is no selection.
+pub(crate) fn describe(decision: Decision<'_>) -> (Selected, Option<Failure>) {
     let previous_baseline = match (&decision.identity, &decision.answer) {
         (Some(_), _) => PreviousBaseline::Intact,
         (None, Ok(Answer::FullSuite(Fallback::MissingBaseline))) => PreviousBaseline::Absent,
@@ -171,10 +178,7 @@ fn report(decision: Decision<'_>) -> Report<Selected> {
         selection,
         changes: changes.map(|changes| changes.iter().map(Change::of).collect()),
     };
-    match failure {
-        Some(failure) => Report::failed(failure, Some(content)),
-        None => Report::success(content),
-    }
+    (content, failure)
 }
 
 /// The reason for the full suite, and what the caller can do next.
@@ -212,7 +216,7 @@ fn explain_fallback(
     (reason, format!("Run the full suite. {next}."))
 }
 
-fn explain_stop(stop: &Stop) -> (String, String) {
+pub(crate) fn explain_stop(stop: &Stop) -> (String, String) {
     let (reason, recovery) = match stop {
         Stop::Unreadable(error) => return (error.reason(), format!("{}.", error.recovery())),
         Stop::Unknown(error) => (error.to_string(), error.recovery()),

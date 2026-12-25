@@ -98,7 +98,8 @@ impl Destination {
         })
     }
 
-    /// Read the report if this run wrote it. `run_ids` come from the runner's records.
+    /// Read the report if this run wrote it. `run_ids` come from the runner's records. Without
+    /// them, only the report that was there before is known to be another run's.
     pub fn read(
         &self,
         status: ExitStatus,
@@ -220,13 +221,14 @@ pub struct RunMismatch {
     pub results: BTreeMap<TestId, bool>,
 }
 
-/// `None` if the plan, the report and the runner's records agree.
+/// `None` if the plan, the report and the runner's records agree. `recorded` is `None` for a run
+/// without the runner.
 // @mara implements REQ-EXECUTED-SET
 pub(super) fn compare(
     status: ExitStatus,
     planned: &BTreeSet<TestId>,
     results: &BTreeMap<TestId, TestResult>,
-    recorded: BTreeSet<AttemptId>,
+    recorded: Option<BTreeSet<AttemptId>>,
 ) -> Option<RunMismatch> {
     let reported: BTreeSet<_> = results
         .iter()
@@ -237,6 +239,7 @@ pub(super) fn compare(
             })
         })
         .collect();
+    let recorded = recorded.unwrap_or_else(|| reported.clone());
     let mismatch = RunMismatch {
         status,
         missing: planned

@@ -1,0 +1,548 @@
+//! Runs `cargo ripple run` on a disposable workspace. Each test of the workspace records its own
+//! identity, so what ran is known without the report. No run may change the baseline, its
+//! directory, or the checkout, or leave a temporary file.
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use cargo_ripple::baseline::store::DEFAULT_PATH;
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value as Json, json};
+
+mod common;
+use common::{git, write};
+#[path = "common/listing.rs"]
+mod listing;
+use listing::listing;
+#[path = "common/project.rs"]
+mod project;
+use project::Project;
+
+const RIPPLE: &str = env!("CARGO_BIN_EXE_cargo-ripple");
+
+/// A file beside the package lies in no package.
+const WORKSPACE: &str = "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n";
+
+const MANIFEST: &str = "[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[lib]
+doctest = false
+";
+
+const LIBRARY: &str = "\
+pub fn read() -> u8 { 1 }
+pub fn write() -> u8 { 2 }
+pub fn sync() -> u8 { 3 }
+";
+
+const HELPERS: &str = r#"use std::io::Write as _;
+
+/// Record which test runs. `MODE` then disturbs the test with this name, or lets it pass.
+pub fn start() {
+    let variable = |name: &str| std::env::var(name).unwrap_or_default();
+    let scratch = std::path::PathBuf::from(variable("SCRATCH"));
+    let name = format!("{} {}", variable("NEXTEST_BINARY_ID"), variable("NEXTEST_TEST_NAME"));
+    let mut ran = std::fs::File::options();
+    let mut ran = ran.create(true).append(true).open(scratch.join("ran")).unwrap();
+    ran.write_all(format!("{name}\n").as_bytes()).unwrap();
+    println!("output of a test");
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        std::fs::write(scratch.join("profiled"), "").unwrap();
+    }
+    let mode = variable("MODE");
+    assert_ne!(mode, format!("fail {name}"));
+    if mode == format!("block {name}") {
+        std::fs::write(scratch.join("staged"), std::process::id().to_string()).unwrap();
+        std::fs::rename(scratch.join("staged"), scratch.join("blocked")).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+}
+"#;
+
+/// The other binary has a test with the same name, which runs other code.
+const DATA: &str = "mod helpers;
+#[test] fn reads() { helpers::start(); assert!(app::read() > 0); }
+";
+
+const OTHER: &str = "mod helpers;
+#[test] fn reads() { helpers::start(); assert!(app::sync() > 0); }
+#[test] fn syncs() { helpers::start(); assert!(app::sync() > 0); }
+#[test] fn writes() { helpers::start(); assert!(app::write() > 0); }
+#[test] #[ignore] fn ignored() { helpers::start(); }
+";
+
+const NEXTEST: &str = r#"[profile.ci]
+default-filter = "not test(writes)"
+
+[profile.ci.junit]
+path = "junit.xml"
+
+[profile.conflict.junit]
+path = "../../ripple/baseline.sqlite"
+"#;
+
+/// Changes the one call that runs the tests, as an edit, a wrapper, or a broken tool could.
+const CARGO: &str = r#"#!/bin/sh
+export PATH="$REAL_PATH"
+case "$1 $2 $MODE" in
+    "nextest run remove") sed -i '/fn writes/d' app/tests/other.rs ;;
+    "nextest run add") exec cargo "$@" -E 'test(ignored)' ;;
+    "nextest run break") exit 101 ;;
+    "nextest run skip") exit 0 ;;
+esac
+exec cargo "$@"
+"#;
+
+const ELIGIBLE: [&str; 4] = [
+    "app::data reads",
+    "app::other reads",
+    "app::other syncs",
+    "app::other writes",
+];
+
+/// A checkout without a baseline.
+fn checkout() -> Project {
+    let mut project = Project::new();
+    let root = project.root();
+    for (path, text) in [
+        ("Cargo.toml", WORKSPACE),
+        ("app/Cargo.toml", MANIFEST),
+        ("app/src/lib.rs", LIBRARY),
+        ("app/tests/helpers/mod.rs", HELPERS),
+        ("app/tests/data.rs", DATA),
+        ("app/tests/other.rs", OTHER),
+        ("shared.txt", "1"),
+        (".gitignore", "target/\n"),
+        (".config/nextest.toml", NEXTEST),
+    ] {
+        write(&root, path, text);
+    }
+    fs::create_dir(project.base.join("tmp")).unwrap();
+    let scratch = project.base.join("tmp").into();
+    project.environment.insert("TMPDIR".into(), scratch);
+    git(&root, &["init", "-q"]);
+    // Otherwise the first build changes the checkout.
+    let mut lock = project.command("cargo", &["generate-lockfile", "--offline"]);
+    assert!(lock.output().unwrap().status.success());
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "change"]);
+    project
+}
+
+/// The same with a baseline for these options of nextest.
+fn collected(suite: &[&str]) -> Project {
+    let project = checkout();
+    let args = [&["collect", "--full", "--json", "--"], suite].concat();
+    let output = project.command(RIPPLE, &args).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(project.base.join("profiled").exists());
+    fs::remove_file(project.base.join("profiled")).unwrap();
+    project.take_ran();
+    project
+}
+
+impl Project {
+    fn root(&self) -> PathBuf {
+        self.base.join("ws")
+    }
+
+    fn command(&self, program: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir(self.root())
+            .env_clear()
+            .envs(&self.environment);
+        command
+    }
+
+    fn mode(&mut self, mode: &str) {
+        self.environment.insert("MODE".into(), mode.into());
+    }
+
+    /// Let `MODE` change how Ripple's nextest runs.
+    fn wrap_cargo(&mut self) {
+        self.write("bin/cargo", CARGO);
+        let bin = self.base.join("bin");
+        fs::set_permissions(bin.join("cargo"), Permissions::from_mode(0o755)).unwrap();
+        let real = self.environment["PATH".as_ref() as &std::ffi::OsStr].clone();
+        let path = std::iter::once(bin).chain(std::env::split_paths(&real));
+        let path = std::env::join_paths(path).unwrap();
+        self.environment.insert("PATH".into(), path);
+        self.environment.insert("REAL_PATH".into(), real);
+        let cargo: &std::ffi::OsStr = "CARGO".as_ref();
+        self.environment.remove(cargo);
+    }
+
+    fn edit(&self, before: &str, after: &str) {
+        let path = self.root().join("app/src/lib.rs");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(before), "{text}");
+        fs::write(path, text.replacen(before, after, 1)).unwrap();
+    }
+
+    /// The tests that ran since the last call, each as often as it ran.
+    fn take_ran(&self) -> Vec<String> {
+        let file = self.base.join("ran");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(file);
+        let mut names: Vec<_> = text.lines().map(str::to_owned).collect();
+        names.sort();
+        names
+    }
+
+    /// Run the command. The baseline, everything beside it, and the lockfile stay as they are.
+    fn untouched(&self, args: &[&str]) -> Output {
+        let store = self.root().join(DEFAULT_PATH);
+        // The time of the directory also shows a file that existed only for a moment.
+        let state = || {
+            let lockfile = fs::read(self.root().join("Cargo.lock")).unwrap();
+            (listing(store.parent().unwrap()), lockfile)
+        };
+        let before = state();
+        let output = self.command(RIPPLE, args).output().unwrap();
+        assert_eq!(before, state(), "{output:?}");
+        self.assert_no_temporary_files();
+        assert!(!self.base.join("profiled").exists());
+        output
+    }
+
+    fn assert_no_temporary_files(&self) {
+        let left = fs::read_dir(self.base.join("tmp")).unwrap().count();
+        assert_eq!(left, 0, "the command left temporary files");
+    }
+
+    /// The report, which must agree with the exit status and with the contract of its fields.
+    fn run_with(&self, args: &[&str]) -> (Json, Output) {
+        let output = self.untouched(&[&["ripple", "run", "--json"], args].concat());
+        let report: Json = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        assert_eq!(
+            (&report["report"], &report["version"]),
+            (&json!("run"), &json!(1))
+        );
+        let status = match report["outcome"].as_str().unwrap() {
+            "success" => 0,
+            "error" => 1,
+            "tests-failed" => 3,
+            other => panic!("{other}"),
+        };
+        assert_eq!(output.status.code(), Some(status), "{report}");
+        assert_eq!(report["failure"].is_null(), status == 0, "{report}");
+        for list in ["failed", "missing", "unexpected"] {
+            assert!(report[list].is_array(), "{report}");
+        }
+        (report, output)
+    }
+
+    fn run(&self, args: &[&str]) -> Json {
+        self.run_with(args).0
+    }
+
+    /// Run the tests that `select` names for the same arguments, and nothing else.
+    fn run_selection(&self, args: &[&str]) -> Vec<String> {
+        let output = self.untouched(&[&["select", "--json"], args].concat());
+        let selected: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(selected["selection"], "tests", "{selected}");
+        assert_eq!(self.take_ran(), [""; 0]);
+
+        let report = self.run(args);
+        assert_eq!(report["outcome"], "success", "{report}");
+        assert_same_selection(&report, &selected);
+        let names = names(&selected["tests"]);
+        assert_eq!(self.take_ran(), names);
+        assert_eq!(report["executed"], names.len());
+        assert!(differences(&report).iter().all(Vec::is_empty));
+        names
+    }
+}
+
+/// `run` reports everything that `select` reports, without a difference.
+fn assert_same_selection(run: &Json, select: &Json) {
+    for field in [
+        "baseline",
+        "identity",
+        "selection",
+        "cause",
+        "reasons",
+        "tests",
+        "changes",
+    ] {
+        assert_eq!(run[field], select[field], "{field}");
+    }
+}
+
+fn names(tests: &Json) -> Vec<String> {
+    let tests = tests.as_array().unwrap().iter();
+    let names = tests.map(|test| {
+        assert_eq!(test["package"], "app");
+        let field = |name: &str| test[name].as_str().unwrap();
+        format!("{} {}", field("binary"), field("test"))
+    });
+    names.collect()
+}
+
+/// The failed, the missing, and the unexpected tests.
+fn differences(report: &Json) -> [Vec<String>; 3] {
+    ["failed", "missing", "unexpected"].map(|list| names(&report[list]))
+}
+
+fn reason(report: &Json) -> &str {
+    report["failure"]["reason"].as_str().unwrap()
+}
+
+/// Whether a file below the directory was compiled with coverage instrumentation.
+fn is_instrumented(directory: &Path) -> bool {
+    fs::read_dir(directory).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            return is_instrumented(&path);
+        }
+        let section = b"__llvm_prf_cnts";
+        let content = fs::read(path).unwrap();
+        content.windows(section.len()).any(|bytes| bytes == section)
+    })
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_executes_what_select_names_until_the_next_collection() {
+    let project = collected(&[]);
+    assert_eq!(project.run_selection(&[]), [""; 0]);
+
+    // Only one of the two tests with this name ran the function.
+    project.edit("{ 1 }", "{ 9 }");
+    for _ in 0..2 {
+        assert_eq!(project.run_selection(&[]), ["app::data reads"]);
+    }
+    project.edit("{ 3 }", "{ 8 }");
+    let selected = ["app::data reads", "app::other reads", "app::other syncs"];
+    assert_eq!(project.run_selection(&[]), selected);
+    for filter in [&["--", "syncs"][..], &["--", "-E", "test(syncs)"]] {
+        assert_eq!(project.run_selection(filter), ["app::other syncs"]);
+    }
+    assert!(is_instrumented(&project.root().join("target/ripple")));
+    assert!(!is_instrumented(&project.root().join("target/debug")));
+
+    // The baseline still names a test of the binary that is gone.
+    let tests = project.root().join("app/tests");
+    fs::rename(tests.join("data.rs"), tests.join("moved.rs")).unwrap();
+    let mut selected = ELIGIBLE;
+    selected[0] = "app::moved reads";
+    assert_eq!(project.run_selection(&[]), selected);
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+#[test]
+fn a_named_profile_keeps_its_default_filter_and_its_report() {
+    let ci = ["--", "--profile", "ci"];
+    let project = collected(&ci[1..]);
+    let report = project.root().join("target/nextest/ci/junit.xml");
+    fs::remove_file(&report).unwrap();
+    project.edit("{ 3 }", "{ 8 }");
+    // The second run finds the report of the first one.
+    for _ in 0..2 {
+        assert_eq!(
+            project.run_selection(&ci),
+            ["app::other reads", "app::other syncs"]
+        );
+        assert!(report.exists());
+    }
+    // The profile excludes the only test of this function.
+    project.edit("{ 8 }", "{ 3 }");
+    project.edit("{ 2 }", "{ 7 }");
+    assert_eq!(project.run_selection(&ci), [""; 0]);
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXIT-STATUS
+// @mara verifies REQ-JSON
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_full_suite_names_its_cause_and_runs_every_eligible_test() {
+    let project = collected(&[]);
+    project.write("ws/shared.txt", "2");
+    for (args, cause, eligible) in [
+        (&[][..], "unbounded-change", &ELIGIBLE[..]),
+        (
+            &["--", "--profile", "ci"],
+            "incompatible-baseline",
+            &ELIGIBLE[..3],
+        ),
+        (
+            &["--baseline", "none.sqlite", "--", "--no-capture"],
+            "missing-baseline",
+            &ELIGIBLE,
+        ),
+        (&["--", "syncs"], "unbounded-change", &ELIGIBLE[2..3]),
+        (&["--", "-E", "none()"], "unbounded-change", &[]),
+    ] {
+        let output = project.untouched(&[&["select", "--json"], args].concat());
+        assert_eq!(output.status.code(), Some(4));
+        let selected: Json = serde_json::from_slice(&output.stdout).unwrap();
+        let (report, output) = project.run_with(args);
+        assert_eq!(report["outcome"], "success", "{report}");
+        assert_eq!(report["selection"], "full-suite");
+        assert_eq!(report["cause"], cause);
+        assert_same_selection(&report, &selected);
+        assert_eq!(project.take_ran(), eligible);
+        assert_eq!(report["executed"], eligible.len());
+
+        // The reason comes before the first test.
+        let log = String::from_utf8(output.stderr).unwrap();
+        let explained = log.find(&format!("running the full suite: {}", reason(&selected)));
+        let started = log.find("Nextest run ID").unwrap_or(log.len());
+        assert!(explained.is_some_and(|at| at < started), "{log}");
+        assert_eq!(eligible.is_empty(), started == log.len(), "{log}");
+    }
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXIT-STATUS
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_failed_test_fails_the_run_in_both_modes() {
+    let mut project = collected(&[]);
+    project.edit("{ 1 }", "{ 9 }");
+    project.edit("{ 3 }", "{ 8 }");
+    project.mode("fail app::data reads");
+    let failed = vec!["app::data reads".to_owned()];
+    let all = ["--", "--no-fail-fast"];
+
+    let report = project.run(&all);
+    assert_eq!(report["outcome"], "tests-failed");
+    assert_eq!(report["selection"], "tests");
+    assert_eq!(report["executed"], 3);
+    assert_eq!(differences(&report), [failed.clone(), vec![], vec![]]);
+    assert_eq!(report["failure"]["previous_baseline"], "intact");
+    assert!(reason(&report).contains("app::data reads"));
+    project.take_ran();
+
+    // Nextest cancels the other tests, which does not hide the failure.
+    let report = project.run(&["--", "--test-threads", "1"]);
+    assert_eq!(report["outcome"], "tests-failed");
+    assert_eq!(project.take_ran(), failed);
+    let missing = ["app::other reads", "app::other syncs"].map(str::to_owned);
+    assert_eq!(
+        differences(&report),
+        [failed.clone(), missing.into(), vec![]]
+    );
+
+    let report = project.run(&[&["--baseline", "none.sqlite"][..], &all].concat());
+    assert_eq!(report["outcome"], "tests-failed");
+    assert_eq!(report["cause"], "missing-baseline");
+    assert_eq!(report["executed"], 4);
+    assert_eq!(differences(&report), [failed, vec![], vec![]]);
+    assert_eq!(report["failure"]["previous_baseline"], "absent");
+
+    let output = project.untouched(&["run"]);
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("\n  failed: app::data reads"), "{text}");
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies REQ-EXIT-STATUS
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_that_differs_from_its_plan_is_an_error_that_names_the_tests() {
+    let mut project = checkout();
+    project.wrap_cargo();
+    let error = |report: &Json, found: &str| {
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(report).contains(found), "{report}");
+        assert_eq!(report["failure"]["previous_baseline"], "absent");
+    };
+
+    project.mode("add");
+    let report = project.run(&[]);
+    error(&report, "not planned: app::other ignored");
+    let unexpected = vec!["app::other ignored".to_owned()];
+    assert_eq!(differences(&report), [vec![], vec![], unexpected]);
+    assert_eq!(report["executed"], 5);
+
+    // The profile writes its report to one place, where the last one stays.
+    let ci = ["--", "--profile", "ci"];
+    project.mode("");
+    assert_eq!(project.run(&ci)["outcome"], "success");
+    for mode in ["break", "skip"] {
+        project.mode(mode);
+        for args in [&[][..], &ci] {
+            let report = project.run(args);
+            error(&report, "reported no test results");
+            assert_eq!(report["executed"], 0);
+        }
+    }
+
+    project.mode("remove");
+    let report = project.run(&[]);
+    error(&report, "no result for app::other writes");
+    let missing = vec!["app::other writes".to_owned()];
+    assert_eq!(differences(&report), [vec![], missing, vec![]]);
+    assert_eq!(report["executed"], 3);
+}
+
+// @mara verifies REQ-EXIT-STATUS
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn an_error_of_select_or_a_report_over_the_baseline_runs_nothing() {
+    let project = collected(&[]);
+    let conflict = ["--", "--profile", "conflict"];
+    project.write("damaged.sqlite", "text");
+    let damaged = ["--baseline", "../damaged.sqlite"];
+    for (args, found) in [
+        (&conflict[..], "belongs to the baseline"),
+        (&damaged, "not a Ripple baseline"),
+    ] {
+        let report = project.run(args);
+        assert_eq!(report["outcome"], "error", "{report}");
+        assert!(reason(&report).contains(found), "{report}");
+    }
+    project.edit("{ 1 }", "{ missing }");
+    let output = project.untouched(&["select", "--json"]);
+    let selected: Json = serde_json::from_slice(&output.stdout).unwrap();
+    let report = project.run(&[]);
+    assert_eq!(report["outcome"], "error");
+    assert_same_selection(&report, &selected);
+    assert!(reason(&report).contains("missing"), "{report}");
+    assert_eq!(report["failure"]["previous_baseline"], "intact");
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
+    let mut project = checkout();
+    project.mode("block app::data reads");
+    let mut command = project.command(RIPPLE, &["run", "--json"]);
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let ripple = command.spawn().unwrap();
+    let blocked = project.base.join("blocked");
+    let limit = Instant::now() + Duration::from_secs(120);
+    while !blocked.exists() {
+        assert!(Instant::now() < limit, "no test started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let test = fs::read_to_string(blocked).unwrap();
+    kill_process(Pid::from_child(&ripple), Signal::TERM).unwrap();
+    let output = ripple.wait_with_output().unwrap();
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["outcome"], "error");
+    assert_eq!(reason(&report), "SIGTERM stopped the run");
+    assert!(!Path::new("/proc").join(test).exists());
+    project.assert_no_temporary_files();
+}

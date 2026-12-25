@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus};
 
 pub use coverage::{AttemptCoverage, Coverage};
 pub use report::RunMismatch;
@@ -104,17 +104,13 @@ pub(crate) fn collect_for(
     let mut command = plan.run_command();
     command
         .args(session.nextest_args())
-        .args(destination.nextest_args())
-        .args(run_args)
         // An outer nextest run sets this. The runner would take a listing for a test.
-        .env_remove(runner::TEST_NAME)
-        // Standard output is for the result of Ripple.
-        .stdout(io::stderr());
-    let status = process::run(&mut command, process::NEXTEST_GRACE)?.status;
+        .env_remove(runner::TEST_NAME);
+    let status = start(command, &destination, run_args)?;
     let attempts = session.attempts(plan.suite())?;
     let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
     let recorded = attempts.profiles.keys().cloned().collect();
-    if let Some(mismatch) = report::compare(status, plan.tests(), &results, recorded) {
+    if let Some(mismatch) = report::compare(status, plan.tests(), &results, Some(recorded)) {
         return Err(CollectError::Mismatch(Box::new(mismatch)));
     }
 
@@ -139,6 +135,45 @@ pub(crate) fn collect_for(
         status: Some(status),
         tests,
     })
+}
+
+/// Run the plan as the user would, without the collection runner. Returns nextest's verdict on
+/// exactly the planned tests, where `true` means passed. `workspace` is the root of the Cargo
+/// workspace. This fails if nextest would write its report over `baseline`.
+///
+/// Nextest starts even for an empty plan, and then fails.
+// @mara implements ADR-EXACT-EXECUTION
+pub(crate) fn execute(
+    plan: &TestPlan<'_>,
+    workspace: &Path,
+    run_args: &[OsString],
+    baseline: &Path,
+) -> Result<(ExitStatus, BTreeMap<TestId, bool>), CollectError> {
+    let scratch = tempfile::tempdir()?;
+    let destination =
+        report::Destination::choose(plan.suite(), workspace, scratch.path(), Some(baseline))?;
+    let status = start(plan.run_command(), &destination, run_args)?;
+    let results = destination.read(status, plan.suite(), &BTreeSet::new())?;
+    if let Some(mismatch) = report::compare(status, plan.tests(), &results, None) {
+        return Err(CollectError::Mismatch(Box::new(mismatch)));
+    }
+    let results = results.into_iter();
+    let verdicts = results.map(|(test, result)| (test, result.passed));
+    Ok((status, verdicts.collect()))
+}
+
+/// Run nextest and let it write its report to `destination`.
+fn start(
+    mut command: Command,
+    destination: &report::Destination,
+    run_args: &[OsString],
+) -> io::Result<ExitStatus> {
+    command
+        .args(destination.nextest_args())
+        .args(run_args)
+        // Standard output is for the result of Ripple.
+        .stdout(io::stderr());
+    Ok(process::run(&mut command, process::NEXTEST_GRACE)?.status)
 }
 
 /// Reaches the open file itself, whatever its old path names now. A child process can use it as

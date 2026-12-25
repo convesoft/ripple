@@ -1,5 +1,5 @@
 //! Finds the baseline, compares the workspace with it, and decides which tests to run. `select`
-//! reports the decision. Nothing here writes to the baseline or prints.
+//! reports the decision, and `run` carries it out. Nothing here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use crate::baseline::{Baseline, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
-use crate::nextest::{DiscoveryError, Nextest, TestId};
+use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
 /// The answer, with everything that was found out before it.
@@ -22,6 +22,8 @@ pub struct Decision<'a> {
     pub identity: Option<Identity>,
     /// Every changed path. `None` unless the inputs were compared.
     pub changes: Option<Changes<'a>>,
+    /// Every test in [`Answer::Tests`] is eligible in it. `None` if no test was listed.
+    pub suite: Option<TestSuite>,
     pub answer: Result<Answer<'a>, Stop>,
 }
 
@@ -80,6 +82,7 @@ pub fn decide<T>(
         file,
         identity,
         changes: None,
+        suite: None,
         answer,
     };
     let place = Place::find(nextest, path)?;
@@ -106,15 +109,24 @@ pub fn decide<T>(
         }
         Err(stop) => return Ok(then(without_changes(file, identity, Err(stop)))),
     };
-    let (effects, answer) = compared.select(nextest, &baseline);
+    let mut suite = None;
+    let (effects, answer) = compared.select(nextest, &baseline, &mut suite);
     let effects = effects.into_iter();
     let changes = effects.map(|(path, effect)| (path, (&compared.changes[path], effect)));
     Ok(then(Decision {
         file,
         identity,
         changes: Some(changes.collect()),
+        suite,
         answer,
     }))
+}
+
+/// Build the tests that `nextest` requests and list them.
+pub(crate) fn list(nextest: &Nextest) -> Result<TestSuite, DiscoveryError> {
+    // Unsorted, the caller's filters would count as part of the build and of each rule.
+    let request = nextest.for_listing().map_err(DiscoveryError::Unsupported)?;
+    request.discover()
 }
 
 /// The workspace compared with a baseline that fits.
@@ -156,10 +168,12 @@ impl Compared {
         }))
     }
 
+    /// Leaves the suite in `listed` if this lists the tests.
     fn select<'a>(
         &'a self,
         nextest: &Nextest,
         baseline: &'a Baseline,
+        listed: &mut Option<TestSuite>,
     ) -> (
         BTreeMap<&'a SourcePath, PathEffect<'a>>,
         Result<Answer<'a>, Stop>,
@@ -173,18 +187,15 @@ impl Compared {
             explained: &self.explained,
             packages: &self.fit.inputs.packages,
         };
-        let list = || {
-            // Unsorted, the caller's filters would count as part of the build and of each rule.
-            let request = nextest.for_listing().map_err(DiscoveryError::Unsupported);
-            let suite = request.and_then(|request| request.discover());
-            let suite = suite.map_err(Stop::Discovery)?;
-            let rules = configuration.matches(&suite, self.changes.keys());
+        let list_eligible = || {
+            let suite = listed.insert(list(nextest).map_err(Stop::Discovery)?);
+            let rules = configuration.matches(suite, self.changes.keys());
             Ok(Listing {
                 eligible: suite.eligible().clone(),
                 rules: rules.map_err(Stop::Rule)?,
             })
         };
-        match select(comparison, list) {
+        match select(comparison, list_eligible) {
             Ok(selection) => {
                 let answer = match selection.answer {
                     selection::Answer::FullSuite => Answer::FullSuite(Fallback::UnboundedChange),
