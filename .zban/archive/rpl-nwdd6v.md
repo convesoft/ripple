@@ -26,7 +26,7 @@ Proof: `pnpm run checks` passed with 22 tests, 16 of them new. A disposable prob
 ### Choices
 
 - Code outside functions has one hash per file. An edit there is uncertain, including a new `use`.
-- A new function is uncertain because existing code can resolve to it. New `#[test]` functions are exempt.
+- A new function is uncertain because existing code can resolve to it. This includes new `#[test]` functions, as the second review showed.
 - A shifted function that uses an unknown macro is uncertain, since the macro could read its line. The report separates this from an explicit `line!()`.
 - Git lists files only. Comparison reads content and never needs the old revision.
 - A nested workspace in Git and a copy rooted at that workspace use different path bases. Comparing them returns an error.
@@ -71,3 +71,27 @@ Proof: `pnpm run checks` passed with 28 tests, 6 of them new. The 22 earlier tes
 
 - Adding the `cfg` to the qualified name. It would change identities whenever a condition is edited.
 - Falling back to the directory walk when Git fails in a submodule. It would silently hide tracked files.
+
+## Second review repairs
+
+A review of `12342d2` found four more defects. Each regression test failed on that code and passes now.
+
+- Moving a macro user past `#[cfg_attr(unix, macro_use)] mod macros;` is now `Uncertainty::MacroScope`, nested `cfg_attr` included. rustc returned 1 before the move and 2 after it. A module in its own file always counts, because rustc showed the same switch when that file starts with `#![macro_use]`.
+- The `cfg` and `cfg_attr` attributes on a receiver are part of the resolution evidence. With `#[cfg(windows)] &self` on Linux, rustc called the trait method. With `#[cfg(unix)] &self`, it called the inherent one.
+- New and changed tests report `AddedFunction` and `Resolution` like other functions. In the MIR from `rustc --test`, a new `#[test] fn prepare()` replaced the helper that `use super::*` had supplied. `Function::is_test` had no other use and is gone.
+- A pipe used as an ignore file no longer blocks the capture. It supplies no rules, and the other `.gitignore` files still apply. This covers `.gitignore`, `.git/info/exclude` and `core.excludesFile`. Git blocks on all three, so Ripple looks for pipes first and then lists without `--exclude-standard`. The walk without Git reads only regular `.gitignore` files and none above its root.
+
+Proof: `pnpm run checks` passed with 41 tests, 5 of them new. One earlier assertion changed: a new `#[tokio::test]` function now expects `AddedFunction`. The old and new code listed the same files in four local repositories and in four copies without Git. The search for pipes added up to about 30 ms per capture. This extends the checks for REQ-UNCERTAIN-CHANGES, REQ-WORKSPACE-CHANGES and ADR-OPTIONAL-GIT. The requirements stay Draft.
+
+### Limitations of the second repairs
+
+- Moving a macro user past any `mod name;` is uncertain, even if that module exports no macros.
+- Adding a test makes its file uncertain. Selection decides how far to widen.
+- While a pipe replaces an ignore file in Git, rules from `.git/info/exclude` and `core.excludesFile` do not apply. More files count as inputs.
+- A pipe created between the search and the Git listing can still block.
+- Without Git, a `.gitignore` that is a symbolic link supplies no rules. Git ignores such links too.
+
+### Ruled out in the second repairs
+
+- Checking for pipes while keeping the `ignore` crate's walker. It also opens every `.gitignore` above the root.
+- Searching for pipes only in directories that the ignore rules keep. Any difference from Git's matching could leave a pipe unseen.

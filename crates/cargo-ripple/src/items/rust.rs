@@ -41,18 +41,17 @@ pub struct RustItems {
 #[derive(Clone, Debug)]
 pub struct Function {
     pub item: SourceItem,
-    /// Carries an attribute named `test`, such as `#[test]` or `#[tokio::test]`.
-    pub is_test: bool,
     pub reach: BTreeSet<Reach>,
     pub positions: Positions,
-    /// How many macro definitions precede a function that invokes macros. Textual macro scope
-    /// depends on source order, so moving the function past a definition can change its meaning.
+    /// How many macro definitions, or modules that can export them, precede a function that
+    /// invokes macros. Textual macro scope depends on source order, so moving the function past
+    /// one can change its meaning.
     pub macro_scope: Option<usize>,
     /// A digest of the enclosing module attributes and `impl` or `trait` headers. It tells apart
     /// definitions that share an ID, such as methods of one type under opposite `cfg`s.
     pub(super) context: ItemHash,
     /// A digest of what decides whether a call can resolve to this function: its context,
-    /// visibility, receiver, and `cfg`s.
+    /// visibility, receiver, and the `cfg`s on it and on the receiver.
     pub(super) resolution: ItemHash,
 }
 
@@ -179,7 +178,10 @@ impl Extract<'_> {
                     return false;
                 }
                 Item::Mod(module) => {
-                    if module.attrs.iter().any(|a| a.path().is_ident("macro_use")) {
+                    // A module in its own file can start with `#![macro_use]`.
+                    if module.content.is_none()
+                        || module.attrs.iter().any(|a| can_apply(&a.meta, "macro_use"))
+                    {
                         self.macro_definitions += 1;
                     }
                     if let Some((_, items)) = &mut module.content {
@@ -286,7 +288,6 @@ impl Extract<'_> {
         self.functions.push(Function {
             item: SourceItem::new(id, fingerprint.hash, span)
                 .expect("a parsed function has at least the `fn` token"),
-            is_test: attributes.iter().any(is_test),
             reach,
             positions: fingerprint.positions,
             macro_scope: fingerprint.invokes_macros.then_some(self.macro_definitions),
@@ -306,17 +307,22 @@ fn resolution(
     visibility: &Visibility,
     signature: &Signature,
 ) -> TokenStream {
-    let conditions = attributes.iter().filter(|attribute| {
+    let conditional = |attribute: &&Attribute| {
         attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
-    });
+    };
+    let conditions = attributes.iter().filter(conditional);
     let receiver = match signature.inputs.first() {
-        Some(FnArg::Receiver(receiver)) => match &receiver.kind {
-            ReceiverKind::Reference(and, lifetime, mutability) => {
-                quote!(#and #lifetime #mutability self)
-            }
-            ReceiverKind::Typed(colon, kind) => quote!(self #colon #kind),
-            _ => quote!(self),
-        },
+        Some(FnArg::Receiver(receiver)) => {
+            let conditions = receiver.attrs.iter().filter(conditional);
+            let kind = match &receiver.kind {
+                ReceiverKind::Reference(and, lifetime, mutability) => {
+                    quote!(#and #lifetime #mutability self)
+                }
+                ReceiverKind::Typed(colon, kind) => quote!(self #colon #kind),
+                _ => quote!(self),
+            };
+            quote!(#(#conditions)* #kind)
+        }
         _ => TokenStream::new(),
     };
     quote!(#(#conditions)* #visibility #receiver)
@@ -550,11 +556,18 @@ fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
         && (punct(last, '#') || (punct(last, '!') && punct(before.next(), '#')))
 }
 
-fn is_test(attribute: &Attribute) -> bool {
-    let path = attribute.path();
-    path.segments
-        .last()
-        .is_some_and(|name| name.ident == "test")
+/// Whether an attribute is `name`, or a `cfg_attr` that can expand to it.
+fn can_apply(meta: &Meta, name: &str) -> bool {
+    meta.path().is_ident(name)
+        || (meta.path().is_ident("cfg_attr")
+            && arguments(meta).map_or(true, |arguments| {
+                arguments.iter().skip(1).any(|meta| can_apply(meta, name))
+            }))
+}
+
+fn arguments(meta: &Meta) -> syn::Result<Punctuated<Meta, Token![,]>> {
+    meta.require_list()?
+        .parse_args_with(Punctuated::parse_terminated)
 }
 
 fn is_opaque(attribute: &Attribute) -> bool {
@@ -568,10 +581,7 @@ fn opaque_meta(meta: &Meta) -> bool {
         return true;
     };
     if path.is_ident("derive") || path.is_ident("cfg_attr") {
-        let Ok(arguments) = meta
-            .require_list()
-            .and_then(|list| list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated))
-        else {
+        let Ok(arguments) = arguments(meta) else {
             return true;
         };
         return if path.is_ident("derive") {

@@ -24,10 +24,11 @@ pub enum Uncertainty {
     Unparsed,
     /// Code outside every function differs.
     OutsideFunctions,
-    /// Unchanged code can resolve a name or a method to this new function. New tests are exempt.
+    /// Unchanged code can resolve a name or a method to this new function, even if it is a
+    /// test. A test can shadow a helper that its module imports with `use super::*`.
     AddedFunction(ItemId),
     /// This function's visibility, receiver, or conditions differ, so unchanged code that called
-    /// something else can now resolve to it. New tests are exempt.
+    /// something else can now resolve to it.
     Resolution(ItemId),
     /// This function differs and can affect code that never executes it.
     Reach(ItemId, Reach),
@@ -114,9 +115,6 @@ impl SourceChanges {
                     .iter()
                     .map(|reach| Uncertainty::Reach(id.clone(), *reach)),
             );
-        }
-        if new.iter().all(|function| function.is_test) {
-            return;
         }
         if new.len() > old.len() {
             self.uncertain

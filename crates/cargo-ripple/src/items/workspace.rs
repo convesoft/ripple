@@ -2,18 +2,22 @@
 //!
 //! Both listings cover the whole root, follow `.gitignore`, and leave out cache directories such
 //! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it.
+//!
+//! Opening a pipe waits for a writer. An ignore file that is a pipe is never opened and supplies
+//! no rules, so the listing can only grow.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ignore::WalkBuilder;
+use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
 use super::changes::SourceChanges;
@@ -206,31 +210,55 @@ impl InputChange {
 
 /// List files and links without Git, so that a copied tree yields the paths of its checkout.
 fn walk(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
-    let entries = WalkBuilder::new(root)
-        .standard_filters(false)
-        .git_ignore(true)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git" && !is_cache(entry.path()))
-        .build();
     let mut files = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| SnapshotError::Io {
-            path: root.to_path_buf(),
-            source: error
-                .into_io_error()
-                .unwrap_or_else(|| io::Error::other("cannot list the directory")),
-        })?;
-        if entry.file_type().is_some_and(|kind| !kind.is_dir()) {
-            files.insert(entry.into_path());
+    walk_directory(root, &mut Vec::new(), &mut files)?;
+    Ok(files)
+}
+
+/// `rules` holds the ignore rules of the parent directories, outermost first.
+fn walk_directory(
+    directory: &Path,
+    rules: &mut Vec<Gitignore>,
+    files: &mut BTreeSet<PathBuf>,
+) -> Result<(), SnapshotError> {
+    let failure = || io_error(directory);
+    let source = directory.join(".gitignore");
+    // Like Git, follow no link here.
+    let readable = fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file());
+    if readable {
+        // As in Git, a line that does not parse leaves the other rules in force.
+        rules.push(Gitignore::new(source).0);
+    }
+    for entry in fs::read_dir(directory).map_err(failure())? {
+        let entry = entry.map_err(failure())?;
+        let path = entry.path();
+        let is_directory = entry.file_type().map_err(io_error(&path))?.is_dir();
+        // The innermost rule that matches decides.
+        let ignored = rules
+            .iter()
+            .rev()
+            .map(|rules| rules.matched(&path, is_directory))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore());
+        if ignored || entry.file_name() == ".git" {
+            continue;
+        }
+        if !is_directory {
+            files.insert(path);
+        } else if !is_cache(&path) {
+            walk_directory(&path, rules, files)?;
         }
     }
-    Ok(files)
+    if readable {
+        rules.pop();
+    }
+    Ok(())
 }
 
 /// `root` must be the canonical top level of a checkout.
 fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
     let mut files = BTreeSet::new();
-    let mut list = |arguments: &[&str], skip_caches: bool| {
+    let mut list = |arguments: &[&str], untracked: bool, walked: Option<&BTreeSet<PathBuf>>| {
         let output = git(root, arguments)?;
         for name in output
             .split(|byte| *byte == 0)
@@ -243,7 +271,7 @@ fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
                     .take_while(|directory| *directory != root)
                     .any(is_cache)
             };
-            if skip_caches && cached() {
+            if untracked && cached() {
                 continue;
             }
             // Git lists a submodule or an embedded repository as one directory.
@@ -259,16 +287,69 @@ fn git_files(root: &Path) -> Result<BTreeSet<PathBuf>, SnapshotError> {
                         walk(&path)?
                     });
                 }
-                _ => {
+                _ if walked.is_none_or(|walked| walked.contains(&path)) => {
                     files.insert(path);
                 }
+                _ => {}
             }
         }
         Ok(())
     };
-    list(&["ls-files", "-z", "--cached"], false)?;
-    list(&["ls-files", "-z", "--others", "--exclude-standard"], true)?;
+    list(&["ls-files", "-z", "--cached"], false, None)?;
+    if git_reads_a_pipe(root) {
+        // Without `--exclude-standard`, Git reads no ignore file. The walk applies the usable ones.
+        let walked = walk(root)?;
+        list(&["ls-files", "-z", "--others"], true, Some(&walked))?;
+    } else {
+        list(
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            true,
+            None,
+        )?;
+    }
     Ok(files)
+}
+
+/// Whether listing the untracked files of a checkout could open a pipe as an ignore file.
+fn git_reads_a_pipe(root: &Path) -> bool {
+    let line = |arguments: &[&str]| {
+        let output = git(root, arguments).ok()?;
+        let path = output.strip_suffix(b"\n").unwrap_or(&output);
+        Some(root.join(OsStr::from_bytes(path)))
+    };
+    let shared = line(&["rev-parse", "--git-path", "info/exclude"]);
+    let personal = line(&["config", "--type=path", "--get", "core.excludesFile"])
+        .or_else(default_excludes_file);
+    shared.is_some_and(|path| is_pipe(&path))
+        || personal.is_some_and(|path| is_pipe(&path))
+        || has_ignore_pipe(root)
+}
+
+/// Where Git looks when `core.excludesFile` is not set.
+fn default_excludes_file() -> Option<PathBuf> {
+    let directory = |name| env::var_os(name).filter(|value| !value.is_empty());
+    let configuration = directory("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(directory("HOME")?).join(".config")))?;
+    Some(configuration.join("git/ignore"))
+}
+
+/// Search every directory, ignored ones included, since only Git knows which of them it enters.
+/// Git skips a directory that it cannot read, so this does too.
+fn has_ignore_pipe(directory: &Path) -> bool {
+    let entries = fs::read_dir(directory).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        let (name, kind) = (entry.file_name(), entry.file_type());
+        if kind.is_ok_and(|kind| kind.is_dir()) {
+            name != ".git" && has_ignore_pipe(&entry.path())
+        } else {
+            name == ".gitignore" && is_pipe(&entry.path())
+        }
+    })
+}
+
+fn is_pipe(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_fifo())
 }
 
 fn git_root(directory: &Path) -> Result<PathBuf, SnapshotError> {

@@ -363,6 +363,129 @@ fn a_submodule_path_that_leads_back_to_its_parent_ends() {
     }
 }
 
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// Capture on another thread. If it blocks, open each pipe for writing so that it can end.
+fn capture_in_time(root: &Path, pipes: &[&Path]) -> WorkspaceSnapshot {
+    let (send, receive) = mpsc::channel();
+    let workspace = root.to_path_buf();
+    let worker = thread::spawn(move || send.send(capture(&workspace)));
+    let snapshot = receive.recv_timeout(Duration::from_secs(10));
+    if snapshot.is_err() {
+        // Opening for both directions never waits.
+        let writers: Vec<_> = pipes
+            .iter()
+            .map(|pipe| fs::File::options().read(true).write(true).open(pipe))
+            .collect();
+        let _ = receive.recv_timeout(Duration::from_secs(10));
+        drop(writers);
+        panic!("the capture must not wait for a writer to {pipes:?}");
+    }
+    worker.join().unwrap().unwrap();
+    snapshot.unwrap()
+}
+
+fn has(snapshot: &WorkspaceSnapshot, path: &str) -> bool {
+    snapshot
+        .inputs
+        .contains_key(&SourcePath::new(path).unwrap())
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-OPTIONAL-GIT
+#[test]
+fn an_ignore_file_that_is_a_pipe_does_not_block_or_hide_inputs() {
+    for in_git in [false, true] {
+        for linked in [false, true] {
+            let scratch = TempDir::new().unwrap();
+            let root = scratch.path().join("root");
+            populate(&root);
+            write(&root, "src/.gitignore", "same.rs\n");
+            write(&root, "data/.gitignore", "*.tmp\n!keep.tmp\n");
+            write(&root, "data/drop.tmp", "1");
+            write(&root, "data/keep.tmp", "1");
+            write(&root, "tracked.log", "1");
+            if in_git {
+                git(&root, &["init", "-q"]);
+                git(&root, &["add", "-f", "tracked.log", "src/.gitignore"]);
+                write(&root, "embedded/.gitignore", "*.rs\n");
+                write(&root, "embedded/lib.rs", "fn embedded() {}\n");
+                git(&root.join("embedded"), &["init", "-q"]);
+                git(&root.join("embedded"), &["add", "-f", "."]);
+            }
+            let before = capture(&root);
+            assert!(!has(&before, "src/same.rs"));
+
+            let source = root.join("src/.gitignore");
+            fs::remove_file(&source).unwrap();
+            let pipe = if linked {
+                let pipe = scratch.path().join("pipe");
+                symlink(&pipe, &source).unwrap();
+                pipe
+            } else {
+                source
+            };
+            mkfifo(&pipe);
+            let after = capture_in_time(&root, &[&pipe]);
+            // The pipe supplies no rules. The other ignore files still apply.
+            for (path, listed) in [
+                ("src/same.rs", true),
+                ("data/keep.tmp", true),
+                ("data/drop.tmp", false),
+                ("debug.log", false),
+                ("target/debug/out", false),
+                ("tracked.log", in_git),
+                ("embedded/lib.rs", in_git),
+            ] {
+                assert_eq!(has(&after, path), listed, "{path} {in_git} {linked}");
+            }
+        }
+    }
+}
+
+// @mara verifies ADR-OPTIONAL-GIT
+#[test]
+fn ignore_files_outside_a_copied_workspace_are_not_read() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path().join("root");
+    populate(&root);
+    let pipe = scratch.path().join(".gitignore");
+    mkfifo(&pipe);
+    let snapshot = capture_in_time(&root, &[&pipe]);
+    assert!(has(&snapshot, "src/same.rs"));
+    assert!(!has(&snapshot, "debug.log"));
+}
+
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-OPTIONAL-GIT
+#[test]
+fn a_git_exclude_file_that_is_a_pipe_does_not_block_or_hide_inputs() {
+    for configured in [false, true] {
+        let scratch = TempDir::new().unwrap();
+        let root = scratch.path().join("root");
+        populate(&root);
+        git(&root, &["init", "-q"]);
+        let info = root.join(".git/info/exclude");
+        write(&root, ".git/info/exclude", "same.rs\n");
+        let pipe = if configured {
+            git(&root, &["config", "core.excludesFile", "../excludes"]);
+            scratch.path().join("excludes")
+        } else {
+            info.clone()
+        };
+        assert!(!has(&capture(&root), "src/same.rs"));
+        fs::remove_file(info).unwrap();
+        mkfifo(&pipe);
+        let snapshot = capture_in_time(&root, &[&pipe]);
+        assert!(has(&snapshot, "src/same.rs"));
+        assert!(!has(&snapshot, "debug.log"));
+        assert!(!has(&snapshot, "target/debug/out"));
+    }
+}
+
 // @mara verifies REQ-WORKSPACE-CHANGES
 #[test]
 fn a_cache_marker_that_is_a_pipe_does_not_block() {

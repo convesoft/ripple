@@ -154,9 +154,41 @@ fn removed_added_and_renamed_functions_are_reported_by_name() {
     let tested = format!("{SEARCH}#[tokio::test]\nasync fn finds() {{}}\n");
     let expected = SourceChanges {
         added: ids(&["finds"]),
+        uncertain: [Uncertainty::AddedFunction(id("finds"))].into(),
         ..Default::default()
     };
     assert_eq!(diff(SEARCH, &tested), expected);
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_test_that_unchanged_code_can_newly_resolve_to_is_uncertain() {
+    // `caller` runs the outer `prepare` until the module has its own.
+    let module = |test| {
+        format!(
+            "fn prepare() {{}}\nmod tests {{ use super::*;\n{test}\n#[test] fn caller() {{ prepare() }} }}\n"
+        )
+    };
+    let id = id("tests::prepare");
+    let absent = module("");
+    let present = module("#[test] fn prepare() {}");
+    let expected = SourceChanges {
+        added: [id.clone()].into(),
+        uncertain: [Uncertainty::AddedFunction(id.clone())].into(),
+        ..Default::default()
+    };
+    assert_eq!(diff(&absent, &present), expected);
+
+    let hidden = module("#[cfg(windows)] #[test] fn prepare() {}");
+    let expected = SourceChanges {
+        changed: [id.clone()].into(),
+        uncertain: [Uncertainty::Resolution(id.clone())].into(),
+        ..Default::default()
+    };
+    assert_eq!(diff(&hidden, &present), expected);
+
+    let edited = module("#[test] fn prepare() { 1; }");
+    assert_eq!(diff(&present, &edited), changed(&["tests::prepare"]));
 }
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
@@ -230,6 +262,24 @@ fn a_function_that_unchanged_code_can_newly_resolve_to_is_uncertain() {
     for same in ["n: u16", "mut n: u8"] {
         let after = method.replace("n: u8", same);
         assert_eq!(diff(method, &after), changed(&["<S>::f"]), "{same}");
+    }
+
+    // rustc removes a receiver whose condition is false, which leaves an associated function.
+    for (before, after) in [
+        ("#[cfg(windows)]", "#[cfg(unix)]"),
+        ("#[cfg_attr(unix, cfg(windows))]", ""),
+    ] {
+        let receiver = |condition| method.replace("(&self, n", &format!("({condition} &self, n"));
+        let expected = SourceChanges {
+            changed: ids(&["<S>::f"]),
+            uncertain: [Uncertainty::Resolution(id("<S>::f"))].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            diff(&receiver(before), &receiver(after)),
+            expected,
+            "{before}"
+        );
     }
 
     // Swapped receivers change the method that each platform resolves.
@@ -377,6 +427,38 @@ fn moving_a_macro_user_past_a_definition_is_uncertain() {
     assert_eq!(changes, uncertain([Uncertainty::MacroScope(id("f"))]));
     let plain = "fn f() -> u8 { 1 }\n";
     assert!(diff(&format!("{one}{plain}{two}"), &format!("{one}{two}{plain}")).is_empty());
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn moving_a_macro_user_past_a_module_that_can_export_macros_is_uncertain() {
+    let define = "macro_rules! value { () => { 1 } }";
+    let user = "fn call() -> u8 { value!() }";
+    let plain = "fn call() -> u8 { 1 }";
+    // The blank line keeps the function on its line, so only the order differs.
+    let around = |module, function| {
+        (
+            format!("{define}\n\n{function}\n{module}\n"),
+            format!("{define}\n{module}\n{function}\n\n"),
+        )
+    };
+    for module in [
+        "#[macro_use] mod macros;",
+        "#[cfg_attr(unix, macro_use)] mod macros;",
+        "#[cfg_attr(unix, allow(unused), cfg_attr(unix, macro_use))] mod macros;",
+        "#[cfg_attr(unix, macro_use)] mod macros {}",
+        // The file can start with `#![macro_use]`.
+        "mod macros;",
+    ] {
+        let (before, after) = around(module, user);
+        let expected = uncertain([Uncertainty::MacroScope(id("call"))]);
+        assert_eq!(diff(&before, &after), expected, "{module}");
+        let (before, after) = around(module, plain);
+        assert!(diff(&before, &after).is_empty(), "{module}");
+    }
+    // This module's macros end with it.
+    let (before, after) = around("#[cfg_attr(unix, allow(unused))] mod macros {}", user);
+    assert!(diff(&before, &after).is_empty());
 }
 
 // @mara verifies ADR-ITEM-HASHES
