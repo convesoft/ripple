@@ -140,6 +140,10 @@ impl Nextest {
             common_args.extend(["--manifest-path".into(), path]);
         }
         common_args.extend(parts.suite);
+        // Only a collection builds in a directory of its own.
+        if let Some(directory) = self.option_values("--target-dir").pop() {
+            common_args.extend(["--target-dir".into(), directory]);
+        }
         Ok(Self {
             common_args,
             filter_args: parts.filters,

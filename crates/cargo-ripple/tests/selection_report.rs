@@ -449,6 +449,12 @@ fn a_selection_traces_each_test_to_the_changes_that_reach_it() {
         "{filtered:?}"
     );
     assert!(filtered.len() < EVERY.len());
+
+    // The listing builds where the caller says.
+    let elsewhere = project.base.join("elsewhere");
+    let report = project.select(&["--", "--target-dir", elsewhere.to_str().unwrap()]);
+    assert_eq!(names(&report), EVERY);
+    assert!(elsewhere.join("debug").exists());
 }
 
 // @mara verifies ADR-SELECT-REPORT
