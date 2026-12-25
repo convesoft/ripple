@@ -9,12 +9,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::items::SourcePath;
 use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+
+mod globs;
+
+use globs::Globs;
 
 /// The configuration format that this build reads.
 // @mara implements REQ-FORMAT-VERSIONS
@@ -33,7 +36,7 @@ pub struct PathRule {
     /// The TOML path of the rule, such as `workspace.metadata.ripple.rule[0]`.
     pub field: String,
     pub filterset: String,
-    paths: GlobSet,
+    paths: Globs,
 }
 
 /// A rule that applies to a set of changes.
@@ -137,7 +140,7 @@ impl Configuration {
         let mut paths = vec![BTreeSet::new(); self.rules.len()];
         for path in changed {
             for (rule, paths) in self.rules.iter().zip(&mut paths) {
-                if rule.paths.is_match(path.as_path()) {
+                if rule.paths.is_match(path) {
                     paths.insert(path.clone());
                 }
             }
@@ -173,15 +176,13 @@ impl PathRule {
         let globs = globs.as_array().filter(|globs| !globs.is_empty());
         let globs =
             globs.ok_or_else(|| table.invalid("paths", format!("names no globs. {example}")))?;
-        let mut paths = GlobSetBuilder::new();
+        let mut paths = Vec::new();
         for (index, glob) in globs.iter().enumerate() {
-            let glob = parse_glob(glob)
+            let glob = globs::parse(glob)
                 .map_err(|problem| table.invalid(&format!("paths[{index}]"), problem))?;
-            paths.add(glob);
+            paths.extend(glob);
         }
-        let paths = paths.build().map_err(|error| {
-            table.invalid("paths", format!("cannot be matched: {error}. Simplify it"))
-        })?;
+        let paths = Globs::new(&paths).map_err(|problem| table.invalid("paths", problem))?;
 
         let example = "Write a nextest filterset, such as `filterset = \"binary(host)\"`";
         let filterset = table.required("filterset", example)?;
@@ -194,32 +195,6 @@ impl PathRule {
             field: table.name,
         })
     }
-}
-
-/// Reject a glob that no changed path can match, along with one that does not parse.
-fn parse_glob(value: &Value) -> Result<Glob, String> {
-    let Some(text) = value.as_str() else {
-        return Err(format!(
-            "is {value}. Write a glob in quotes, such as `\"packages/**\"`"
-        ));
-    };
-    if let Some(directory) = text.strip_suffix('/') {
-        return Err(format!(
-            "is `{text}`, which matches no file. Write `{directory}/**` for everything below it"
-        ));
-    }
-    if text.split('/').any(|part| matches!(part, "" | "." | "..")) {
-        return Err(format!(
-            "is `{text}`, which matches no file. Write it relative to the repository root, or to \
-             the workspace root without Git, and leave out `.`, `..`, and empty parts"
-        ));
-    }
-    if text.starts_with('!') {
-        return Err(format!(
-            "is `{text}`, but a rule cannot exclude paths. List the paths to include"
-        ));
-    }
-    Glob::new(text).map_err(|error| format!("is not a valid glob: {error}. Correct the pattern"))
 }
 
 /// A table in a manifest, with the name to use in an error.

@@ -52,6 +52,8 @@ dependencies = [
  "proc-macro2",
  "quick-junit",
  "quote",
+ "regex-automata",
+ "regex-syntax",
  "rustc-demangle",
  "serde",
  "serde_json",

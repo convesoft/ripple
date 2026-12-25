@@ -47,3 +47,18 @@ Proof: `pnpm run checks` passed with 74 tests. The 6 in `tests/path_rules.rs` ar
 
 - Adding the rule's `-E` to the user's filters. Nextest runs the union, which would widen the requested suite.
 - Serde's `deny_unknown_fields`. Its type errors do not name the field.
+
+## Review fixes
+
+A review found accepted globs that silently matched less than they said. `config/globs.rs` now keeps globset for the syntax and replaces its matching.
+
+- Each brace alternative is a glob of its own, up to 1000 per entry. `{web/,scripts/}` and `{./web/**,x}` are errors that name the alternative. `web/{**,x}` and `web/app{,.min}.js` now match what they say.
+- `?` and character classes match one Unicode character. A sequence of bytes that is not UTF-8 counts as one character.
+- A glob is an error if no normalized path matches it, however it is written. Examples are `[.]/web`, `web[/]` and `\./web`.
+- Named classes such as `[[:alpha:]]` are errors, since globset limits them to ASCII.
+
+Proof: two new tests in `tests/path_rules.rs` failed before the fix. A unit test in `config/globs.rs` compares the accept or reject decision with every short normalized path.
+
+Ruled out: checking the text of each alternative alone. It misses escapes and classes that stand for `.` or `/`.
+
+Still accepted, since a file could have the name: a directory without `/**`, `web\app.js`, Git-ignored paths, and a name in another Unicode normalization form.

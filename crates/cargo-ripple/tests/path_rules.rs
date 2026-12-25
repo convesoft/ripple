@@ -1,7 +1,9 @@
 //! Applies path rules to real changes and a real nextest inventory.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -205,6 +207,108 @@ fn rules_match_paths_from_the_repository_root() {
     assert_eq!(matching("cli/src/lib.rs"), [0; 0]);
     assert_eq!(matching("rust/web/index.html"), [0; 0]);
     assert_eq!(matching("notes.txt"), [0; 0]);
+}
+
+// @mara verifies REQ-INPUT-RULES
+#[test]
+fn a_glob_matches_every_path_that_it_describes() {
+    // Each glob, a path that it describes, and one that it does not.
+    let cases = [
+        ("web/?.js", "web/e.js", "web/ee.js"),
+        ("web/?.js", "web/é.js", "web/éé.js"),
+        ("web/?.js", "web/🦀.js", "web/.js"),
+        ("web/?.js", "web/\n.js", "web/e.ts"),
+        ("web?x", "web/x", "web/é"),
+        ("web/[é].js", "web/é.js", "web/è.js"),
+        ("web/[à-ý]*.js", "web/élan.js", "web/elan.js"),
+        ("web/[!a].js", "web/é.js", "web/a.js"),
+        ("web/[]é].js", "web/].js", "web/[.js"),
+        ("web/é.js", "web/é.js", "web/e.js"),
+        (r"web/\?é\\x41.js", r"web/?é\x41.js", "web/eéA.js"),
+        ("web/**/*.js", "web/é.js", "web/é.ts"),
+        ("**/é.js", "a/b/é.js", "a/bé.js"),
+        ("**", "é", ""),
+        ("{web,scripts}/**", "scripts/load.ts", "docs/load.ts"),
+        ("web/{**,x}", "web/a/b.js", "docs/x"),
+        ("{**,x}", "a/b.js", ""),
+        ("web/app{,.min}.js", "web/app.js", "web/app.max.js"),
+        ("web/app{,.min}.js", "web/app.min.js", "web/app"),
+        ("web/{a,{?,cd}/x}.js", "web/é/x.js", "web/cd.js"),
+        ("web/{[,}],b}.js", "web/}.js", "web/[.js"),
+        (r"web/{a\,b,c}.js", "web/a,b.js", "web/a.js"),
+        ("web/.{github,.a}/**", "web/..a/x", "web/github/x"),
+        (r"\!web/*", "!web/x", "web/x"),
+    ];
+    let rules: String = cases
+        .iter()
+        .map(|(glob, ..)| {
+            format!("[[workspace.metadata.ripple.rule]]\npaths = ['{glob}']\nfilterset = 'all()'\n")
+        })
+        .collect();
+    let dir = repository(&format!(
+        "[workspace.metadata.ripple]\nversion = 1\n{rules}"
+    ));
+    let (configuration, suite) = discover(&dir, &[], &["-E", "test(=page)"]);
+    // A name that is not UTF-8 still has characters for `?` and `*` to match.
+    let bytes = SourcePath::new(OsStr::from_bytes(b"web/\xff.js")).unwrap();
+    let changed: BTreeSet<_> = cases
+        .iter()
+        .flat_map(|(_, described, other)| [described, other])
+        .filter_map(SourcePath::new)
+        .chain([bytes.clone()])
+        .collect();
+    let matches = configuration.matches(&suite, &changed).unwrap();
+    assert_eq!(matches.len(), cases.len(), "{matches:?}");
+    for (found, (glob, described, other)) in matches.iter().zip(cases) {
+        let matched = |path: &str| SourcePath::new(path).is_some_and(|p| found.paths.contains(&p));
+        assert!(matched(described), "{glob} misses {described}");
+        assert!(!matched(other), "{glob} matches {other}");
+        if ["web/?.js", "web/[!a].js", "web/**/*.js"].contains(&glob) {
+            assert!(found.paths.contains(&bytes), "{glob}");
+        }
+    }
+}
+
+// @mara verifies REQ-INPUT-RULES
+#[test]
+fn a_glob_with_a_part_that_matches_no_path_is_an_error() {
+    let cases = [
+        ("{web/,scripts/}", "Write `web/**`"),
+        ("{./web/**,./scripts/**}", "`./web/**`"),
+        // One alternative that works must not hide another that does not.
+        ("{scripts/**,web/}", "Write `web/**`"),
+        ("{a,{b,../c}}/**", "`../c/**`"),
+        ("{web,docs}{/**,/}", "Write `web/**`"),
+        ("{web/**,!web/old/**}", "cannot exclude"),
+        ("{,web/**}", "relative to"),
+        ("{}", "relative to"),
+        ("web/{/a,b}", "`web//a`"),
+        // Other ways to write the same parts.
+        (r"\./web/**", "relative to"),
+        ("[.]/web/**", "relative to"),
+        ("web/[.][.]/x", "relative to"),
+        ("web/.[.]/x", "relative to"),
+        ("web[/]", "relative to"),
+        ("[/]web/**", "relative to"),
+        (r"web/\/x", "relative to"),
+        ("web/[./]/x", "relative to"),
+        ("/", "relative to"),
+        ("web/**/", "Write `web/**/**`"),
+        // These names cover only ASCII.
+        ("web/[[:alpha:]].js", "covers only ASCII"),
+        ("web/{a,[![:digit:]_]}.js", "covers only ASCII"),
+        ("{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}{a,b,c,d}", "Split it"),
+    ];
+    for (glob, expected) in cases {
+        let table = format!(
+            "[workspace.metadata.ripple]\nversion = 1\n\
+             rule = [{{ paths = ['web/**', '{glob}'], filterset = 'a' }}]\n"
+        );
+        let (field, problem) = problem(read(&["a"], &table, ""));
+        assert_eq!(field, "workspace.metadata.ripple.rule[0].paths[1]");
+        assert!(problem.contains(&format!("`{glob}`")), "{problem}");
+        assert!(problem.contains(expected), "{glob}: {problem}");
+    }
 }
 
 // @mara verifies REQ-INPUT-RULES
