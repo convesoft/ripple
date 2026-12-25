@@ -214,3 +214,29 @@ Digest each manifest after parsing it and removing its `metadata` tables. Cargo 
 
 - A field for each input would change the schema, the report, and the comparison whenever an input is added.
 - One digest of all inputs could not say which input differs.
+
+---
+
+<a id="01MAPBNWWZR7MX02QESFA8HXSA"></a>
+
+## Replace the baseline with a rename under a lock
+
+| Type | Decision |
+| --- | --- |
+| ID | ADR-PUBLISH-RENAME |
+| Status | Accepted |
+| Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
+| Justifies | [REQ-READ-ONLY](#01MAN0892VPGBYFAW1ZZRW3PVH) |
+| Justifies | [REQ-FORMAT-VERSIONS](interface.mara.md#01MAN08Z91Y1A71A8BTV44AY25) |
+
+A writer takes an exclusive lock on `<baseline>.lock` and compares the identity of the current baseline with the one it started from. It then writes a new database under a temporary name in the same directory, loads it back, flushes it, and renames it over the baseline. The lock file stays. The kernel releases the lock when the writer exits, even after a crash. The next writer removes a temporary file that an interrupted one left.
+
+A published file never changes, so readers take no lock. They open it in SQLite's immutable mode, which creates no journal, `-wal`, or `-shm` file. A reader or a copy that started before the rename keeps the previous file.
+
+Refuse to replace a file that is damaged, has another format version, or is not a Ripple database. It has no identity that the writer could have started from, and it can belong to a newer Ripple or another program. The error tells the user to move it away or name another path.
+
+The lock makes the comparison and the rename one step for every other writer, and the rename is the only step a reader can see. Tests with competing writers and interrupted writes cover the remaining orders, so there is no formal model. Reconsider one if a writer updates a published file, publishes without the lock, or shares the directory through a file system without working locks. Removing the lock file during a publication, for example with `cargo clean`, also removes the guard against a second writer.
+
+- A transaction in the published database needs a journal beside it. A copy made during the transaction could miss the journal.
+- A lock on the baseline itself stops working once a rename replaces the file.

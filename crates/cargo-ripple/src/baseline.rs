@@ -3,6 +3,7 @@
 
 mod context;
 mod identity;
+pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
