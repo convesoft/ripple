@@ -74,7 +74,7 @@ Two reviews of the first version found that a large plan could behave differentl
 
 - The plan in a tool configuration for the active profile: the user's override won, and all 3 tests ran instead of 1.
 - A profile of Ripple's own that inherits from the active one, in a tool configuration: the plan was exact, but tests and setup scripts saw `NEXTEST_PROFILE=ripple`.
-- The user's file as a tool configuration below Ripple's: nextest rejected its setup scripts, since those of a tool need other names.
+- The user's file as a tool configuration below Ripple's: nextest rejected it, since only the user's own file can enable experimental features such as setup scripts.
 - Asking nextest for the active profile: neither `show-config` nor `list` reports it. Only tests and scripts see it.
 
 ### Limits

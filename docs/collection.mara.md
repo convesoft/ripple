@@ -210,7 +210,7 @@ Rejected alternatives:
 - Combining the user's expressions with the plan requires parsing nextest's name filters, partitions, and ignored-test options.
 - Writing the plan to the `default-filter` of a fixed profile, or to a tool configuration, lets another profile or the user's file replace it.
 - A profile of Ripple's own in a tool configuration can inherit from the active one and leaves the user's file alone. Tests and setup scripts would then see its name in `NEXTEST_PROFILE`, so a large plan could behave differently from a small one.
-- Passing the user's file as a tool configuration below Ripple's own fails, because nextest requires other names for the test groups and scripts of a tool.
+- Passing the user's file as a tool configuration below Ripple's own fails, because nextest accepts experimental features such as setup scripts only from the user's own file.
 - Naming a whole binary instead of its tests shortens a full suite, but not a selection. It also runs a test that was added after the listing.
 - Several nextest runs would each apply `--max-fail` and setup scripts, and write a separate report.
 
