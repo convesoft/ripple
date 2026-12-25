@@ -288,6 +288,8 @@ Give the copies names that Ripple chose. LLVM's input list has no quoting. It sk
 
 An empty profile holds no hits. If an attempt left only empty or corrupt profiles, it has no usable coverage. LLVM accepts some damaged counters as valid, so Ripple cannot detect every corrupt profile.
 
+These checks cover a process that outlives its test and keeps writing. They do not cover a test that attacks Ripple on purpose. Such a test runs as the same user. It can find the session directory, forge the runner's mark or record, and change the copies, so it can hide its own coverage.
+
 Rejected alternatives:
 
 - `llvm-profdata merge --failure-mode=all` skips corrupt files with a warning. It still crashes on a file it cannot open, and only the text of its warnings would show that hits were lost.
