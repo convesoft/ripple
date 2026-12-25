@@ -579,3 +579,91 @@ fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
     assert!(!Path::new("/proc").join(test).exists());
     project.assert_no_temporary_files();
 }
+
+/// Few tests with long names, since nextest compares each test with each planned name. All names
+/// together exceed what Linux accepts for the arguments of one command.
+const MANY: &str = r#"fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    if !args.iter().any(|arg| arg == "--list") {
+        let scratch = std::path::PathBuf::from(std::env::var("SCRATCH").unwrap());
+        let ran = std::fs::File::options().create(true).append(true).open(scratch.join("ran"));
+        let name = std::env::var("NEXTEST_TEST_NAME").unwrap();
+        let line = format!("{} {name}\n", std::env::var("NEXTEST_BINARY_ID").unwrap());
+        std::io::Write::write_all(&mut ran.unwrap(), line.as_bytes()).unwrap();
+        if app::write() == 9 && name.starts_with("0000") {
+            std::process::exit(1);
+        }
+    } else if !args.iter().any(|arg| arg == "--ignored") {
+        for index in 0..1100 {
+            println!("{index:04}{}: test", "m".repeat(2000));
+        }
+    }
+}
+"#;
+
+/// A checkout with these tests, and the ones that the `ci` profile leaves eligible.
+fn large_checkout() -> (Project, Vec<String>) {
+    let project = checkout();
+    let manifest = format!("{MANIFEST}\n[[test]]\nname = \"many\"\nharness = false\n");
+    project.write("ws/app/Cargo.toml", &manifest);
+    project.write("ws/app/tests/many.rs", MANY);
+    // The filter for this platform takes precedence over the plain one of the profile.
+    let config = format!(
+        "{NEXTEST}\n[[profile.ci.overrides]]\nplatform = \"cfg(unix)\"\n\
+         default-filter = \"not test(writes)\"\n"
+    );
+    project.write("ws/.config/nextest.toml", &config);
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "many"]);
+
+    let many = (0..1100).map(|index| format!("app::many {index:04}{}", "m".repeat(2000)));
+    let mut eligible: Vec<_> = many.collect();
+    eligible.extend(ELIGIBLE[..3].iter().map(|&test| test.to_owned()));
+    eligible.sort();
+    (project, eligible)
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_full_suite_above_the_argument_limit_runs_exactly() {
+    let (project, eligible) = large_checkout();
+    // Nextest accepts this option only once.
+    let config = ["--config-file", ".config/nextest.toml"];
+    let report = project.run(&[&["--", "--profile", "ci"], &config[..]].concat());
+    let reason = &report["failure"]["reason"];
+    assert_eq!(report["outcome"], "success", "{reason}");
+    assert_eq!(report["executed"], eligible.len());
+    // The names are too long for the message of `assert_eq`.
+    assert!(project.take_ran() == eligible, "other tests ran");
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_collection_and_a_selection_above_the_argument_limit_run_exactly() {
+    let (project, mut eligible) = large_checkout();
+    let args = ["collect", "--full", "--json", "--", "--profile", "ci"];
+    let output = project.command(RIPPLE, &args).output().unwrap();
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{}", report["failure"]);
+    assert!(project.take_ran() == eligible, "other tests ran");
+    fs::remove_file(project.base.join("profiled")).unwrap_or_default();
+
+    // Only the tests of one binary ran this function, and one of them now fails.
+    project.edit("{ 2 }", "{ 9 }");
+    eligible.retain(|test| test.starts_with("app::many "));
+    let report = project.run(&["--", "--profile", "ci", "--no-fail-fast"]);
+    assert_eq!(report["selection"], "tests");
+    assert_eq!(report["outcome"], "tests-failed");
+    let failed = vec![eligible[0].clone()];
+    assert!(
+        differences(&report) == [failed, vec![], vec![]],
+        "other results"
+    );
+    assert!(project.take_ran() == eligible, "other tests ran");
+}

@@ -101,7 +101,7 @@ pub(crate) fn collect_for(
         baseline,
     )?;
 
-    let mut command = plan.run_command();
+    let mut command = plan.run_command_in(config.workspace_root(), session.directory())?;
     command
         .args(session.nextest_args())
         // An outer nextest run sets this. The runner would take a listing for a test.
@@ -151,7 +151,8 @@ pub(crate) fn execute(
     let scratch = tempfile::tempdir()?;
     let destination =
         report::Destination::choose(plan.suite(), workspace, scratch.path(), Some(baseline))?;
-    let status = start(plan.run_command(), &destination, run_args)?;
+    let command = plan.run_command_in(workspace, scratch.path())?;
+    let status = start(command, &destination, run_args)?;
     let results = destination.read(status, plan.suite(), &BTreeSet::new())?;
     let verdicts = report::compare(status, plan.tests(), results, None);
     Ok((status, verdicts.map_err(CollectError::Mismatch)?))

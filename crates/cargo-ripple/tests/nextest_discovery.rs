@@ -420,6 +420,9 @@ fn a_plan_can_name_unusual_and_very_many_tests() {
 
     // Leave one test out so an unrestricted run would differ.
     let many: BTreeSet<_> = suite.eligible().iter().skip(1).cloned().collect();
-    let run = suite.plan(&many).run_command();
+    let scratch = tempfile::tempdir().unwrap();
+    let plan = suite.plan(&many);
+    let run = plan.run_command_in(dir.path(), scratch.path()).unwrap();
+    assert!(scratch.path().join("plan.toml").exists());
     assert_eq!(executed(&dir, run), names(&many));
 }

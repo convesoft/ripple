@@ -451,7 +451,6 @@ On SIGINT or SIGTERM, Ripple stops the tools as a collection does and reports an
 
 Known limits:
 
-- A plan whose names exceed Linux's limit for all arguments of a command cannot start, and `run` reports an `error`.
 - If the profile puts its JUnit report below a path that belongs to the baseline, such as `<baseline>-wal/junit.xml`, nextest creates a directory there and later commands reject the baseline.
 - If the JUnit destination is a named pipe without a writer, `run` blocks before the tests start and SIGTERM does not end it.
 - If the caller passes `--tool-config-file ripple:<path>` and the profile writes no JUnit report, nextest rejects the run, because Ripple's own configuration uses the same tool name.

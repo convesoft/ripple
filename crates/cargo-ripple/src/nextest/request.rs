@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -225,6 +226,57 @@ impl Nextest {
             files,
         })
     }
+
+    /// The same request with `filterset` as the default filter of its profile. `file` receives a
+    /// copy of the user's configuration that says so.
+    ///
+    /// Nextest takes the first default filter that an override gives for the platform, before the
+    /// plain one of a profile. It reads the active profile before the inherited ones, and the
+    /// user's file before those of tools. So the first override in this place always applies.
+    // @mara implements ADR-TWO-INVENTORIES
+    pub(crate) fn with_default_filter(
+        &self,
+        workspace: &Path,
+        filterset: &str,
+        file: &Path,
+    ) -> io::Result<Self> {
+        let config = self.nextest_config(workspace)?;
+        let user = config.layers.into_iter().find(|layer| layer.tool.is_none());
+        let mut table = user.map(|layer| layer.table).unwrap_or_default();
+        let profile = config.profile.to_string_lossy().into_owned();
+        let entry = toml::Table::from_iter([
+            ("platform".to_owned(), "cfg(all())".into()),
+            ("default-filter".to_owned(), filterset.into()),
+        ]);
+        let overrides = subtable(&mut table, "profile")
+            .and_then(|profiles| subtable(profiles, &profile))
+            .map(|profile| {
+                profile
+                    .entry("overrides")
+                    .or_insert_with(|| toml::Value::Array(vec![]))
+            })
+            .and_then(toml::Value::as_array_mut)
+            .ok_or_else(|| {
+                io::Error::other(format!("the nextest profile `{profile}` is not valid"))
+            })?;
+        overrides.insert(0, entry.into());
+        std::fs::write(file, table.to_string())?;
+
+        // Sorted options hold each value in the argument of its name.
+        let mut request = self.for_listing()?;
+        let args = &mut request.common_args;
+        args.retain(|arg| !arg.as_bytes().starts_with(b"--config-file="));
+        args.extend(["--config-file".into(), file.into()]);
+        args.extend(self.parts()?.run);
+        Ok(request)
+    }
+}
+
+fn subtable<'a>(table: &'a mut toml::Table, name: &str) -> Option<&'a mut toml::Table> {
+    let value = table
+        .entry(name)
+        .or_insert_with(|| toml::Table::new().into());
+    value.as_table_mut()
 }
 
 /// The directory that a relative path starts from, given a line of `cargo config get
