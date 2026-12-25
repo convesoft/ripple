@@ -1247,6 +1247,7 @@ fn nextest_never_writes_its_report_over_the_baseline() {
         ("../../../../store/baseline.sqlite-wal", true),
         ("../../../../store/baseline.sqlite-journal", true),
         ("../../../../store/baseline.sqlite-shm", true),
+        ("../../../../store/.baseline.sqlite.partial", true),
         ("../../../../store/missing/../baseline.sqlite", true),
         ("../../../../link/baseline.sqlite", true),
         ("../../../../store/other.sqlite", false),
