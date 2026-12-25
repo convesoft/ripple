@@ -14,7 +14,7 @@ use crate::collect::TestName;
 use crate::collection::{CollectError, execute};
 use crate::config::Workspace;
 use crate::decision::{Answer, Stop, decide, list};
-use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, TestId, TestPlan, TestSuite};
 use crate::process::Watch;
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::select::{self, Selected};
@@ -31,7 +31,6 @@ pub struct Ran {
     pub results: Results,
 }
 
-/// Empty if no test ran.
 #[derive(Debug, Default, Serialize)]
 pub struct Results {
     /// How many tests nextest reported as run.
@@ -138,7 +137,7 @@ pub fn run(nextest: &Nextest, path: Option<&Path>) -> Report<Ran> {
 }
 
 impl Request {
-    /// The error means that there are no results.
+    /// The error means that there is no plan.
     // @mara implements REQ-EXECUTED-SET
     fn execute(self, nextest: &Nextest) -> Result<(Results, Option<Problem>), Problem> {
         let suite = match self.suite {
@@ -149,29 +148,43 @@ impl Request {
         if plan.tests().is_empty() {
             return Ok((Results::default(), None));
         }
-        let workspace = Workspace::read(nextest)
-            .map_err(|error| Problem::of_stop(&Stop::Unknown(FitError::Workspace(error))))?;
-        let run_args = nextest
-            .parts()
-            .map_err(|error| {
-                Problem::of_stop(&Stop::Discovery(DiscoveryError::Unsupported(error)))
-            })?
-            .run;
-
-        let nothing = BTreeSet::new();
         Ok(
-            match execute(&plan, &workspace.root, &run_args, &self.baseline) {
-                Ok((status, verdicts)) => judge(status, &verdicts, &nothing, &nothing),
-                Err(CollectError::Mismatch(found)) => judge(
-                    found.status,
-                    &found.results,
-                    &found.missing,
-                    &found.unexpected,
-                ),
-                Err(error) => return Err(Problem::of_run(error)),
-            },
+            execute_plan(nextest, &plan, &self.baseline).unwrap_or_else(|problem| {
+                let results = Results {
+                    missing: plan.tests().iter().map(TestName::of).collect(),
+                    ..Results::default()
+                };
+                (results, Some(problem))
+            }),
         )
     }
+}
+
+/// The error means that no planned test has a result.
+// @mara implements REQ-EXECUTED-SET
+fn execute_plan(
+    nextest: &Nextest,
+    plan: &TestPlan<'_>,
+    baseline: &Path,
+) -> Result<(Results, Option<Problem>), Problem> {
+    let workspace = Workspace::read(nextest)
+        .map_err(|error| Problem::of_stop(&Stop::Unknown(FitError::Workspace(error))))?;
+    let run_args = nextest
+        .parts()
+        .map_err(|error| Problem::of_stop(&Stop::Discovery(DiscoveryError::Unsupported(error))))?
+        .run;
+
+    let nothing = BTreeSet::new();
+    Ok(match execute(plan, &workspace.root, &run_args, baseline) {
+        Ok((status, verdicts)) => judge(status, &verdicts, &nothing, &nothing),
+        Err(CollectError::Mismatch(found)) => judge(
+            found.status,
+            &found.results,
+            &found.missing,
+            &found.unexpected,
+        ),
+        Err(error) => return Err(Problem::of_run(error)),
+    })
 }
 
 /// A failed test comes first, since nextest cancels the remaining tests after one by default.

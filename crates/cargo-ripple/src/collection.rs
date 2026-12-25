@@ -110,16 +110,15 @@ pub(crate) fn collect_for(
     let attempts = session.attempts(plan.suite())?;
     let results = destination.read(status, plan.suite(), &attempts.run_ids)?;
     let recorded = attempts.profiles.keys().cloned().collect();
-    if let Some(mismatch) = report::compare(status, plan.tests(), &results, Some(recorded)) {
-        return Err(CollectError::Mismatch(Box::new(mismatch)));
-    }
+    let verdicts = report::compare(status, plan.tests(), results, Some(&recorded))
+        .map_err(CollectError::Mismatch)?;
 
     let coverage = mapper.map(plan.suite(), &session, &attempts.profiles)?;
-    let mut tests: BTreeMap<_, _> = results
+    let mut tests: BTreeMap<_, _> = verdicts
         .into_iter()
-        .map(|(test, result)| {
+        .map(|(test, passed)| {
             let collected = CollectedTest {
-                passed: result.passed,
+                passed,
                 attempts: Vec::new(),
             };
             (test, collected)
@@ -154,12 +153,8 @@ pub(crate) fn execute(
         report::Destination::choose(plan.suite(), workspace, scratch.path(), Some(baseline))?;
     let status = start(plan.run_command(), &destination, run_args)?;
     let results = destination.read(status, plan.suite(), &BTreeSet::new())?;
-    if let Some(mismatch) = report::compare(status, plan.tests(), &results, None) {
-        return Err(CollectError::Mismatch(Box::new(mismatch)));
-    }
-    let results = results.into_iter();
-    let verdicts = results.map(|(test, result)| (test, result.passed));
-    Ok((status, verdicts.collect()))
+    let verdicts = report::compare(status, plan.tests(), results, None);
+    Ok((status, verdicts.map_err(CollectError::Mismatch)?))
 }
 
 /// Run nextest and let it write its report to `destination`.

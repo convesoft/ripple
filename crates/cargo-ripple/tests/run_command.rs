@@ -95,6 +95,7 @@ case "$1 $2 $MODE" in
     "nextest run add") exec cargo "$@" -E 'test(ignored)' ;;
     "nextest run break") exit 101 ;;
     "nextest run skip") exit 0 ;;
+    "nextest run damage") echo '<testsuites' > target/nextest/ci/junit.xml; exit 0 ;;
 esac
 exec cargo "$@"
 "#;
@@ -293,6 +294,13 @@ fn differences(report: &Json) -> [Vec<String>; 3] {
     ["failed", "missing", "unexpected"].map(|list| names(&report[list]))
 }
 
+/// Every planned test is missing, and no other test is listed.
+fn assert_no_results(report: &Json, planned: &[&str]) {
+    assert_eq!(report["executed"], 0, "{report}");
+    let planned = planned.iter().map(|&test| test.to_owned()).collect();
+    assert_eq!(differences(report), [vec![], planned, vec![]], "{report}");
+}
+
 fn reason(report: &Json) -> &str {
     report["failure"]["reason"].as_str().unwrap()
 }
@@ -482,9 +490,14 @@ fn a_run_that_differs_from_its_plan_is_an_error_that_names_the_tests() {
         for args in [&[][..], &ci] {
             let report = project.run(args);
             error(&report, "reported no test results");
-            assert_eq!(report["executed"], 0);
+            let eligible = if args.is_empty() { 4 } else { 3 };
+            assert_no_results(&report, &ELIGIBLE[..eligible]);
         }
     }
+    project.mode("damage");
+    let report = project.run(&ci);
+    error(&report, "cannot use the results");
+    assert_no_results(&report, &ELIGIBLE[..3]);
 
     project.mode("remove");
     let report = project.run(&[]);
@@ -492,6 +505,21 @@ fn a_run_that_differs_from_its_plan_is_an_error_that_names_the_tests() {
     let missing = vec!["app::other writes".to_owned()];
     assert_eq!(differences(&report), [vec![], missing, vec![]]);
     assert_eq!(report["executed"], 3);
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies REQ-JSON
+// @mara verifies ADR-RUN-REPORT
+#[test]
+fn a_run_that_nextest_rejects_names_every_planned_test_as_missing() {
+    let project = collected(&[]);
+    project.edit("{ 1 }", "{ 9 }");
+    // Only `nextest run` reads this option, so the selection succeeds.
+    let report = project.run(&["--", "--test-threads=0"]);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert_eq!(names(&report["tests"]), ["app::data reads"]);
+    assert_no_results(&report, &["app::data reads"]);
+    assert_eq!(project.take_ran(), [""; 0]);
 }
 
 // @mara verifies REQ-EXIT-STATUS
@@ -503,13 +531,17 @@ fn an_error_of_select_or_a_report_over_the_baseline_runs_nothing() {
     let conflict = ["--", "--profile", "conflict"];
     project.write("damaged.sqlite", "text");
     let damaged = ["--baseline", "../damaged.sqlite"];
-    for (args, found) in [
-        (&conflict[..], "belongs to the baseline"),
-        (&damaged, "not a Ripple baseline"),
+    for (args, found, planned) in [
+        (&conflict[..], "belongs to the baseline", &ELIGIBLE[..]),
+        (&damaged, "not a Ripple baseline", &[]),
     ] {
         let report = project.run(args);
         assert_eq!(report["outcome"], "error", "{report}");
         assert!(reason(&report).contains(found), "{report}");
+        // A plan exists only if there was a decision.
+        if !planned.is_empty() {
+            assert_no_results(&report, planned);
+        }
     }
     project.edit("{ 1 }", "{ missing }");
     let output = project.untouched(&["select", "--json"]);
@@ -543,6 +575,7 @@ fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(report["outcome"], "error");
     assert_eq!(reason(&report), "SIGTERM stopped the run");
+    assert_no_results(&report, &ELIGIBLE);
     assert!(!Path::new("/proc").join(test).exists());
     project.assert_no_temporary_files();
 }

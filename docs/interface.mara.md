@@ -414,7 +414,7 @@ Each reason of a test holds its `reason` code. It also holds the `path` and the 
 | `missing` | The planned tests without a result. |
 | `unexpected` | The tests that ran outside the plan. |
 
-Each listed test has its `package`, `binary`, and `test`. A list that does not apply is empty. An error that prevents a selection can leave out the fields of the report, as in `select`.
+Each listed test has its `package`, `binary`, and `test`. A list that does not apply is empty. If a run with a plan ends without a usable report from nextest, `executed` is 0 and `missing` names every planned test. An error that prevents a selection can leave out the fields of the report, as in `select`.
 
 With `selection: tests`, the plan is the list in `tests`. With `selection: full-suite`, it is every eligible test. Before a full suite starts, Ripple writes the reason to standard error. An empty plan starts no test and succeeds, even if the options for nextest exclude every test of a full suite.
 
@@ -429,6 +429,15 @@ With `selection: tests`, the plan is the list in `tests`. With `selection: full-
 Ripple reads the results from nextest's JUnit report, as a collection does. If the profile writes no report, Ripple adds one in a private temporary directory. It is an `error` if nextest would write its report over the baseline or a file that belongs to it. No collection runner takes part, so nothing but its UUID tells a new report from an old one. If two runs of one profile write their report to the same file at the same time, Ripple can read the results of the other run.
 
 On SIGINT or SIGTERM, Ripple stops the tools as a collection does and reports an `error`.
+
+Known limits:
+
+- A plan whose names exceed Linux's limit for all arguments of a command cannot start, and `run` reports an `error`.
+- If the profile puts its JUnit report below a path that belongs to the baseline, such as `<baseline>-wal/junit.xml`, nextest creates a directory there and later commands reject the baseline.
+- If the JUnit destination is a named pipe without a writer, `run` blocks before the tests start and SIGTERM does not end it.
+- If the caller passes `--tool-config-file ripple:<path>` and the profile writes no JUnit report, nextest rejects the run, because Ripple's own configuration uses the same tool name.
+
+Rejected alternatives:
 
 - Exit status 4 after a full suite that passed would make a caller run the suite twice.
 - An `error` for a failed test beside missing ones would hide the failure behind the tests that nextest cancelled.

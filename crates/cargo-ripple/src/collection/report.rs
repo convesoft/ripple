@@ -221,50 +221,53 @@ pub struct RunMismatch {
     pub results: BTreeMap<TestId, bool>,
 }
 
-/// `None` if the plan, the report and the runner's records agree. `recorded` is `None` for a run
-/// without the runner.
+/// Nextest's verdict on every test if the plan, the report and the runner's records agree. `true`
+/// means passed. `recorded` is `None` for a run without the runner.
 // @mara implements REQ-EXECUTED-SET
 pub(super) fn compare(
     status: ExitStatus,
     planned: &BTreeSet<TestId>,
-    results: &BTreeMap<TestId, TestResult>,
-    recorded: Option<BTreeSet<AttemptId>>,
-) -> Option<RunMismatch> {
-    let reported: BTreeSet<_> = results
-        .iter()
-        .flat_map(|(test, result)| {
-            (1..=result.attempts).map(|number| AttemptId {
-                test: test.clone(),
-                number,
-            })
-        })
-        .collect();
-    let recorded = recorded.unwrap_or_else(|| reported.clone());
+    results: BTreeMap<TestId, TestResult>,
+    recorded: Option<&BTreeSet<AttemptId>>,
+) -> Result<BTreeMap<TestId, bool>, Box<RunMismatch>> {
+    let missing = planned.iter().filter(|test| !results.contains_key(test));
+    let started = recorded.into_iter().flatten().map(|attempt| &attempt.test);
+    let ran = results.keys().chain(started);
+    let unexpected = ran.filter(|test| !planned.contains(test));
+    let (bypassed, unreported) = recorded.map_or_else(Default::default, |recorded| {
+        let reported = attempts(&results);
+        (&reported - recorded, recorded - &reported)
+    });
     let mismatch = RunMismatch {
         status,
-        missing: planned
-            .iter()
-            .filter(|test| !results.contains_key(test))
-            .cloned()
-            .collect(),
-        unexpected: reported
-            .union(&recorded)
-            .map(|attempt| &attempt.test)
-            .filter(|test| !planned.contains(test))
-            .cloned()
-            .collect(),
-        bypassed: &reported - &recorded,
-        unreported: &recorded - &reported,
+        missing: missing.cloned().collect(),
+        unexpected: unexpected.cloned().collect(),
+        bypassed,
+        unreported,
         results: results
-            .iter()
-            .map(|(test, result)| (test.clone(), result.passed))
+            .into_iter()
+            .map(|(test, result)| (test, result.passed))
             .collect(),
     };
     let agrees = mismatch.missing.is_empty()
         && mismatch.unexpected.is_empty()
         && mismatch.bypassed.is_empty()
         && mismatch.unreported.is_empty();
-    (!agrees).then_some(mismatch)
+    if agrees {
+        Ok(mismatch.results)
+    } else {
+        Err(Box::new(mismatch))
+    }
+}
+
+fn attempts(results: &BTreeMap<TestId, TestResult>) -> BTreeSet<AttemptId> {
+    let attempts = results.iter().flat_map(|(test, result)| {
+        (1..=result.attempts).map(|number| AttemptId {
+            test: test.clone(),
+            number,
+        })
+    });
+    attempts.collect()
 }
 
 impl fmt::Display for RunMismatch {

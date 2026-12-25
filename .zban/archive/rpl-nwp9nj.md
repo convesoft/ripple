@@ -45,3 +45,22 @@ Implements REQ-RUN-PLAN, REQ-READ-ONLY, REQ-EXECUTED-SET, ADR-EXACT-EXECUTION, a
 ### Not proven
 
 - Without the collection runner, Ripple cannot tell its JUnit report from that of another run that writes the same file at the same time.
+
+## Review Fixes
+
+Two reviews of PR 30 led to these changes.
+
+- `missing` now names every planned test if a run ends without usable results. This covers a run that nextest rejects, an absent or damaged report, an interruption, and a report path that conflicts with the baseline. Before, `missing` was empty.
+- `report::compare` compares the plan with the tests in the report directly. It builds attempts only for a run with the collection runner, and it builds the verdicts once.
+
+### Proof
+
+- `a_run_that_nextest_rejects_names_every_planned_test_as_missing` runs the built binary with `--test-threads=0`. It failed before the fix with `missing: []`. New assertions in three other tests of `run_command.rs` failed for the same reason.
+- `cargo nextest run -p cargo-ripple`: 235 of 235 passed. This includes the tests of missing, unexpected, retried, and bypassed attempts.
+
+### Deferred
+
+- rpl-s1h3j8: a plan above Linux's argument limit cannot start.
+- rpl-zgqqw6: a JUnit report below a side file of the baseline, a named pipe as the destination, and a tool configuration that the caller names `ripple`.
+
+`collect --full` shares all of these gaps.
