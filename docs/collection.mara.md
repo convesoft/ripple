@@ -66,8 +66,11 @@ On `collect --full`, Ripple instruments a separate build and runs every eligible
 | Status | Draft |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
 | Mitigates | [RISK-REPEATED-CHANGES](background.mara.md#01MAP10F11CWP1BBWFG9S1DM5B) |
+| Mitigates | [RISK-STALE-INVENTORY](background.mara.md#01MAP1A75X95VC9BVN3ZTNFYKK) |
 
-For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests. Drop a test only when the inventory confirms its removal. Exclusion by a filter does not establish removal.
+For a compatible baseline, `collect --diff` collects the selection, including new tests and tests with known coverage gaps. Preserve the hashes and coverage of unaffected tests.
+
+Remove stored coverage only when complete discovery for the relevant scope confirms removal. A filtered list, a skipped binary, or a failed discovery cannot establish removal.
 
 If the requested scope excludes tests that need a refresh, refuse the update and explain how to include them. If changed inputs require a full collection, run the full eligible suite and report which paths caused the fallback. Respect the user's exclusions in both cases.
 

@@ -132,3 +132,25 @@ On [Mara PR 285](https://github.com/convesoft/mara/pull/285), the collector plan
 The nx-rust team later reproduced the override with cargo-affected 0.4.1 and `c21ef98`. In `nxr-t5cdax`, a fixture ran nine tests instead of four before the fix in nx-rust commit `128f888`. Filtering by name can still include a namesake in another binary. Nextest takes the union of repeated `-E` expressions. Adding another expression can widen a run.
 
 A separate check with nextest 0.9.152 used two binaries with a test named `read`. The first binary also had a `rename` test. A named profile excluded a third, performance-only binary. The profile override and two separate `-E` expressions each ran three cases. One expression, `binary_id(=fixture::first) & test(=read)`, ran only the intended case and preserved the profile exclusion.
+
+---
+
+<a id="01MAP1A75X95VC9BVN3ZTNFYKK"></a>
+
+## A filter can hide a live test and a baseline can name a deleted one
+
+| Type | Risk |
+| --- | --- |
+| ID | RISK-STALE-INVENTORY |
+| Status | Accepted |
+| Kind | Operational |
+| Threatens | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
+| Threatens | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
+
+In `nxr-t5cdax`, nx-rust kept the named profile's default filter. Under that profile, it passed planned test names to `collect --diff` with `-E`. With multiple `-E` options, nextest runs cases that match the profile and any one expression. To narrow a selection with an exclusion, combine them in the same expression. At the time of the report, the fix in `128f888` was unreleased. Its pull request depended on [nx-rust PR 171](https://github.com/convesoft/nx-rust/pull/171).
+
+The workaround used names alone because cargo-affected at `c21ef98` also applies the filter to discovery. A binary filter hid cases from the inventory used to [remove missing tests](https://github.com/max-sixty/cargo-affected/blob/c21ef98769aa5b4d3b2d420293422c8a1e35c2b3/src/db.rs#L504-L522). The collector deleted coverage for eight of ten tests in the nx-rust fixture.
+
+The opposite failure appears in `nxr-3ws27v`. After the fixture removed `tests/data.rs`, cargo-affected 0.4.1 still selected tests in `app::data`. Nextest rejected the stale binary ID with status 94. Every grouped task failed, including those for other crates. The same stale ID also blocked incremental collection.
+
+In a local check with nextest 0.9.152, a filtered binary appeared as `skipped` with an empty case list. Renaming its file removed the old binary ID from the full inventory. Using that ID alongside a valid one failed with `operator didn't match any binary IDs`. Using the current IDs ran both intended cases.

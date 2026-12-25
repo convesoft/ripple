@@ -15,3 +15,5 @@ See [ADR-NEXTEST, ADR-EXACT-EXECUTION, REQ-COLLECTION-RESULTS](../docs/collectio
 - [ ] Distinguish a test excluded by a filter from one removed from the workspace. Report incomplete discovery.
 
 - [ ] Give two binaries a case named `read` and exclude a third binary in a named profile. Check profile and explicit exclusions against nextest. Combine the user's eligible set with a plan for just one `read` case.
+
+- [ ] Reproduce [RISK-STALE-INVENTORY](../docs/background.mara.md). List a binary under a filter that skips all its cases. Confirm that complete discovery still finds the cases. A discovery error must never become an empty suite.

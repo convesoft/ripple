@@ -78,10 +78,13 @@ A change handled by a successful refresh cannot widen later selections unless th
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Mitigates | [RISK-LOST-CHILD](collection.mara.md#01MAN07Q6TW2RXSXNXZ7911TGZ) |
 | Mitigates | [RISK-PROFILE-OVERRIDE](background.mara.md#01MAP10F2WXG4H8WCEKT6PSHJD) |
+| Mitigates | [RISK-STALE-INVENTORY](background.mara.md#01MAP1A75X95VC9BVN3ZTNFYKK) |
 
 The eligible tests are those nextest would run for the requested packages, targets, profile, filters, and ignored-test settings. Within that set, include matches from coverage or path rules, new tests, and tests with missing or known incomplete coverage. Identify a test by package, nextest binary ID, and test name.
 
 A profile or explicit filterset can exclude a binary from collection. Preserve that exclusion when refreshing the baseline. A later run that includes those tests must treat missing coverage conservatively.
+
+Build Ripple's execution filter from current eligible identities. Omit stale baseline IDs for deleted or renamed binaries. Keep other selected tests in the same crate and group. Treat cases in a renamed binary as new tests. Only return an empty selection when successful discovery confirms that no eligible cases match.
 
 ---
 

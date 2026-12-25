@@ -16,3 +16,5 @@ See [ADR-SEPARATE-SELECTION, REQ-SELECTION-REPORT](../docs/interface.mara.md), [
 - [ ] Combine item changes, path rules, new tests, and known gaps within the requested suite. Run `cargo ripple select --json` without executing tests or modifying the baseline.
 - [ ] Check separate CLI commands in one executable, a shared helper, and a change to an indirect input. Trace each decision to paths, executables, and test identities.
 - [ ] Exercise a missing or incompatible snapshot, ambiguous item identity, and a macro change. Verify the fallback reason and distinguish exit statuses 0 and 4.
+
+- [ ] Reproduce [RISK-STALE-INVENTORY](../docs/background.mara.md). Collect two crates, then delete or rename one integration test binary. Before refreshing, run the group with nextest. Omit the stale binary ID, include new cases after a rename, and retain every other selected case.

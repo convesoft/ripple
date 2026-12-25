@@ -21,3 +21,5 @@ See [ADR-EXPLICIT-COLLECTION, REQ-DIFF-COLLECTION, REQ-EXECUTED-SET](../docs/col
 - [ ] Check an empty plan and unchanged known gaps. Require status 0 and a current comparison point without rewriting the origins of untouched coverage. Refuse a filter that omits an affected test.
 
 - [ ] Under a profile that excludes the performance binary, refresh a single case with a namesake in another binary. Compare the plan with nextest's report. For an unexpected or missing case, verify that the previous snapshot remains byte-for-byte intact.
+
+- [ ] Reproduce [RISK-STALE-INVENTORY](../docs/background.mara.md). Compare a filtered, a skipped, and a deleted binary. Verify that only confirmed removals lose stored coverage. A renamed binary must refresh without passing its stale ID to nextest.
