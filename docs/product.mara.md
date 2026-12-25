@@ -51,7 +51,7 @@ A developer using `cargo ripple` and a tool such as nx-rust can ask which tests 
 | Contributes to | [GOAL-TRUST](#01MAN06650NNJJYQSNCCFY5PRB) |
 | Contributes to | [GOAL-INTEGRATION](#01MAN066597S07J0H47SE1TGH7) |
 
-The numbers match the [original proposals and evidence from Mara](background.mara.md). The first release covers the cases that Mara and nx-rust need to switch tools.
+Numbers 1 to 13 match the [original proposals and evidence from Mara](background.mara.md). Number 14 came later from Mara's host tests, which gain little from it. The first release covers the cases that Mara and nx-rust need to switch tools.
 
 | Proposal | When | Reason |
 | --- | --- | --- |
@@ -68,5 +68,6 @@ The numbers match the [original proposals and evidence from Mara](background.mar
 | 11. Trace file access | Investigate later | A trace of an addon load cannot identify the sources used to build it. |
 | 12. Hash Rust items | First release | Hashes allow selection without Git history and tolerate harmless line shifts. |
 | 13. Select by file | First follow-up | Existing coverage can identify consumers of a source file or shared test helper. New files need a safe fallback. |
+| 14. Cover libraries loaded by other hosts | Investigate later | A test can load a workspace library through a host such as Node. Check that the library's hits reach that test before scheduling the feature. |
 
 For the follow-up, `select --files` and `run --files` would take file paths in place of change discovery. Both would select tests that execute any named file, including tests declared elsewhere.
