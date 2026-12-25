@@ -481,6 +481,7 @@ Rejected alternatives:
 | `capabilitiesSync()` | `capabilities` | A result |
 | `statusSync(options)` | `status` | A result |
 | `selectSync(options)` | `select`, which can build the tests | A result |
+| `select(options)` | `select`, which can build the tests | A promise of a result |
 | `run(options)` | `run` | A promise of a result |
 | `collect(options)` | `collect --full` or `collect --diff`, as `mode` says | A promise of a result |
 
@@ -493,9 +494,9 @@ A result has one of two kinds.
 
 | Error code | Meaning |
 | --- | --- |
-| `unsupported-platform` | No package exists for this operating system and architecture. |
-| `missing-executable` | The package for this platform is not installed. A system without glibc gives this error too. |
-| `mismatched-executable` | The package for this platform has another version than `@convesoft/ripple` declares. The error holds both, as `version` and `expected`. |
+| `unsupported-platform` | No package exists for this operating system, architecture, and C library. A Linux system without glibc, such as one with musl, gives this error, and Ripple starts nothing. |
+| `missing-executable` | The package for this platform is not installed. |
+| `mismatched-executable` | The package for this platform has another version than `@convesoft/ripple`. The error holds both, as `version` and `expected`. |
 | `not-started` | The operating system could not start the executable, for example in a directory that does not exist. |
 | `cancelled` | The caller cancelled the call before Ripple could report. |
 | `terminated` | A signal ended Ripple. |
@@ -512,12 +513,17 @@ The package checks the name and the version of a report first, then every field.
 | `env` | All but `capabilitiesSync` | The complete environment. The default is that of the Node process. |
 | `baseline` | All but `capabilitiesSync` | The value of `--baseline`. |
 | `nextestArgs` | All but `capabilitiesSync` | The options after `--`. |
-| `output` | All but `capabilitiesSync` | Where the output of the tools goes: `inherit`, which is the default, or `ignore`. `run` and `collect` also accept a function that receives each chunk of bytes. |
-| `signal` | `run` and `collect` | An `AbortSignal`. |
+| `output` | All but `capabilitiesSync` | Where the output of the tools goes: `inherit`, which is the default, or `ignore`. `select`, `run`, and `collect` also accept a function that receives each chunk of bytes. |
+| `signal` | `select`, `run`, and `collect` | An `AbortSignal`. |
 
-An abort sends SIGTERM to Ripple, which stops the tools and reports an `error`, as [ADR-INTERRUPTION](collection.mara.md#01MAPJPR6FYP7797QTKGQPR4YT) says. The abort reaches Ripple even if another listener of the signal stops the event. A call whose signal is already aborted starts nothing. If Ripple has already finished, the caller gets that report. The promise settles only after Ripple has ended. A process that a tool left behind can delay it by one second at most. After a process error from `collect`, `statusSync` tells which baseline is there.
+An abort sends SIGTERM to Ripple, which stops the tools and reports an `error`, as [ADR-INTERRUPTION](collection.mara.md#01MAPJPR6FYP7797QTKGQPR4YT) says. The commands `select` and `run` do the same as a collection on SIGINT or SIGTERM. The abort reaches Ripple even if another listener of the signal stops the event. A call whose signal is already aborted starts nothing. If Ripple has already finished, the caller gets that report. The promise settles only after Ripple has ended. A process that a tool left behind can delay it by one second at most. After a process error from `collect`, `statusSync` tells which baseline is there.
 
-`@convesoft/ripple-linux-x64-gnu` and `@convesoft/ripple-linux-arm64-gnu` hold the executable for glibc. They are optional dependencies of `@convesoft/ripple` with its exact version, so a package manager installs only the one that fits. Without it, Node can find another release in a directory above, so each call compares the version of the package that it found with the declared one and runs no other. The packaging script takes the version from Cargo. It refuses an executable for another architecture and anything but a regular file, sets the executable mode, and checks what npm packed. The package is an ES module for Node 22.12 or newer, where CommonJS callers such as nx-rust can load it with `require`.
+`@convesoft/ripple-linux-x64-gnu` and `@convesoft/ripple-linux-arm64-gnu` hold the executable for glibc. They are optional dependencies of `@convesoft/ripple` with its exact version, so a package manager installs only the one that fits. Without it, Node can find another release in a directory above, so each call compares the version of the package that it found with that of `@convesoft/ripple` and runs no other. This also works in a linked source workspace, whose manifest has no optional dependencies. The first release supports glibc only. The packaging script refuses a manifest whose version differs from that in Cargo. It also refuses an executable for another architecture and anything but a regular file, sets the executable mode, and checks what npm packed. The package is an ES module, which CommonJS callers such as nx-rust can load with `require`. All three packages need Node 26 or newer, the current LTS release.
+
+Known limits:
+
+- The version check cannot tell two different builds with the same version apart, such as a development build in a directory above when the optional dependencies were omitted.
+- `select` has little output to stream. Ripple captures what Cargo and nextest print while they build and list the tests, and puts the message of a failed tool into the report.
 
 Rejected alternatives:
 

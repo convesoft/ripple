@@ -56,3 +56,17 @@ Two reviews of PR 33 found these problems. Each test below fails without its fix
 The rules for failed tests and for the two fallback lists follow from the control flow in `run.rs` and `collect.rs`. The Rust types do not enforce them.
 
 Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks` passed with 267 nextest cases and 20 Node tests. `pnpm exec mara schema validate` and `pnpm exec mara project validate`: valid.
+
+## Final Decisions
+
+A last review found one regression, and the maintainer decided the Node version, the C library, and an asynchronous `select`. Each test below failed without its change.
+
+- **Linked source workspace:** a call compares the version of the platform package with that of `@convesoft/ripple`, not with an optional dependency that only packing adds. The source manifest now holds the version, and `pack.mjs` refuses one that differs from Cargo. Test: "runs the matching executable from a linked source workspace".
+- **Asynchronous `select`:** it takes the options of `run` and shares its code. This replaces the reason under "Ruled out" above, because `cargo ripple select` now stops its tools on SIGINT and SIGTERM as `run` does. Before, a signal left the build script, Cargo, and nextest running. Tests: `an_interrupted_selection_stops_its_build_and_reports_an_error` through the built binary, and "leaves no tool of a cancelled selection behind" through the package. The parity tests compare completed calls with the CLI.
+- **glibc only:** a Linux system without glibc gives `unsupported-platform` and starts nothing. Test: "starts nothing on a system without glibc". Once by hand, the packed packages gave this error in an Alpine container with Node 26.
+- **Node 26:** `engines` of all three packages says so. No code existed only for older versions. Test: "declares both platform packages in exactly its own version".
+- **Known limit:** the version check cannot tell two builds with the same version apart. ADR-NODE-API says so.
+
+`select` has little output to stream, since Ripple captures what Cargo and nextest print while they list the tests.
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks` passed with 276 nextest cases and 23 Node tests, after a merge of `main` at 0a3f3a5 that changed no sample report. `pnpm exec mara schema validate` and `pnpm exec mara project validate`: valid.

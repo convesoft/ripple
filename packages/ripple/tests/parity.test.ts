@@ -11,10 +11,12 @@ import {
   appears,
   type Consumer,
   installPacked,
+  isRunning,
   native,
   remove,
   type Ripple,
   scratchDirectory,
+  withParents,
   Workspace,
 } from "./support.ts";
 
@@ -90,6 +92,7 @@ test("declares both platform packages in exactly its own version", () => {
     [process.arch],
     ["glibc"],
   ]);
+  assert.deepEqual([api.engines, platform.engines], [{ node: ">=26" }, { node: ">=26" }]);
 });
 
 // The tests below run in order. Each starts from the baseline that an earlier one left.
@@ -103,6 +106,7 @@ test("agrees with the CLI without a baseline", async () => {
   same(selected, cli("select", "--json"), 4);
   assert(selected.kind === "report" && selected.report.outcome === "no-safe-selection");
   assert.equal(selected.report.cause, "missing-baseline");
+  same(await ripple.select(options), cli("select", "--json"), 4);
 
   // The full suite runs.
   const ran = await ripple.run(options);
@@ -156,6 +160,7 @@ test("agrees with the CLI on a failed test and streams its output", async () => 
     selected.report.tests.map(({ test }) => test),
     ["reads"],
   );
+  assert.deepEqual(await ripple.select(options), selected);
 
   const chunks: Uint8Array[] = [];
   const ran = await ripple.run({ ...options, output: (chunk) => chunks.push(chunk) });
@@ -218,6 +223,7 @@ test("agrees with the CLI on errors and requests that it cannot parse", async ()
   assert(status.report.state === "unreadable");
   assert.equal(status.report.problem, "not-a-baseline");
   same(ripple.selectSync(unreadable), cli("select", "--json", "--baseline=-text"), 1);
+  same(await ripple.select(unreadable), cli("select", "--json", "--baseline=-text"), 1);
   same(await ripple.run(unreadable), cli("run", "--json", "--baseline=-text"), 1);
   remove(path.join(workspace.directory, "-text"));
 
@@ -225,7 +231,30 @@ test("agrees with the CLI on errors and requests that it cannot parse", async ()
   const usage = ripple.statusSync(bad);
   same(usage, cli("status", "--json", "--", "--profile"), 1);
   assert(usage.kind === "report" && usage.report.report === "usage");
+  same(await ripple.select(bad), cli("select", "--json", "--", "--profile"), 1);
   same(await ripple.run(bad), cli("run", "--json", "--", "--profile"), 1);
+});
+
+// @mara verifies ADR-NODE-API
+test("leaves no tool of a cancelled selection behind", async () => {
+  workspace.edit("{ 1 }", "{ 5 }");
+  const blocked = path.join(scratch, "blocked-build");
+  const before = readFileSync(baselineFile());
+  const controller = new AbortController();
+  const env = { ...workspace.env, BLOCK_BUILD: blocked };
+  const selecting = ripple.select({ ...options, env, signal: controller.signal });
+  // The build script, Cargo, nextest, and Ripple.
+  const tools = withParents(Number(await appears(blocked)));
+  assert(tools.length >= 4, String(tools));
+  controller.abort();
+  const result = await selecting;
+  assert.deepEqual(tools.filter(isRunning), []);
+  assert(result.kind === "report" && result.report.outcome === "error", JSON.stringify(result));
+  assert.match(result.report.failure.reason, /SIGTERM stopped the selection/);
+  assert.deepEqual(readFileSync(baselineFile()), before);
+
+  const late = await ripple.select({ ...options, signal: controller.signal });
+  assert(late.kind === "process-error" && late.error.code === "cancelled");
 });
 
 // @mara verifies ADR-NODE-API

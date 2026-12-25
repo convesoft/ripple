@@ -11,6 +11,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -66,6 +67,20 @@ export class Consumer {
     const copy = this.withoutExecutable(directory);
     copy.addScript(script, String(this.manifest("ripple").version));
     return copy;
+  }
+
+  /** The API in its source workspace, which nobody packed, linked into a project beside it. */
+  static linked(directory: string): Consumer {
+    const source = path.join(directory, "source/packages/ripple");
+    for (const name of ["package.json", "dist"]) {
+      cpSync(path.join(root, "packages/ripple", name), path.join(source, name), {
+        recursive: true,
+      });
+    }
+    const scope = path.join(directory, "node_modules/@convesoft");
+    mkdirSync(scope, { recursive: true });
+    symlinkSync(source, path.join(scope, "ripple"));
+    return new Consumer(directory);
   }
 
   withoutExecutable(directory: string): Consumer {
@@ -153,7 +168,7 @@ pub fn read() -> u8 { 1 }
 pub fn write() -> u8 { 2 }
 `;
 
-/** With \`BLOCK\`, a test waits long enough for the caller to cancel it. */
+/** With `BLOCK`, a test waits long enough for the caller to cancel it. */
 const TESTS = `\
 fn start() {
     println!("output of a test");
@@ -164,6 +179,17 @@ fn start() {
 }
 #[test] fn reads() { start(); assert_eq!(app::read(), 1); }
 #[test] fn writes() { start(); assert!(app::write() > 0); }
+`;
+
+/** With `BLOCK_BUILD`, the build waits long enough for the caller to cancel it. */
+const BUILD_SCRIPT = `\
+fn main() {
+    println!("cargo::rerun-if-env-changed=BLOCK_BUILD");
+    if let Some(file) = std::env::var_os("BLOCK_BUILD") {
+        std::fs::write(file, std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
 `;
 
 /** A Rust workspace in Git, with the environment for every tool that runs there. */
@@ -186,6 +212,7 @@ export class Workspace {
       "Cargo.toml": '[workspace]\nmembers = ["app"]\nresolver = "3"\n',
       "app/Cargo.toml":
         '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ntest = false\ndoctest = false\n',
+      "app/build.rs": BUILD_SCRIPT,
       "app/src/lib.rs": LIBRARY,
       "app/tests/api.rs": TESTS,
       // The default toolchain of the machine can lack the LLVM tools.
@@ -238,4 +265,27 @@ export async function appears(file: string): Promise<string> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`${file} did not appear`);
+}
+
+/** This process and those above it, up to one that this test process started. */
+export function withParents(pid: number): number[] {
+  const parent = Number(status(pid)?.parent);
+  if (!parent) throw new Error(`no process above ${pid} belongs to this test`);
+  return parent === process.pid ? [pid] : [pid, ...withParents(parent)];
+}
+
+/** Whether a process still runs. One that only waits for its parent does not. */
+export function isRunning(pid: number): boolean {
+  const state = status(pid)?.state;
+  return state !== undefined && state !== "Z" && state !== "X";
+}
+
+function status(pid: number): { state: string; parent: string } | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const [state = "", parent = ""] = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+    return { state, parent };
+  } catch {
+    return undefined;
+  }
 }

@@ -1,5 +1,6 @@
 {
   "name": "@convesoft/ripple",
+  "version": "0.1.0",
   "private": true,
   "description": "Runs only the Rust tests that a change affects, through a typed Node API",
   "license": "MIT OR Apache-2.0",
@@ -10,7 +11,7 @@
   },
   "homepage": "https://github.com/convesoft/ripple",
   "engines": {
-    "node": ">=22.12"
+    "node": ">=26"
   },
   "type": "module",
   "exports": {

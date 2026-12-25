@@ -22,7 +22,7 @@ import { after, before, test } from "node:test";
 import type { ProcessError, Result } from "../src/index.ts";
 import {
   appears,
-  type Consumer,
+  Consumer,
   installPacked,
   native,
   pack,
@@ -270,6 +270,46 @@ test("runs only the executable of its own release", () => {
   assert(existsSync(started));
 });
 
+// A link leads Node to the real directory of the source, so the executable belongs there.
+// @mara verifies ADR-NODE-API
+test("runs the matching executable from a linked source workspace", () => {
+  const linked = Consumer.linked(mkdtempSync(path.join(scratch, "linked-")));
+  const source = new Consumer(path.join(linked.directory, "source"));
+  const started = path.join(scratch, "started-linked");
+  const { version } = installed.manifest("ripple");
+  source.addScript(`echo started > '${started}'`, String(version));
+  assert.equal(code(linked.load().statusSync()), "no-report");
+  assert(existsSync(started));
+
+  source.addScript("exit 0", "9.9.9");
+  const result = linked.load().statusSync();
+  assert.equal(code(result), "mismatched-executable");
+  assert(result.kind === "process-error" && result.error.code === "mismatched-executable");
+  assert.deepEqual([result.error.version, result.error.expected], ["9.9.9", version]);
+});
+
+// @mara verifies ADR-NODE-API
+test("starts nothing on a system without glibc", async () => {
+  const started = path.join(scratch, "started-musl");
+  const directory = mkdtempSync(path.join(scratch, "musl-"));
+  const consumer = installed.withScript(directory, `echo started > '${started}'`);
+  const getReport = Object.getOwnPropertyDescriptor(process.report, "getReport")!;
+  // Node on musl reports no version of glibc.
+  const value = () => ({ header: {} });
+  Object.defineProperty(process.report, "getReport", { ...getReport, value });
+  try {
+    const ripple = consumer.load();
+    for (const result of [ripple.statusSync(), await ripple.run()]) {
+      assert.equal(code(result), "unsupported-platform");
+      assert(result.kind === "process-error");
+      assert.match(result.error.message, new RegExp(`linux-${process.arch} without glibc`));
+    }
+  } finally {
+    Object.defineProperty(process.report, "getReport", getReport);
+  }
+  assert(!existsSync(started), "the executable for glibc ran");
+});
+
 // @mara verifies ADR-NODE-API
 test("packs only a regular file and makes it executable", () => {
   const out = path.join(scratch, "platform");
@@ -298,16 +338,18 @@ test("reads a large report while the tools print a lot", async () => {
   const result = await answer("status", large, 0);
   assert.deepEqual(result, { kind: "report", report: large });
 
-  const failed = samples.find(
-    ({ report }) => report.report === "run" && report.outcome === "error",
-  )!;
-  write(scratch, { report: JSON.stringify(failed.report) });
   const env = { ...process.env, REPORT: path.join(scratch, "report") };
   const loud = script('head -c 3000000 /dev/zero >&2; cat "$REPORT"; exit 1');
-  let length = 0;
-  const ran = await loud.run({ env, output: (chunk) => (length += chunk.length) });
-  assert.deepEqual(ran, { kind: "report", report: failed.report });
-  assert.equal(length, 3_000_000);
+  for (const command of ["select", "run"] as const) {
+    const failed = samples.find(
+      ({ report }) => report.report === command && report.outcome === "error",
+    )!;
+    write(scratch, { report: JSON.stringify(failed.report) });
+    let length = 0;
+    const ended = await loud[command]({ env, output: (chunk) => (length += chunk.length) });
+    assert.deepEqual(ended, { kind: "report", report: failed.report });
+    assert.equal(length, 3_000_000);
+  }
 
   // A process that outlives Ripple keeps standard error open.
   const leaving = script('sleep 60 > /dev/null & echo $! > "$REPORT.pid"; cat "$REPORT"; exit 1');
@@ -357,7 +399,7 @@ test("lets Ripple finish its report after an abort", async () => {
 test("has types that a caller can narrow without the types of Node", () => {
   write(installed.directory, {
     "caller.ts": `\
-import { capabilitiesSync, type ProcessError, run, selectSync, statusSync } from "@convesoft/ripple";
+import { capabilitiesSync, type ProcessError, run, select, selectSync, statusSync } from "@convesoft/ripple";
 
 export function names(): string[] {
   const result = selectSync({ nextestArgs: ["--release"] });
@@ -393,6 +435,10 @@ export function version(): number {
   // @ts-expect-error An older or newer Ripple can lack the report.
   const version: number = reports.select;
   return reports.select ?? version;
+}
+
+export async function selected(signal: AbortSignal): Promise<ReturnType<typeof selectSync>> {
+  return select({ signal, output: (chunk) => chunk.length });
 }
 
 export async function failed(signal: AbortSignal): Promise<number | ProcessError> {

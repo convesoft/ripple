@@ -53,7 +53,11 @@ try {
   mkdirSync(stage);
   const api = JSON.parse(readFileSync(path.join(root, "packages/ripple/package.json"), "utf8"));
   const version = cargoVersion();
-  const manifest = platform ? platformManifest(api, version) : apiManifest(api, version);
+  // The API compares its version with that of the platform package, even in the source workspace.
+  if (api.version !== version) {
+    throw new Error(`packages/ripple/package.json has version ${api.version}, but Cargo ${version}`);
+  }
+  const manifest = platform ? platformManifest(api) : apiManifest(api);
   if (platform) {
     requireExecutable(binary, platform);
     mkdirSync(path.join(stage, "bin"));
@@ -88,15 +92,15 @@ try {
   rmSync(scratch, { recursive: true, force: true });
 }
 
-function apiManifest(api, version) {
+function apiManifest(api) {
   // An exact version keeps the reports and their reader together.
   const optionalDependencies = Object.fromEntries(
-    Object.keys(PLATFORMS).map((platform) => [`@convesoft/${platform}`, version]),
+    Object.keys(PLATFORMS).map((platform) => [`@convesoft/${platform}`, api.version]),
   );
-  return { ...api, version, optionalDependencies };
+  return { ...api, optionalDependencies };
 }
 
-function platformManifest({ private: isPrivate, license, repository, homepage }, version) {
+function platformManifest({ version, private: isPrivate, license, repository, homepage, engines }) {
   return {
     name: `@convesoft/${name}`,
     version,
@@ -105,6 +109,7 @@ function platformManifest({ private: isPrivate, license, repository, homepage },
     license,
     repository,
     homepage,
+    engines,
     os: ["linux"],
     cpu: [platform.cpu],
     libc: ["glibc"],

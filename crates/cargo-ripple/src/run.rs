@@ -72,22 +72,10 @@ struct Request {
 pub fn run(nextest: &Nextest, path: Option<&Path>) -> Report<Ran> {
     let watch = match Watch::start() {
         Ok(watch) => watch,
-        Err(error) => {
-            let failure = Failure {
-                code: FailureCode::Error,
-                reason: format!("cannot prepare the run: {error}"),
-                recovery: "Try again.".into(),
-                previous_baseline: PreviousBaseline::Unverified,
-            };
-            return Report::failed(failure, None);
-        }
+        Err(error) => return Report::failed(select::unwatched("run", &error), None),
     };
-    let failed = |mut failure: Failure, content| {
-        // A signal also makes the tools fail, and that is not the cause.
-        if let (FailureCode::Error, Some(signal)) = (failure.code, watch.received()) {
-            failure.reason = format!("{signal} stopped the run");
-            failure.recovery = "Run again.".into();
-        }
+    let failed = |failure, content| {
+        let failure = select::interrupted(failure, &watch, "run", "Run again.");
         Report::failed(failure, content)
     };
 

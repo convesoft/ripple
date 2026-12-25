@@ -73,6 +73,11 @@ export function selectSync(options: InspectOptions = {}): Result<SelectReport> {
   return inspect("select", suite(options), options);
 }
 
+/** List the affected tests as `selectSync` does, without blocking this process. */
+export function select(options: RunOptions = {}): Promise<Result<SelectReport>> {
+  return execute("select", suite(options), options);
+}
+
 /** Run the affected tests, or the full suite without a safe selection. */
 export function run(options: RunOptions = {}): Promise<Result<RunReport>> {
   return execute("run", suite(options), options);
