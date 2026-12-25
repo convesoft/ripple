@@ -66,8 +66,8 @@ For approved work, you may push the issue branch, open a PR, and enable auto-mer
 
 1. Run `pnpm run checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
 2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive.
-3. Address findings and resolve review conversations. Once the review clears the current commit, enable auto-merge for that commit. GitHub requires [Ripple checks](.github/workflows/ci.yml) on the PR and again in the merge queue. The queue squashes each PR onto the latest `main`.
-4. Follow the PR through merge. Before changing a queued or auto-merging PR, remove it from the queue and disable auto-merge. Fix failures or conflicts on the issue branch, then repeat the checks and review for the new commit.
+3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat checks and review.
+4. Follow the PR through merge and check the CI run on `main`. If the combined changes break `main`, prioritize a fix or revert through a new PR.
 
 ## Delegation
 

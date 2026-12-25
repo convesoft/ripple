@@ -2,8 +2,6 @@ name: CI
 
 on:
   pull_request:
-  merge_group:
-    types: [checks_requested]
   push:
     branches: [main]
 
@@ -34,7 +32,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      # Until rpl-ak9ged, main builds the cache that PRs and merge groups can reuse.
+      # Until rpl-ak9ged, PRs can reuse the Mara binaries cached by main.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: mara
         with:
