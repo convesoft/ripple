@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde::de::DeserializeOwned;
 
-use super::options::Options;
+use super::options::{Options, Other};
 
 /// How to call nextest for one requested suite.
 #[derive(Clone, Debug)]
@@ -91,8 +92,8 @@ impl Nextest {
         Options::parse(&self.common_args).values(name)
     }
 
-    /// Every option in `common_args` that Ripple does not know, in order and as given.
-    pub(crate) fn other_options(&self) -> Vec<OsString> {
+    /// Every option in `common_args` that Ripple does not know, in order.
+    pub(crate) fn other_options(&self) -> Vec<Other> {
         Options::parse(&self.common_args).other
     }
 
@@ -180,7 +181,7 @@ pub(crate) fn origin_base(line: &str, working_directory: &Path) -> Option<PathBu
     base.flatten().map(Path::to_owned)
 }
 
-/// Run a tool and return its output. The error names the tool and holds what it said.
+/// Run a tool and return its output. The error names the tool and holds its [`message`].
 pub(crate) fn run(name: &str, mut command: Command) -> io::Result<Output> {
     let output = command
         .output()
@@ -192,13 +193,36 @@ pub(crate) fn run(name: &str, mut command: Command) -> io::Result<Output> {
     Err(io::Error::other(format!(
         "{name} failed ({}): {}",
         output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        message(&command, &output)
     )))
+}
+
+/// What a failed tool said. Cargo repeats a `--config` argument that it rejects, which can hold
+/// credentials, so an error about a command with one tells how to see the message instead.
+// @mara implements ADR-CONTEXT-INPUTS
+pub(crate) fn message(command: &Command, output: &Output) -> String {
+    let mut args = command.get_args().map(OsStr::as_encoded_bytes);
+    if args.any(|arg| arg == b"--config" || arg.starts_with(b"--config=")) {
+        return "its message can repeat the value of a `--config` option, so it is not shown. Run \
+                the same command with your `--config` options to see it"
+            .into();
+    }
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// Open a regular file. Opening a pipe would wait for a writer.
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    if !fs::metadata(path)?.is_file() {
+        let error = "it is not a regular file";
+        return Err(io::Error::new(ErrorKind::InvalidInput, error));
+    }
+    File::open(path)
 }
 
 /// Read a TOML file. The error names it.
 pub(crate) fn read_table(path: &Path) -> io::Result<toml::Table> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
+    let text = open_file(path).and_then(io::read_to_string);
+    let text = text.map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("cannot read {}: {error}", path.display()),

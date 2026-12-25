@@ -40,9 +40,18 @@ impl Checkout {
             return Ok(None);
         }
         let shallow = git(&base.root, &["rev-parse", "--is-shallow-repository"])?;
-        // This fails only without a commit, since the command before it found the repository.
-        let head = git(&base.root, &["rev-parse", "--verify", "HEAD^{commit}"]).ok();
-        let head = head.and_then(|id| Revision::new(std::str::from_utf8(&id).ok()?.trim()));
+        let head = match git(&base.root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(id) => Revision::new(String::from_utf8_lossy(&id).trim()),
+            // Before the first commit, Git names the branch but no revision. In a damaged
+            // repository it cannot name the branch, or names a revision that it cannot read.
+            Err(_)
+                if git(&base.root, &["symbolic-ref", "HEAD"]).is_ok()
+                    && git(&base.root, &["rev-parse", "--verify", "HEAD"]).is_err() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Some(Self {
             root: base.root.clone(),
             shallow: shallow.trim_ascii() != b"false",

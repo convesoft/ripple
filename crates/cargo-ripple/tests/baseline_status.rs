@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -25,6 +25,9 @@ use tempfile::TempDir;
 
 mod common;
 use common::{git, write};
+
+/// `O_NONBLOCK` on x86-64 and ARM64 Linux.
+const NONBLOCK: i32 = 0o4000;
 
 const RIPPLE: &str = env!("CARGO_BIN_EXE_cargo-ripple");
 
@@ -496,8 +499,20 @@ fn how_many_tests_run_at_once_is_no_input() {
     project.publish(&root, None);
     project.set("NEXTEST_TEST_THREADS", Some("7"));
     project.set("NEXTEST_RETRIES", Some("3"));
-    let args = ["--", "--test-threads", "4", "--retries=2", "-j1"];
-    assert_eq!(project.reasons(&args), [""; 0]);
+    let requests: [&[&str]; 8] = [
+        &["--test-threads", "4", "--retries=2", "-j1"],
+        &["--jobs=3"],
+        &["--jobs", "3"],
+        &["-j", "-1"],
+        &["-j-1"],
+        &["--test-threads", "-1"],
+        &["--ff"],
+        &["--nff"],
+    ];
+    for args in requests {
+        let args = [&["--"], args].concat();
+        assert_eq!(project.reasons(&args), [""; 0], "{args:?}");
+    }
     let configuration = root.join(".config/nextest.toml");
     write(
         &root,
@@ -528,20 +543,20 @@ fn an_option_that_changes_the_build_is_named() {
     let root = project.root();
     project.publish(&root, None);
 
-    let requests: [(&[&str], &str); 6] = [
-        (&["--target", "aarch64-unknown-linux-gnu"], "target"),
-        (&["-F", "slow"], "features"),
-        (&["--no-default-features"], "features"),
-        (&["-r"], "cargo-profile"),
-        (&["-P", "ci"], "nextest-profile"),
+    let requests: [(&[&str], &[&str]); 6] = [
+        (&["--target", "aarch64-unknown-linux-gnu"], &["target"]),
+        (&["-F", "slow"], &["features"]),
+        (&["--no-default-features"], &["features"]),
+        (&["-r"], &["cargo-profile"]),
+        (&["-P", "ci"], &["nextest-profile"]),
         (
             &["--config", "build.rustflags=['-Cdebuginfo=0']"],
-            "compiler-flags",
+            &["compiler-flags", "options"],
         ),
     ];
-    for (args, input) in requests {
+    for (args, inputs) in requests {
         let args = [&["--"], args].concat();
-        assert_eq!(project.reasons(&args), [input], "{args:?}");
+        assert_eq!(project.reasons(&args), inputs, "{args:?}");
     }
 }
 
@@ -939,7 +954,7 @@ fn every_source_of_the_target_counts() {
     let reasons = project.reasons_after(&[], |_| {
         ["--config", "build.target=\"aarch64-unknown-linux-musl\""]
     });
-    assert_eq!(reasons, ["target"]);
+    assert_eq!(reasons, ["target", "options"]);
 
     // A relative specification in a file starts from the directory above `.cargo`.
     let root = project.root();
@@ -1148,18 +1163,21 @@ fn a_named_feature_counts_beside_all_features() {
 #[test]
 fn an_option_that_ripple_does_not_know_counts() {
     let mut project = Project::new();
-    let requests: [&[&str]; 5] = [
-        &["-Zpanic-abort-tests"],
-        &["-Z", "panic-abort-tests"],
-        &["--from-the-future", "value"],
-        &["--from-the-future=value"],
-        &["--lib"],
+    let requests: [(&[&str], &str); 6] = [
+        (&["-Zpanic-abort-tests"], "-Z sha256:"),
+        (&["-Z", "panic-abort-tests"], "-Z sha256:"),
+        (&["--from-the-future", "hush"], "--from-the-future sha256:"),
+        (&["--from-the-future=hush"], "--from-the-future sha256:"),
+        (&["--tracer", "env COOKIE=hush"], "--tracer sha256:"),
+        (&["--lib"], "--lib"),
     ];
-    for args in requests {
+    for (args, named_as) in requests {
         project.reasons_after(&[], |_| []);
         let report = project.status(&project.root(), &[&["--"], args].concat());
         assert_eq!(named(&report), ["options"], "{args:?}");
-        assert_eq!(report["reasons"][0]["current"], json!(args).to_string());
+        let current = text(&report["reasons"][0]["current"]);
+        assert!(current.starts_with(&format!("[\"{named_as}")), "{current}");
+        assert!(!report.to_string().contains("hush"), "{report}");
     }
     // The value counts, and an option in the same argument keeps its meaning.
     let reasons = project.reasons_after(&["-Z", "one"], |_| ["-Z", "two"]);
@@ -1308,7 +1326,11 @@ fn a_relative_program_starts_from_the_file_that_names_it() {
         let reasons = project.reasons_after(&["--config", "one/.cargo/own.toml"], |_| {
             ["--config", "two/.cargo/own.toml"]
         });
-        assert_eq!(reasons, [input], "{setting}");
+        let expected = match input {
+            "toolchain" => [input, "options"],
+            _ => ["options", input],
+        };
+        assert_eq!(reasons, expected, "{setting}");
     }
 
     // A path in a variable starts from the working directory.
@@ -1343,13 +1365,16 @@ fn a_setting_counts_unless_it_is_excluded() {
         ("[from-the-future]\nkey = 1\n", &["cargo-configuration"]),
         // An alias can stand for the command of a plugin such as nextest.
         ("[alias]\nx = 'build'\n", &["cargo-configuration"]),
+        // The lockfile fixes the content of each crate, whatever mirror serves it.
         (
-            "[registries.own]\nindex = 'https://example.com/index'\n",
-            &["cargo-configuration"],
+            "[registries.own]\nindex = 'https://example.com/index'\ntoken = 'hush'\n\
+             [source.crates-io]\nreplace-with = 'mirror'\n\
+             [source.mirror]\nregistry = 'sparse+https://example.com/'\n",
+            &[],
         ),
         (
-            "[build]\njobs = 3\n[term]\nverbose = true\n[net]\nretry = 5\n\
-             [registries.own]\ntoken = 'hush'\n",
+            "[build]\njobs = 3\nincremental = false\n[term]\nverbose = true\n\
+             [net]\nretry = 5\n",
             &[],
         ),
     ];
@@ -1368,6 +1393,13 @@ fn a_setting_counts_unless_it_is_excluded() {
             &["cargo-configuration"][..],
         ),
         ("CARGO_BUILD_JOBS", "3", &[]),
+        ("CARGO_BUILD_INCREMENTAL", "false", &[]),
+        ("CARGO_INCREMENTAL", "0", &[]),
+        (
+            "CARGO_REGISTRIES_OWN_INDEX",
+            "sparse+https://example.com/",
+            &[],
+        ),
         ("CARGO_TERM_COLOR", "never", &[]),
         ("CARGO_REGISTRIES_OWN_TOKEN", "hush", &[]),
         ("CARGO_PKG_NAME", "other", &[]),
@@ -1496,4 +1528,262 @@ fn the_configuration_of_a_setup_script_counts() {
     let differences = before.differences(&after);
     let names: Vec<_> = differences.iter().map(|found| &found.input).collect();
     assert_eq!(names, [&InputName::NextestProfile]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn where_a_setting_comes_from_counts() {
+    let mut project = Project::new();
+    let root = project.root();
+    let setting = "profile.test.debug-assertions = true";
+    write(&root, ".cargo/config.toml", setting);
+    // The variable overrides the file, and `--config` overrides the variable.
+    project.set("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", Some("false"));
+    let reasons = project.reasons_after(&[], |_| ["--config=profile.test.debug-assertions=true"]);
+    assert_eq!(reasons, ["options"]);
+
+    // The same for a file that the option names, and for one that this file includes.
+    write(
+        &root,
+        "own.toml",
+        "include = [{ path = 'more/a.toml' }, { path = 'none.toml', optional = true }]\n",
+    );
+    for file in ["own.toml", "more/a.toml", "more/b.toml"] {
+        write(&root, "more/a.toml", "include = ['b.toml']\n");
+        write(&root, "more/b.toml", "");
+        let before = fs::read_to_string(root.join(file)).unwrap();
+        let reasons = project.reasons_after(&["--config", "own.toml"], |project| {
+            write(&project.root(), file, &format!("{before}{setting}\n"));
+            ["--config", "own.toml"]
+        });
+        assert_eq!(reasons, ["options"], "{file}");
+        write(&root, file, &before);
+    }
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn an_empty_table_counts() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&[], |project| {
+        // This replaces the build script of a package with `links = "helper"`.
+        let text = "[target.x86_64-unknown-linux-gnu.helper]\n";
+        write(&project.root(), ".cargo/config.toml", text);
+        []
+    });
+    assert_eq!(reasons, ["cargo-configuration"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies ADR-DECLARED-INPUTS
+#[test]
+fn a_path_through_a_link_is_not_shortened() {
+    let mut project = Project::new();
+    let root = project.root();
+    fs::create_dir_all(root.join("other/sub")).unwrap();
+    symlink("other/sub", root.join("link")).unwrap();
+    let triple = "target.x86_64-unknown-linux-gnu";
+    let settings = [
+        ("build.rustc-wrapper = 'PATH'".to_owned(), "toolchain"),
+        (format!("{triple}.linker = 'PATH'"), "toolchain"),
+        (format!("{triple}.runner = 'PATH --all'"), "toolchain"),
+        (
+            "env.DECLARED = { value = 'PATH', relative = true }".into(),
+            "env:DECLARED",
+        ),
+    ];
+    for (setting, input) in settings {
+        let configure = |path: &str| {
+            let text = setting.replace("PATH", path);
+            write(&root, ".cargo/config.toml", &text);
+        };
+        configure("./tool");
+        let reasons = project.reasons_after(&[], |_| {
+            configure("link/../tool");
+            []
+        });
+        assert!(reasons.iter().any(|name| name == input), "{setting}");
+    }
+    fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+    project.set("RUSTC_WRAPPER", Some("./tool"));
+    let reasons = project.reasons_after(&[], |project| {
+        project.set("RUSTC_WRAPPER", Some("link/../tool"));
+        []
+    });
+    assert_eq!(reasons, ["toolchain"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn an_override_with_the_old_name_of_the_package_table_counts() {
+    let mut project = Project::new();
+    let root = project.root();
+    let manifest = "[project]\nname = 'old'\nversion = '0.1.0'\n";
+    write(&root, ".cargo/config.toml", "paths = ['../overrides']\n");
+    write(project.dir.path(), "overrides/old/Cargo.toml", manifest);
+    write(project.dir.path(), "overrides/old/src/lib.rs", "");
+    let reasons = project.reasons_after(&[], |project| {
+        let text = format!("{manifest}{LOUD}");
+        write(project.dir.path(), "overrides/old/Cargo.toml", &text);
+        []
+    });
+    assert_eq!(reasons, ["manifests"]);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_value_that_ripple_does_not_know_is_digested_under_its_name() {
+    const SECRET: &str = "demo-secret";
+    let mut project = Project::new();
+    let root = project.root();
+    let option = format!("from-the-future.option='{SECRET}'");
+    let tracer = format!("env COOKIE={SECRET}");
+    let args = ["--config", &option, "--tracer", &tracer];
+    let file = format!(
+        "[from-the-future]\nkey = '{SECRET}'\n[profile.test]\ntoken = '{SECRET}'\n\
+         [target.x86_64-unknown-linux-gnu.helper]\nlinker = '{SECRET}'\n"
+    );
+    let variables = [
+        ("RUSTC_PRIVATE_TOKEN", "toolchain"),
+        ("CARGO_PROFILE_TEST_TOKEN", "cargo-profile"),
+        ("CARGO_PRIVATE_RUSTFLAGS", "cargo-configuration"),
+    ];
+    project.publish(&root, None);
+    write(&root, ".cargo/config.toml", &file);
+    for (name, _) in variables {
+        project.set(name, Some(SECRET));
+    }
+    let report = project.status(&root, &[&["--"], &args[..]].concat());
+    let reasons = report["reasons"].as_array().unwrap();
+    let names = [
+        ("options", "--config"),
+        ("options", "--tracer"),
+        ("cargo-configuration", "from-the-future.key"),
+        ("cargo-configuration", "helper.linker"),
+        ("cargo-profile", "profile.test.token"),
+    ];
+    let variables = variables.map(|(name, input)| (input, name));
+    for (input, name) in names.into_iter().chain(variables) {
+        let reason = reasons.iter().find(|reason| reason["input"] == input);
+        let current = text(&reason.unwrap()["current"]);
+        assert!(current.contains(name), "{name} in {current}");
+    }
+    assert!(!report.to_string().contains(SECRET), "{report}");
+
+    let baseline = baseline(&root, project.context(&root, &args), None);
+    let file = project.dir.path().join("own.sqlite");
+    publish(&file, &baseline, None).unwrap();
+    let bytes = fs::read(file).unwrap();
+    let mut windows = bytes.windows(SECRET.len());
+    assert!(!windows.any(|window| window == SECRET.as_bytes()));
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies ADR-STATUS-STATES
+#[test]
+fn an_error_of_cargo_does_not_repeat_a_config_argument() {
+    let project = Project::new();
+    let root = project.root();
+    project.publish(&root, None);
+    // Cargo fails to parse the value and prints it.
+    let args = ["--", "--config", "env.COOKIE=demo-secret"];
+    let report = project.status(&root, &args);
+    let reason = text(&report["failure"]["reason"]);
+    for part in ["cargo metadata", "exit status: 101", "same command"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert!(!report.to_string().contains("demo-secret"), "{report}");
+
+    // Only the second command fails here.
+    let cargo = project.dir.path().join("bin/cargo");
+    let failing = "#!/bin/sh\ncase \"$*\" in *'config get'*) echo \"$*\" >&2; exit 7 ;; esac\n";
+    let script = CARGO.replacen("#!/bin/sh\n", failing, 1);
+    program(cargo, &script);
+    let args = ["--", "--config=env.COOKIE='demo-secret'"];
+    let report = project.status(&root, &args);
+    let reason = text(&report["failure"]["reason"]);
+    for part in ["cargo config get", "exit status: 7", "same command"] {
+        assert!(reason.contains(part), "{reason}");
+    }
+    assert!(!report.to_string().contains("demo-secret"), "{report}");
+    // Without such an argument, the message helps.
+    let reason = project.error(&[]);
+    assert!(reason.contains("-Zunstable-options config get"), "{reason}");
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies ADR-STATUS-STATES
+#[test]
+fn a_pipe_in_place_of_a_file_is_an_error() {
+    let project = Project::new();
+    let root = project.root();
+    project.publish(&root, None);
+    for name in ["Cargo.lock", ".config/nextest.toml"] {
+        let path = root.join(name);
+        let content = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        // A reader would get the content and no error, so this test fails without waiting.
+        let writer = std::thread::spawn({
+            let (path, content) = (path.clone(), content.clone());
+            move || fs::write(path, content)
+        });
+        let reason = project.error(&[]);
+        // Let the writer go, which waits for a reader.
+        let mut reader = fs::OpenOptions::new();
+        reader.read(true).custom_flags(NONBLOCK);
+        drop(reader.open(&path).unwrap());
+        let _ = writer.join().unwrap();
+        assert!(reason.contains(name), "{reason}");
+        assert!(reason.contains("not a regular file"), "{reason}");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, content).unwrap();
+    }
+    assert_eq!(project.reasons(&[]), [""; 0]);
+}
+
+// @mara verifies REQ-STATUS
+// @mara verifies ADR-STATUS-STATES
+#[test]
+fn a_damaged_repository_is_an_error_and_one_without_a_commit_is_not() {
+    let project = Project::new();
+    let root = project.root();
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let branch = git(&root, &["symbolic-ref", "HEAD"]);
+    project.publish(&root, None);
+
+    let object = root.join(format!(".git/objects/{}/{}", &head[..2], &head[2..]));
+    let content = fs::read(&object).unwrap();
+    fs::remove_file(&object).unwrap();
+    project.error(&[]);
+    fs::write(&object, content).unwrap();
+    let branch = root.join(".git").join(branch);
+    fs::write(&branch, "damaged\n").unwrap();
+    project.error(&[]);
+
+    fs::write(&branch, format!("{head}\n")).unwrap();
+    git(&root, &["checkout", "-q", "--orphan", "new"]);
+    let report = project.status(&root, &[]);
+    assert_eq!(report["state"], "usable", "{report}");
+    assert_eq!(report["current_revision"], Json::Null);
+}
+
+// @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn another_version_of_cargo_counts() {
+    let mut project = Project::new();
+    let reasons = project.reasons_after(&[], |project| {
+        let other = "#!/bin/sh\n[ \"$*\" = -V ] && { echo 'cargo 9.9.9'; exit; }\n";
+        let script = CARGO.replacen("#!/bin/sh\n", other, 1);
+        program(project.dir.path().join("bin/cargo"), &script);
+        []
+    });
+    assert_eq!(reasons, ["toolchain"]);
 }

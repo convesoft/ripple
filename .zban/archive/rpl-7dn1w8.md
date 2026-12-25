@@ -66,3 +66,18 @@ Ruled out:
 
 - Reporting a missing baseline at its usual place without any tool. Only Cargo can name the workspace.
 - Recording the file of every setting. A baseline copied to a machine with another home directory would never fit.
+
+## Review round 3
+
+- Every `--config` argument is part of `options`, with the parsed file it names and the files that one includes. Empty tables of Cargo's configuration count.
+- Paths of programs and `[env]` entries keep `..`. Cargo itself removes `..` lexically from `paths` and path dependencies, so the search for manifests still does.
+- A value is readable only if Ripple knows its name and knows that it holds no secret. `cargo-configuration` now lists each name with a digest. Errors of `cargo metadata` and `cargo config get` leave out Cargo's message if the request has `--config`.
+- A `paths` override with the old `[project]` table counts. A pipe in place of a TOML file is an error. A damaged repository is an error, and one without a commit is not.
+- `--jobs`, `--ff`, `--nff` and negative thread counts have no effect. Neither do `build.incremental`, `source`, `registries` and `registry`.
+
+Proof: `NX_DAEMON=false NX_USE_LOCAL=true pnpm run checks`. The new cases in `tests/baseline_status.rs` fail on 7d130dc, except the one for the version of Cargo, which only adds proof.
+
+Ruled out:
+
+- Asking `cargo metadata` whether each directory below a `paths` override is a package. It takes a process for each manifest and fails for one that Cargo would skip.
+- Telling a repository without a commit by the message of Git, which changes between versions.

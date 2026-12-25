@@ -261,7 +261,7 @@ environment = ["TMPDIR"]
 runtime = ["souffle", "tools/schema.bin"]
 ```
 
-`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
+`environment` names variables. `runtime` names programs and files. As in a shell, an entry without a slash is a program on `PATH`. An entry with a slash is a path from the reported root, or an absolute path. Ripple opens a relative path as given and does not remove `..`, because the directory before it can be a symbolic link. The value is the digest of the content and never holds the location. An absolute path stays visible in the name of the input, because the declaration is the name.
 
 A test runs in the directory of its package, so a relative entry in `PATH` names another directory for each package. If the search for a declared program reaches such an entry, the inputs are unknown, and the error asks for the path of the program. A relative entry after the program has no effect.
 
@@ -293,6 +293,6 @@ The field `state` of the `status` report holds one of these codes. An inspection
 
 `missing` is reported without finding out the current inputs, because there is nothing to compare them with, and the collection that follows meets any error in them itself. With `--baseline`, this runs no tool. Without it, Ripple asks Cargo for the workspace, since the usual place is inside it.
 
-If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
+If a baseline exists and Ripple cannot find out the current inputs, the outcome is `error` and the report has no `state`. The same holds if Git cannot read the current commit of a damaged repository. A repository without a commit is no error. The caller names the suite after `--`, with the options that it would give to nextest. `status` ignores only the options known to have no effect on the context.
 
 - A failing exit status for a missing or incompatible baseline would look the same as a broken tool.

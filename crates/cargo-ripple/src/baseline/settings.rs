@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value as Json};
 
 use super::current::text_of;
-use crate::config::without_dots;
 use crate::nextest::{Nextest, origin_base};
 
 /// Settings that change neither what a test compiles nor how it runs. An entry also covers the
-/// settings below it and their variables. `*` stands for any one key.
+/// settings below it and their variables.
 const WITHOUT_EFFECT: [&str; 15] = [
     // When Cargo removes old downloads.
     "cache",
@@ -27,23 +26,26 @@ const WITHOUT_EFFECT: [&str; 15] = [
     "net",
     // Where `cargo install` puts programs.
     "install",
-    // The registry to publish to, and its credentials.
+    // Where registry and vendored crates come from, and credentials. The checksums in the lockfile
+    // fix their content, whatever mirror serves them.
+    "registries",
     "registry",
-    // Credentials. The address of a registry counts.
-    "registries.*.token",
-    "registries.*.secret-key",
-    "registries.*.credential-provider",
+    "source",
     // What Cargo prints.
     "term",
     // How many compilers run at once.
     "build.jobs",
+    // How the compiler caches its work, not what it produces.
+    "build.incremental",
     // Where Cargo puts what it builds.
     "build.build-dir",
     "build.target-dir",
 ];
 
-/// Variables that are no settings.
-const NO_SETTINGS: [&str; 13] = [
+/// Other variables without effect.
+const NO_SETTINGS: [&str; 14] = [
+    // The same as `build.incremental`.
+    "CARGO_INCREMENTAL",
     // Where Cargo keeps downloads and what it builds. Its configuration there counts.
     "CARGO_HOME",
     "CARGO_TARGET_DIR",
@@ -138,11 +140,15 @@ impl Settings {
     }
 }
 
-/// List every value that is no table, with the keys that lead to it.
+/// List every value that is no table, with the keys that lead to it. An empty table counts as a
+/// value, since an empty `target.<triple>.<links>` replaces a build script.
 fn collect<'a>(value: &'a Json, keys: &mut Vec<&'a str>, leaves: &mut Vec<(Vec<&'a str>, Json)>) {
-    let Json::Object(table) = value else {
-        leaves.push((keys.clone(), value.clone()));
-        return;
+    let table = match value {
+        Json::Object(table) if keys.is_empty() || !table.is_empty() => table,
+        _ => {
+            leaves.push((keys.clone(), value.clone()));
+            return;
+        }
     };
     for (key, value) in table {
         keys.push(key);
@@ -155,15 +161,12 @@ fn covers(entry: &str, keys: &[&str]) -> bool {
     let mut keys = keys.iter();
     entry
         .split('.')
-        .all(|part| keys.next().is_some_and(|key| part == "*" || part == *key))
+        .all(|part| keys.next().is_some_and(|key| part == *key))
 }
 
 fn covers_variable(entry: &str, name: &str) -> bool {
     let entry = format!("CARGO_{}", entry.to_uppercase().replace(['.', '-'], "_"));
-    match entry.split_once('*') {
-        Some((start, end)) => name.starts_with(start) && name.ends_with(end),
-        None => starts(name, &entry),
-    }
+    starts(name, &entry)
 }
 
 /// Whether the words of `name`, split at `_`, start with those of `entry`.
@@ -197,8 +200,9 @@ fn place_of_variable(name: &str) -> Option<Place> {
     }
 }
 
-/// Replace each relative path in a value with the place it names. `base` finds the directory that
-/// the element with this index starts from.
+/// Put the directory that each relative path in a value starts from in front of it. `base` finds
+/// the one of the element with this index. The path stays as given, since `..` after a symbolic
+/// link does not lead back.
 fn locate(
     value: &mut Json,
     place: Place,
@@ -230,7 +234,7 @@ fn locate(
             Place::Program | Place::Command => path.contains('/'),
         };
         if is_path && !Path::new(path).is_absolute() {
-            let path = without_dots(&base(index)?.join(path));
+            let path = base(index)?.join(path);
             *item = (text_of(path.as_os_str()) + rest).into();
         }
     }
@@ -258,6 +262,25 @@ fn base_of(
                  from. Write an absolute path"
             ))
         })
+}
+
+/// Whether a setting is `target.<any one key>.<field>`. Below `target.<triple>.<links>`, a build
+/// script override can hold any field.
+pub(super) fn is_target_field(name: &str, field: &str) -> bool {
+    let key = name
+        .strip_prefix("target.")
+        .and_then(|rest| rest.strip_suffix(field)?.strip_suffix('.'));
+    key.is_some_and(|key| {
+        let quote = ['"', '\'']
+            .into_iter()
+            .find(|quote| key.starts_with(*quote));
+        match quote {
+            Some(quote) => key[1..]
+                .strip_suffix(quote)
+                .is_some_and(|key| !key.contains(quote)),
+            None => !key.contains('.'),
+        }
+    })
 }
 
 /// The name of a setting as `cargo config get` prints it.

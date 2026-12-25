@@ -5,23 +5,26 @@
 //! lists every source that can decide it, as given. What no other input holds goes into
 //! [`InputName::Options`] or [`InputName::CargoConfiguration`]. A setting that has no effect can
 //! then make a baseline incompatible without need, which only costs time.
+//!
+//! A value is readable only if Ripple knows its option or setting by name and knows that it holds
+//! no secret. Any other is a digest beside the readable name of what sets it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde_json::{Map, Value as Json, json};
 
-use super::settings::Settings;
+use super::settings::{Settings, is_target_field};
 use super::{Context, InputName, Value};
 use crate::build::wrapper::INSTRUMENTATION;
 use crate::capabilities;
-use crate::config::Workspace;
-use crate::nextest::{Nextest, read_table, run};
+use crate::config::{Workspace, without_dots};
+use crate::nextest::{Nextest, open_file, read_table, run};
 
 /// An input that cannot be found out. It never stands for an absent one.
 #[derive(Debug)]
@@ -90,11 +93,11 @@ impl Context {
             let value = request.runtime(name)?;
             inputs.insert(InputName::Runtime(name.clone()), value);
         }
-        inputs.insert(InputName::Options, request.options());
-        // Whatever is left. It can hold secrets, such as the values of `[env]`.
-        let rest = request.settings.take(|_| true);
-        let rest = digest_of(request.portable(Json::Object(rest)));
-        inputs.insert(InputName::CargoConfiguration, rest);
+        inputs.insert(InputName::Options, request.options()?);
+        // Whatever is left.
+        let mut rest = request.settings.take(|_| true);
+        request.hide(&mut rest, |_| false);
+        inputs.insert(InputName::CargoConfiguration, request.text_or(rest, "none"));
         Ok(Self(inputs))
     }
 }
@@ -109,7 +112,8 @@ impl Request<'_> {
                 || name.starts_with("CARGO_BUILD_RUSTC")
                 || name.starts_with("build.rustc")
                 || name.starts_with("CARGO_TARGET_") && ends(&["_LINKER", "_RUNNER"])
-                || name.starts_with("target.") && ends(&[".linker", ".runner"])
+                || is_target_field(name, "linker")
+                || is_target_field(name, "runner")
         });
         let named = ["RUSTC", "CARGO_BUILD_RUSTC", "build.rustc"];
         let mut programs: Vec<_> = named
@@ -131,13 +135,19 @@ impl Request<'_> {
             versions.insert(first_line(&output));
             hosts.insert(host.to_owned());
         }
-        for (name, value) in &mut sources {
-            // The command of a runner can hold credentials.
-            if name.ends_with("_RUNNER") || name.ends_with(".runner") {
-                let digest = digest_of(self.portable(value.take()));
-                *value = digest.to_string().into();
-            }
-        }
+        // These name one program. The command of a runner has arguments.
+        self.hide(&mut sources, |name| {
+            matches!(
+                name.strip_prefix("CARGO_BUILD_").unwrap_or(name),
+                "RUSTC"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "build.rustc"
+                    | "build.rustc-wrapper"
+                    | "build.rustc-workspace-wrapper"
+            ) || name.ends_with("_LINKER")
+                || name.ends_with(".linker")
+        });
         // Cargo decides how the compiler is called, and a setting can name another Cargo.
         let mut cargo = self.nextest.cargo();
         cargo.arg("-V");
@@ -196,7 +206,9 @@ impl Request<'_> {
             .take(|name| name == "paths" || name.starts_with("patch."));
         let overrides = settings.get("paths").and_then(Json::as_array);
         let overrides = overrides.into_iter().flatten().filter_map(Json::as_str);
-        let mut replaced = packages_below(overrides.map(PathBuf::from).collect());
+        // Cargo resolves these without looking at symbolic links, unlike a program.
+        let overrides = overrides.map(|path| without_dots(path.as_ref()));
+        let mut replaced = packages_below(overrides.collect());
         let patches = settings
             .iter()
             .filter(|(name, _)| name.starts_with("patch.") && name.ends_with(".path"));
@@ -210,7 +222,7 @@ impl Request<'_> {
         for path in paths {
             let mut manifest = read_table(&path)?;
             // Cargo ignores these when it builds. Ripple's own configuration is in one of them.
-            for table in ["package", "workspace"] {
+            for table in ["package", "project", "workspace"] {
                 if let Some(toml::Value::Table(table)) = manifest.get_mut(table) {
                     table.remove("metadata");
                 }
@@ -265,37 +277,53 @@ impl Request<'_> {
         if !names.is_empty() {
             sources.insert("--features".into(), json!(names));
         }
-        if sources.is_empty() {
-            return Value::Text("default".into());
-        }
-        self.text(sources)
+        self.text_or(sources, "default")
     }
 
     /// Which `target` tables apply takes a compiler call to decide, so name them all.
     fn compiler_flags(&mut self) -> Value {
         let mut sources = self.settings.take(|name| {
-            name == "RUSTFLAGS"
-                || name.starts_with("CARGO_") && name.ends_with("_RUSTFLAGS")
-                || name.ends_with(".rustflags") && !name.starts_with("env.")
+            let below = |tables: &[&str]| tables.iter().any(|table| name.starts_with(table));
+            [
+                "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS",
+                "CARGO_BUILD_RUSTFLAGS",
+            ]
+            .contains(&name)
+                || below(&["CARGO_TARGET_", "CARGO_PROFILE_"]) && name.ends_with("_RUSTFLAGS")
+                || name == "build.rustflags"
+                || is_target_field(name, "rustflags")
+                || name.starts_with("profile.") && name.ends_with(".rustflags")
         });
         if let Some(Json::String(flags)) = sources.get_mut("CARGO_ENCODED_RUSTFLAGS") {
             let flags: Vec<_> = flags.split('\x1f').map(str::to_owned).collect();
             sources.insert("CARGO_ENCODED_RUSTFLAGS".into(), json!(flags));
         }
-        if sources.is_empty() {
-            return Value::Text("none".into());
-        }
-        self.text(sources)
+        self.text_or(sources, "none")
     }
 
-    /// Every option that Ripple does not know, such as `-Z`.
-    fn options(&self) -> Value {
-        let options = self.nextest.other_options();
-        if options.is_empty() {
-            return Value::Text("none".into());
+    /// Every option that Ripple does not know, such as `-Z`, and every `--config`. The merged
+    /// configuration does not tell whether `--config` or a file set a value, but a variable
+    /// overrides only the file.
+    fn options(&self) -> Result<Value, ContextError> {
+        let mut options = Vec::new();
+        for option in self.nextest.other_options() {
+            let mut text = text_of(&option.name);
+            if !option.values.is_empty() {
+                let values = option.values.iter().map(|value| text_of(value)).collect();
+                text += &format!(" {}", self.digest(values));
+            }
+            options.push(text);
         }
-        let options = options.iter().map(|option| text_of(option)).collect();
-        Value::Text(self.portable(options).to_string())
+        for argument in self.nextest.option_values("--config") {
+            let tables = config_tables(&self.nextest.working_directory, &argument)?;
+            let digest = self.digest(json!([text_of(&argument), tables]));
+            options.push(format!("--config {digest}"));
+        }
+        if options.is_empty() {
+            return Ok(Value::Text("none".into()));
+        }
+        Ok(Value::Text(json!(options).to_string()))
     }
 
     /// The manifests hold the settings of the profile. This adds what overrides them.
@@ -303,6 +331,7 @@ impl Request<'_> {
         let mut sources = self
             .settings
             .take(|name| name.starts_with("CARGO_PROFILE_") || name.starts_with("profile."));
+        self.hide(&mut sources, |_| false);
         let mut names = self.nextest.option_values("--cargo-profile");
         if self.nextest.has_flag("--release") {
             names.push("release".into());
@@ -386,6 +415,27 @@ impl Request<'_> {
         Value::Text(self.portable(Json::Object(sources)).to_string())
     }
 
+    fn text_or(&self, sources: Sources, empty: &str) -> Value {
+        if sources.is_empty() {
+            return Value::Text(empty.into());
+        }
+        self.text(sources)
+    }
+
+    fn digest(&self, value: Json) -> Value {
+        digest_of(self.portable(value))
+    }
+
+    /// Put a digest in place of each value that is not known to be without secrets.
+    // @mara implements ADR-CONTEXT-INPUTS
+    fn hide(&self, sources: &mut Sources, readable: impl Fn(&str) -> bool) {
+        for (name, value) in sources {
+            if !readable(name) {
+                *value = self.digest(value.take()).to_string().into();
+            }
+        }
+    }
+
     /// Replace the reported root in every string, so equal checkouts in two places agree.
     fn portable(&self, value: Json) -> Json {
         match value {
@@ -405,6 +455,36 @@ impl Request<'_> {
             other => other,
         }
     }
+}
+
+/// The table that a `--config` argument holds or names, and every table that it includes. Cargo
+/// has read them all before, so none includes itself.
+fn config_tables(directory: &Path, argument: &OsStr) -> io::Result<Vec<toml::Table>> {
+    let file = directory.join(argument);
+    let (mut tables, mut pending) = (Vec::new(), Vec::new());
+    let mut add = |table: toml::Table, directory: &Path, pending: &mut Vec<PathBuf>| {
+        let includes = table.get("include").and_then(toml::Value::as_array);
+        for include in includes.into_iter().flatten() {
+            let path = include.get("path").unwrap_or(include).as_str();
+            pending.extend(path.map(|path| directory.join(path)));
+        }
+        tables.push(table);
+    };
+    if !argument.is_empty() && file.exists() {
+        pending.push(file);
+    } else {
+        let table = argument.to_str().and_then(|text| toml::from_str(text).ok());
+        add(table.unwrap_or_default(), directory, &mut pending);
+    }
+    while let Some(path) = pending.pop() {
+        match read_table(&path) {
+            Ok(table) => add(table, path.parent().unwrap_or(directory), &mut pending),
+            // An include can be optional.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(tables)
 }
 
 /// Put `<root>` in place of `root` wherever it starts a path.
@@ -490,7 +570,10 @@ fn packages_below(mut pending: Vec<PathBuf>) -> Vec<PathBuf> {
             continue;
         }
         let manifest = directory.join("Cargo.toml");
-        let is_package = read_table(&manifest).is_ok_and(|table| table.contains_key("package"));
+        // Cargo still accepts the old name of the table.
+        let names = ["package", "project"];
+        let is_package = read_table(&manifest)
+            .is_ok_and(|table| names.iter().any(|name| table.contains_key(*name)));
         for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let hidden = name.as_encoded_bytes().starts_with(b".");
@@ -516,15 +599,8 @@ fn missing() -> Value {
 }
 
 fn file(path: &Path) -> Result<Value, ContextError> {
-    match fs::metadata(path) {
-        // Opening a pipe would wait for a writer.
-        Ok(metadata) if !metadata.is_file() => {
-            let source = io::Error::new(ErrorKind::InvalidInput, "it is not a regular file");
-            Err(io_error(path)(source))
-        }
-        Ok(_) => File::open(path)
-            .and_then(Value::digest_from)
-            .map_err(io_error(path)),
+    match open_file(path).and_then(Value::digest_from) {
+        Ok(digest) => Ok(digest),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             Ok(missing())
         }

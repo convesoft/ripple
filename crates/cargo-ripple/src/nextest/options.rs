@@ -27,7 +27,7 @@ const READ: [Known; 15] = [
 ];
 
 /// These change neither what a test compiles nor how it runs.
-const WITHOUT_EFFECT: [Known; 42] = [
+const WITHOUT_EFFECT: [Known; 45] = [
     // Which of the built tests run. Eligibility is not part of the context.
     ("--filterset", true),
     ("--filter-expr", true),
@@ -38,10 +38,13 @@ const WITHOUT_EFFECT: [Known; 42] = [
     ("--run-ignored", true),
     // How many run at once, how often, and when nextest gives up.
     ("--test-threads", true),
+    ("--jobs", true),
     ("--retries", true),
     ("--flaky-result", true),
     ("--fail-fast", false),
+    ("--ff", false),
     ("--no-fail-fast", false),
+    ("--nff", false),
     ("--max-fail", true),
     ("--no-tests", true),
     // What nextest and Cargo print.
@@ -108,8 +111,15 @@ const SHORT: [(u8, &str); 10] = [
 pub(super) struct Options {
     /// Each option of the lists under its long name, in order.
     known: Vec<(&'static str, Option<OsString>)>,
-    /// Every other option as given, with the word after it, which can be its value.
-    pub other: Vec<OsString>,
+    pub other: Vec<Other>,
+}
+
+/// An option that Ripple does not know.
+#[derive(Debug)]
+pub(crate) struct Other {
+    pub name: OsString,
+    /// What the same argument holds after the name, and the next word, which can be the value.
+    pub values: Vec<OsString>,
 }
 
 impl Options {
@@ -118,10 +128,13 @@ impl Options {
         let mut args = args.iter().peekable();
         while let Some(arg) = args.next() {
             let bytes = arg.as_bytes();
-            // As in nextest, a separate value cannot look like an option.
+            // As in nextest, a separate value cannot look like an option. A number can be negative.
             let mut next = || {
-                args.next_if(|next| !next.as_bytes().starts_with(b"-"))
-                    .cloned()
+                args.next_if(|next| match next.as_bytes() {
+                    [b'-', rest @ ..] => rest.first().is_some_and(u8::is_ascii_digit),
+                    _ => true,
+                })
+                .cloned()
             };
             // Any other word is a test name filter.
             if !bytes.starts_with(b"-") {
@@ -130,8 +143,11 @@ impl Options {
             if bytes.starts_with(b"--") {
                 let end = bytes.iter().position(|byte| *byte == b'=');
                 let Some((name, takes_value)) = known(&bytes[..end.unwrap_or(bytes.len())]) else {
-                    options.other.push(arg.clone());
-                    options.other.extend(next());
+                    let given = end.map(|end| os_string(&bytes[end + 1..]));
+                    options.other.push(Other {
+                        name: os_string(&bytes[..end.unwrap_or(bytes.len())]),
+                        values: given.into_iter().chain(next()).collect(),
+                    });
                     continue;
                 };
                 let value = match end {
@@ -150,8 +166,12 @@ impl Options {
                     Some((known(name.as_bytes())?, rest))
                 });
                 let Some(((name, takes_value), rest)) = option else {
-                    options.other.push(os_string(&[b"-", cluster].concat()));
-                    options.other.extend(next());
+                    let (letter, rest) = cluster.split_at(cluster.len().min(1));
+                    let given = (!rest.is_empty()).then(|| os_string(rest));
+                    options.other.push(Other {
+                        name: os_string(&[b"-", letter].concat()),
+                        values: given.into_iter().chain(next()).collect(),
+                    });
                     break;
                 };
                 let value = match rest {

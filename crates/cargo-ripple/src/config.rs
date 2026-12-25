@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::items::SourcePath;
-use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, TestId, TestSuite, message};
 
 mod pattern;
 
@@ -144,7 +144,7 @@ impl Metadata {
         if !output.status.success() {
             return Err(ConfigError::Failed {
                 status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                message: message(&command, &output),
             });
         }
         serde_json::from_slice(&output.stdout).map_err(ConfigError::Unreadable)
@@ -384,7 +384,8 @@ pub enum ConfigError {
     /// Cargo rejected the workspace.
     Failed {
         status: ExitStatus,
-        stderr: String,
+        /// What Cargo said, unless it can repeat a `--config` value.
+        message: String,
     },
     Unreadable(serde_json::Error),
     /// A manifest that Cargo names cannot be found.
@@ -405,8 +406,8 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Start(error) => write!(f, "could not start cargo metadata: {error}"),
-            Self::Failed { status, stderr } => {
-                write!(f, "cargo metadata failed ({status}):\n{stderr}")
+            Self::Failed { status, message } => {
+                write!(f, "cargo metadata failed ({status}): {message}")
             }
             Self::Unreadable(error) => {
                 write!(f, "could not read the output of cargo metadata: {error}")
