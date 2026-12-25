@@ -64,9 +64,11 @@ Emulation does not prove timing, signal and process behavior on a real kernel, o
 
 Mara:
 
-- Replace the `affected` rules with `[workspace.metadata.ripple]`: `version = 1`, `paths` for `globs`, `environment = ["TMPDIR"]`, and the `runtime` files below. Both existing rules work unchanged otherwise.
+- Replace the `affected` rules with `[workspace.metadata.ripple]`: `version = 1`, `paths` for `globs`, `environment = ["TMPDIR"]`, and the `runtime` and `built` files below. Both existing rules work unchanged otherwise.
 - Add rules for paths outside the crates. Each of the last 80 commits touches one, and `.zban/` alone makes the full suite run. `filterset = "none()"` for `.zban/**`, `.github/**`, and `*.md` worked. Decide the tests for `docs/**`, `scripts/**`, and `packages/**`.
-- Declare `runtime = ["target/souffle-2.5/souffle", "target/debug/libmara_node.so"]` and build both files before a collection. Ripple links them, so `coverage-artifacts.sh` can go. Until rpl-09yf6x is fixed, a rebuilt or missing addon makes the full suite run.
+- Declare Soufflé with `runtime = ["target/souffle-2.5/souffle"]` and the addon with `built = ["target/debug/libmara_node.so"]`. Ripple links both, so `coverage-artifacts.sh` can go. A rebuilt or missing addon leaves the baseline usable (rpl-09yf6x), and Mara's rule for `mara::hosts` selects its tests.
+- Build the addon before a collection. Otherwise the baseline describes tests that did not find it.
+- Do not track the addon in Git. A tracked file is an input wherever it lies.
 - Use the same `NEXTEST_PROFILE`, `TMPDIR`, and `CARGO_PROFILE_DEV_DEBUG` to collect and to select.
 - In `coverage.yml` and `refresh-coverage-baseline.sh`, read `outcome` and `result` in place of the messages and the summary. Cache one file, `target/ripple/baseline.sqlite`, and copy only that in `copy-coverage-baseline.sh`. Rewrite `check-coverage-selection.sh`.
 
