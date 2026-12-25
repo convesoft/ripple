@@ -159,9 +159,9 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
-A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
+A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a file under the root. Store each gap as a fixed code. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
 
-Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. SQL stays inside the store.
+Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. It also lists the retained collection revisions, the tests with gaps, and the observed programs, which is everything `status` reports. SQL stays inside the store.
 
 The baseline lives at `target/ripple/baseline.sqlite` under the Cargo workspace unless `--baseline <path>` names another file. `cargo clean` removes it with the other build outputs.
 
@@ -182,7 +182,7 @@ The baseline lives at `target/ripple/baseline.sqlite` under the Cargo workspace 
 | Justifies | [REQ-BASELINE-IDENTITY](#01MAN08931BAS59BQG557JZEE8) |
 | Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
 
-The identity is a SHA-256 digest of the database format version, path base, context, comparison point, and every test's evidence, in one canonical order. It leaves out the time of the refresh and every local path. The model computes it. No caller can set it.
+The identity is a SHA-256 digest of the database format version, path base, context, comparison point, and every test's evidence, in one canonical order. The comparison point includes the stored items of each Rust file, since they decide what a later comparison finds. It leaves out the time of the refresh and every local path. The model computes it. No caller can set it.
 
 The store writes the identity into the header, so `status` reads it without loading the coverage. Loading the whole value recomputes the identity and rejects a snapshot that does not match.
 

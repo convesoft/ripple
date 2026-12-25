@@ -206,6 +206,6 @@ paths = ["packages/**"]
 filterset = "binary(host)"
 ```
 
-Mara keeps its cargo-affected rules in the same place, so moving them means renaming one table. An edit to this table changes the configuration and leaves the collection context as it was.
+Mara keeps its cargo-affected rules in the same place, so moving them means renaming one table. An edit to a path rule leaves the collection context as it was. Declaring an input adds a name to the context, so the next comparison reports it.
 
 - A separate `ripple.toml` would add a file to find in a nested workspace and a second place to look for test settings.

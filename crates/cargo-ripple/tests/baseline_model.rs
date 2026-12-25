@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
-    Baseline, Context, Hits, Identity, InputName, Mismatch, Refresh, Revision, TestCoverage,
+    Baseline, Context, Gap, Hits, Identity, InputName, Mismatch, Refresh, Revision, TestCoverage,
     TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
@@ -142,6 +142,21 @@ fn each_kind_of_evidence_changes_the_identity() {
         let name = InputName::Environment("TMPDIR".into());
         b.context.0.insert(name, Value::digest_of("/tmp"));
     });
+    change("stored items", &|b| {
+        // A damaged row keeps the digest of the file and changes what a comparison finds.
+        let Some(Input::Rust(original)) = b.inputs.get(&path("src/io.rs")).cloned() else {
+            panic!("no Rust input");
+        };
+        let mut other = RustSource::parse(path("src/io.rs"), b"pub fn read() -> u8 { 3 }\n");
+        other.content = original.content;
+        b.inputs.insert(path("src/io.rs"), Input::Rust(other));
+    });
+    change("unparsed input", &|b| {
+        let Some(Input::Rust(source)) = b.inputs.get_mut(&path("src/io.rs")) else {
+            panic!("no Rust input");
+        };
+        source.items = Err("unexpected token".into());
+    });
     change("covered item", &|b| {
         evidence(b, &|hits| {
             hits.items.insert(item("write"), BTreeSet::new());
@@ -162,7 +177,7 @@ fn each_kind_of_evidence_changes_the_identity() {
     });
     change("gap", &|b| {
         b.tests.get_mut(&test_id("reads")).unwrap().coverage = TestCoverage::Missing {
-            reasons: vec!["attempt 1 left no profile".into()],
+            gaps: [Gap::NoProfile].into(),
         };
     });
     change("test", &|b| {
@@ -265,28 +280,29 @@ fn the_attempts_of_a_test_combine_into_one_outcome() {
 
     let retried = TestCoverage::of(&[AttemptCoverage::Missing, read.clone()], &snapshot);
     assert_eq!(items(&retried), [item("read")]);
-    let TestCoverage::Incomplete { reasons, .. } = retried else {
+    let TestCoverage::Incomplete { gaps, .. } = retried else {
         panic!("a lost attempt cannot give complete coverage");
     };
-    assert_eq!(reasons, ["attempt 1 left no profile"]);
+    assert_eq!(gaps, [Gap::NoProfile].into());
 
     let recovered = TestCoverage::of(&[read, partial], &snapshot);
     assert_eq!(items(&recovered), [item("read"), item("write")]);
-    let TestCoverage::Incomplete { reasons, .. } = recovered else {
+    let TestCoverage::Incomplete { gaps, .. } = recovered else {
         panic!("a truncated profile cannot give complete coverage");
     };
-    assert_eq!(reasons, ["attempt 2: one profile is truncated"]);
+    assert_eq!(gaps, [Gap::PartialProfile].into());
 
     let lost = TestCoverage::of(&[AttemptCoverage::Missing, unusable], &snapshot);
-    let reasons = vec![
-        "attempt 1 left no profile".to_owned(),
-        "attempt 2: malformed profile".to_owned(),
-    ];
-    assert_eq!(lost, TestCoverage::Missing { reasons });
-    assert!(matches!(
-        TestCoverage::of(&[], &snapshot),
-        TestCoverage::Missing { .. }
-    ));
+    let gaps = BTreeSet::from([Gap::NoProfile, Gap::UnusableProfile]);
+    assert_eq!(lost, TestCoverage::Missing { gaps });
+    // The diagnostic names a profile by process ID. It differs on each run.
+    let again = AttemptCoverage::Unusable("12345-0.profraw: malformed".into());
+    assert_eq!(
+        lost,
+        TestCoverage::of(&[AttemptCoverage::Missing, again], &snapshot)
+    );
+    let none = TestCoverage::of(&[], &snapshot);
+    assert!(matches!(none, TestCoverage::Missing { .. }));
 }
 
 // @mara verifies ADR-BASELINE-VALUE
@@ -303,12 +319,62 @@ fn stored_hits_name_no_local_directory() {
         .into(),
     };
 
-    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(coverage)], &snapshot);
+    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(coverage.clone())], &snapshot);
     let hits = hits(&stored);
     assert_eq!(hits.items.keys().collect::<Vec<_>>(), [&item("read")]);
     assert_eq!(hits.programs, [program()].into());
     // An item that the snapshot lacks falls back to its file.
     assert_eq!(hits.files, [path("build.rs"), path("src/io.rs")].into());
+    // The hit outside the root has no portable name, so the coverage cannot be complete.
+    let TestCoverage::Incomplete { gaps, .. } = &stored else {
+        panic!("a hit outside the root was dropped: {stored:?}");
+    };
+    assert_eq!(*gaps, [Gap::OutsideRoot].into());
+
+    let inside = Coverage {
+        unmapped: [PathBuf::from("/home/a/project/build.rs")].into(),
+        ..coverage
+    };
+    let stored = TestCoverage::of(&[AttemptCoverage::Recorded(inside)], &snapshot);
+    assert!(matches!(stored, TestCoverage::Complete(_)));
+}
+
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn the_header_summarizes_what_status_reports() {
+    let mut baseline = baseline("/project");
+    baseline.refresh.revision = Some(revision('b'));
+    let mut ran_program = ran(&["write"]);
+    ran_program.programs.insert(program());
+    let snapshot = snapshot("/project", SOURCE);
+    let partial = TestEvidence {
+        coverage: TestCoverage::of(
+            &[
+                AttemptCoverage::Recorded(ran_program),
+                AttemptCoverage::Missing,
+            ],
+            &snapshot,
+        ),
+        origin: Some(revision('b')),
+    };
+    let missing = TestEvidence {
+        coverage: TestCoverage::of(&[AttemptCoverage::Missing], &snapshot),
+        origin: None,
+    };
+    baseline.tests.insert(test_id("writes"), partial);
+    baseline.tests.insert(test_id("exits"), missing);
+
+    let header = baseline.header();
+    assert_eq!(header.identity, baseline.identity());
+    assert_eq!(header.refresh.revision, Some(revision('b')));
+    // The retained coverage of `reads` still names the collection at the older revision.
+    assert_eq!(header.origins, [revision('a'), revision('b')].into());
+    assert_eq!(header.programs, [program()].into());
+    let gaps = BTreeMap::from([
+        (test_id("exits"), BTreeSet::from([Gap::NoProfile])),
+        (test_id("writes"), BTreeSet::from([Gap::NoProfile])),
+    ]);
+    assert_eq!(header.gaps, gaps);
 }
 
 #[test]

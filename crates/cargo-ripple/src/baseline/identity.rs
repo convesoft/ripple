@@ -1,13 +1,15 @@
 //! One digest over the evidence of a snapshot, in an order that no machine changes.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{Baseline, FORMAT_VERSION, Hits, Revision, TestCoverage, Value};
+use super::{Baseline, FORMAT_VERSION, Gap, Hits, Revision, TestCoverage, Value};
 use crate::build::ArtifactId;
+use crate::items::rust::{Positions, Reach, RustSource};
 use crate::items::workspace::Input;
 
 /// Names the comparison point, coverage, context and observed programs of one snapshot.
@@ -23,12 +25,11 @@ impl Identity {
             _ => None,
         };
         let mut bytes = [0; 32];
-        let mut pairs = text.as_bytes().chunks_exact(2);
         if text.len() != 64 {
             return None;
         }
-        for (byte, pair) in bytes.iter_mut().zip(&mut pairs) {
-            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        for (byte, [high, low]) in bytes.iter_mut().zip(text.as_bytes().as_chunks().0) {
+            *byte = digit(*high)? << 4 | digit(*low)?;
         }
         Some(Self(bytes))
     }
@@ -61,9 +62,58 @@ impl Encoder {
         self.bytes(revision.map_or("", Revision::as_str));
     }
 
-    fn reasons(&mut self, reasons: &[String]) {
-        self.number(reasons.len());
-        reasons.iter().for_each(|reason| self.bytes(reason));
+    fn optional(&mut self, bytes: Option<&[u8]>) {
+        self.number(usize::from(bytes.is_some()));
+        self.bytes(bytes.unwrap_or_default());
+    }
+
+    fn gaps(&mut self, gaps: &BTreeSet<Gap>) {
+        self.number(gaps.len());
+        for gap in gaps {
+            self.number(match gap {
+                Gap::NoProfile => 0,
+                Gap::UnusableProfile => 1,
+                Gap::PartialProfile => 2,
+                Gap::OutsideRoot => 3,
+            });
+        }
+    }
+
+    fn positions(&mut self, positions: &Positions) {
+        self.optional(positions.explicit.as_deref());
+        self.optional(positions.opaque.as_deref());
+    }
+
+    /// Everything that a comparison with a later version of the file reads.
+    fn rust(&mut self, source: &RustSource) {
+        self.bytes(source.content.as_bytes());
+        let Ok(items) = &source.items else {
+            // The parser's message explains the failure and decides nothing.
+            return self.number(0);
+        };
+        self.number(1);
+        self.bytes(items.outside.as_bytes());
+        self.positions(&items.outside_positions);
+        self.number(items.functions.len());
+        for function in &items.functions {
+            self.bytes(&function.item.id.qualified_name);
+            self.bytes(function.item.hash.as_bytes());
+            let range = function.item.byte_range();
+            self.number(range.start);
+            self.number(range.end);
+            self.number(function.reach.len());
+            for reach in &function.reach {
+                self.number(match reach {
+                    Reach::CompileTime => 0,
+                    Reach::AttributeMacro => 1,
+                    Reach::LocalDeclaration => 2,
+                });
+            }
+            self.positions(&function.positions);
+            self.number(function.macro_scope.map_or(0, |scope| scope + 1));
+            self.bytes(function.context.as_bytes());
+            self.bytes(function.resolution.as_bytes());
+        }
     }
 
     fn hits(&mut self, hits: &Hits) {
@@ -114,13 +164,16 @@ pub(super) fn of(baseline: &Baseline) -> Identity {
     encoder.number(baseline.inputs.len());
     for (path, input) in &baseline.inputs {
         encoder.path(path.as_path());
-        // The items of a Rust file follow from its content and the collector build.
-        let (kind, content) = match input {
-            Input::Rust(source) => (0, &source.content),
-            Input::Other(content) => (1, content),
-        };
-        encoder.number(kind);
-        encoder.bytes(content.as_bytes());
+        match input {
+            Input::Rust(source) => {
+                encoder.number(0);
+                encoder.rust(source);
+            }
+            Input::Other(content) => {
+                encoder.number(1);
+                encoder.bytes(content.as_bytes());
+            }
+        }
     }
 
     encoder.number(baseline.tests.len());
@@ -134,14 +187,14 @@ pub(super) fn of(baseline: &Baseline) -> Identity {
                 encoder.number(0);
                 encoder.hits(hits);
             }
-            TestCoverage::Incomplete { known, reasons } => {
+            TestCoverage::Incomplete { known, gaps } => {
                 encoder.number(1);
                 encoder.hits(known);
-                encoder.reasons(reasons);
+                encoder.gaps(gaps);
             }
-            TestCoverage::Missing { reasons } => {
+            TestCoverage::Missing { gaps } => {
                 encoder.number(2);
-                encoder.reasons(reasons);
+                encoder.gaps(gaps);
             }
         }
     }

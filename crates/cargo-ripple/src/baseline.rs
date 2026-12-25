@@ -41,13 +41,22 @@ pub struct Refresh {
     pub revision: Option<Revision>,
 }
 
-/// What a reader needs to identify a snapshot and check its compatibility.
+/// What `status` reports. A reader gets it without loading the coverage.
+///
+/// A stored snapshot always has [`FORMAT_VERSION`]. The store reports any other version as an
+/// error before it reads the rest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Header {
     pub identity: Identity,
     pub path_base: PathBuf,
     pub context: Context,
     pub refresh: Refresh,
+    /// The revisions of the collections that supplied the coverage of at least one test.
+    pub origins: BTreeSet<Revision>,
+    /// The tests without complete coverage, each with what is known to be lost.
+    pub gaps: BTreeMap<TestId, BTreeSet<Gap>>,
+    /// Every program that at least one test ran.
+    pub programs: BTreeSet<ArtifactId>,
 }
 
 /// A full Git object ID in lowercase hexadecimal.
@@ -83,12 +92,27 @@ pub enum TestCoverage {
     /// These hits are real, but others are known to be lost.
     Incomplete {
         known: Hits,
-        reasons: Vec<String>,
+        gaps: BTreeSet<Gap>,
     },
     /// No attempt left a usable profile.
     Missing {
-        reasons: Vec<String>,
+        gaps: BTreeSet<Gap>,
     },
+}
+
+/// Why hits are lost. The same loss gives the same value on every machine. A diagnostic that
+/// names a local file or a process belongs in the output of the collection.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Gap {
+    /// An attempt left no profile.
+    NoProfile,
+    /// No profile of an attempt was readable.
+    UnusableProfile,
+    /// Some profiles of an attempt were unreadable.
+    PartialProfile,
+    /// A hit names a file outside the root, for example through `--remap-path-prefix`. No
+    /// input can stand for that file.
+    OutsideRoot,
 }
 
 /// What a test and the programs it started ran, in portable terms.
@@ -109,11 +133,31 @@ impl Baseline {
     }
 
     pub fn header(&self) -> Header {
+        let mut gaps = BTreeMap::new();
+        let mut programs = BTreeSet::new();
+        for (test, evidence) in &self.tests {
+            let (hits, lost) = match &evidence.coverage {
+                TestCoverage::Complete(hits) => (Some(hits), None),
+                TestCoverage::Incomplete { known, gaps } => (Some(known), Some(gaps)),
+                TestCoverage::Missing { gaps } => (None, Some(gaps)),
+            };
+            programs.extend(hits.into_iter().flat_map(|hits| &hits.programs).cloned());
+            if let Some(lost) = lost {
+                gaps.insert(test.clone(), lost.clone());
+            }
+        }
+        let origins = self
+            .tests
+            .values()
+            .filter_map(|evidence| evidence.origin.clone());
         Header {
             identity: self.identity(),
             path_base: self.path_base.clone(),
             context: self.context.clone(),
             refresh: self.refresh.clone(),
+            origins: origins.collect(),
+            gaps,
+            programs,
         }
     }
 }
@@ -126,43 +170,42 @@ impl TestCoverage {
     pub fn of(attempts: &[AttemptCoverage], snapshot: &WorkspaceSnapshot) -> Self {
         let mut known = Hits::default();
         let mut usable = false;
-        let mut reasons = Vec::new();
+        let mut gaps = BTreeSet::new();
         if attempts.is_empty() {
-            reasons.push("no attempt was recorded".to_owned());
+            gaps.insert(Gap::NoProfile);
         }
-        for (index, attempt) in attempts.iter().enumerate() {
-            let number = index + 1;
-            match attempt {
-                AttemptCoverage::Recorded(coverage) => {
-                    usable = true;
-                    known.add(coverage, snapshot);
-                }
-                AttemptCoverage::Incomplete {
-                    known: part,
-                    reason,
-                } => {
-                    usable = true;
-                    known.add(part, snapshot);
-                    reasons.push(format!("attempt {number}: {reason}"));
+        for attempt in attempts {
+            let coverage = match attempt {
+                AttemptCoverage::Recorded(coverage) => coverage,
+                AttemptCoverage::Incomplete { known, .. } => {
+                    gaps.insert(Gap::PartialProfile);
+                    known
                 }
                 AttemptCoverage::Missing => {
-                    reasons.push(format!("attempt {number} left no profile"));
+                    gaps.insert(Gap::NoProfile);
+                    continue;
                 }
-                AttemptCoverage::Unusable(reason) => {
-                    reasons.push(format!("attempt {number}: {reason}"));
+                AttemptCoverage::Unusable(_) => {
+                    gaps.insert(Gap::UnusableProfile);
+                    continue;
                 }
+            };
+            usable = true;
+            if !known.add(coverage, snapshot) {
+                gaps.insert(Gap::OutsideRoot);
             }
         }
-        match (usable, reasons.is_empty()) {
+        match (usable, gaps.is_empty()) {
             (true, true) => Self::Complete(known),
-            (true, false) => Self::Incomplete { known, reasons },
-            (false, _) => Self::Missing { reasons },
+            (true, false) => Self::Incomplete { known, gaps },
+            (false, _) => Self::Missing { gaps },
         }
     }
 }
 
 impl Hits {
-    fn add(&mut self, coverage: &Coverage, snapshot: &WorkspaceSnapshot) {
+    /// `false` if a hit names a file outside the root, which nothing here can record.
+    fn add(&mut self, coverage: &Coverage, snapshot: &WorkspaceSnapshot) -> bool {
         for id in &coverage.items {
             let hashes: BTreeSet<_> = match snapshot.inputs.get(&id.source) {
                 Some(Input::Rust(source)) => source
@@ -182,12 +225,14 @@ impl Hits {
             }
         }
         self.programs.extend(coverage.programs.iter().cloned());
-        // A path outside the root belongs to the toolchain or a dependency. No input names it,
-        // and the context covers both.
-        let inside = coverage
-            .unmapped
-            .iter()
-            .filter_map(|path| SourcePath::new(path.strip_prefix(&snapshot.root).ok()?));
-        self.files.extend(inside);
+        let mut inside = true;
+        for path in &coverage.unmapped {
+            let relative = path.strip_prefix(&snapshot.root).ok();
+            match relative.and_then(SourcePath::new) {
+                Some(file) => drop(self.files.insert(file)),
+                None => inside = false,
+            }
+        }
+        inside
     }
 }

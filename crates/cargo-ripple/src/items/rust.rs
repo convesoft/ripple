@@ -49,10 +49,10 @@ pub struct Function {
     pub macro_scope: Option<usize>,
     /// A digest of the enclosing module attributes and `impl` or `trait` headers. It tells apart
     /// definitions that share an ID, such as methods of one type under opposite `cfg`s.
-    pub(super) context: ItemHash,
+    pub(crate) context: ItemHash,
     /// A digest of what decides whether a call can resolve to this function: its context,
     /// visibility, receiver, and the conditions that make either available.
-    pub(super) resolution: ItemHash,
+    pub(crate) resolution: ItemHash,
 }
 
 /// Why an edit to a function can affect code that never executes it.
