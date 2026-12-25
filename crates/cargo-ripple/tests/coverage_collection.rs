@@ -266,6 +266,14 @@ fn child_then_replaced() {
 fn helper() {}
 
 #[test]
+fn self_exec() {
+    assert_eq!(engine::in_library(), 1);
+    // The replacement keeps both the PID and the build ID.
+    let mut replacement = Command::new(std::env::current_exe().unwrap());
+    panic!("{}", replacement.args(["--exact", "helper"]).exec());
+}
+
+#[test]
 fn same_binary_child_then_replaced() {
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "helper"])
@@ -412,6 +420,7 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
         "replaced",
         "retried",
         "same_binary_child_then_replaced",
+        "self_exec",
     ];
     let tests = names.map(|name| test("calls", name));
     let nextest = built.nextest(&["--test", "calls"]);
@@ -489,6 +498,13 @@ fn copies_libraries_and_retries_keep_their_own_coverage() {
     assert!(known.items.contains(&item(MAIN, "read")));
     assert!(!known.items.contains(&item(CALLS, replaced)));
 
+    let [AttemptCoverage::Incomplete { known, reason }] = attempts("self_exec") else {
+        panic!("{:?}", attempts("self_exec"))
+    };
+    assert!(reason.contains("self_exec"), "{reason}");
+    assert!(known.items.contains(&item(CALLS, "helper")));
+    assert!(!known.items.contains(&item(CALLS, "self_exec")));
+
     let stray = fs::read_dir(built.root.join("app"))
         .unwrap()
         .any(|entry| entry.unwrap().path().extension() == Some("profraw".as_ref()));
@@ -509,6 +525,38 @@ fn plain_workspace() -> Project {
 
 fn set(tests: &[TestId]) -> BTreeSet<TestId> {
     tests.iter().cloned().collect()
+}
+
+// @mara verifies REQ-ATTRIBUTION
+#[test]
+fn a_remapped_hit_stays_visible_even_if_the_destination_exists() {
+    let mut project = plain_workspace();
+    let source = project.base.join("ws");
+    let copy = project.base.join("copy");
+    let path = "tests/first.rs";
+    fs::create_dir_all(copy.join("tests")).unwrap();
+    fs::copy(source.join(path), copy.join(path)).unwrap();
+    let remap = format!(
+        "--remap-path-prefix={}={}",
+        source.display(),
+        copy.display()
+    );
+    project
+        .environment
+        .insert("CARGO_ENCODED_RUSTFLAGS".into(), remap.into());
+    let built = project.build(&["--test", "first"]);
+    let one = test("first", "one");
+    let result = built
+        .collect(
+            &built.nextest(&["--test", "first"]),
+            std::slice::from_ref(&one),
+            &[],
+        )
+        .unwrap();
+    assert!(result.tests[&one].passed);
+    let hits = recorded(&result.tests[&one].attempts[0]);
+    assert_eq!(hits.unmapped, [copy.join(path)].into());
+    assert!(hits.items.is_empty());
 }
 
 // @mara verifies REQ-EXECUTED-SET
@@ -624,6 +672,23 @@ fn conflicting_runners_and_bypassing_wrappers_stop_collection() {
     let message = conflict(&host);
     assert!(message.contains("cfg(unix)"), "{message}");
     assert!(!message.contains("TOKEN"), "{message}");
+    // Nextest evaluates platform flags independently of rustc's debug profile.
+    let runner = project.script(
+        "runner",
+        "#!/bin/sh\nif [ -n \"$NEXTEST_TEST_NAME\" ]; then : > \"$SCRATCH/ran\"; fi\nexec \"$@\"\n",
+    );
+    project.write(
+        "ws/.cargo/config.toml",
+        &format!("[target.'cfg(not(debug_assertions))']\nrunner = [{runner:?}]\n"),
+    );
+    let suite = host.discover().unwrap();
+    let ran = project.base.join("ran");
+    assert!(!ran.exists());
+    assert!(suite.plan(plan).run_command().status().unwrap().success());
+    assert!(ran.exists(), "ordinary nextest must use the runner");
+    let message = conflict(&host);
+    assert!(message.contains("cfg(not(debug_assertions))"), "{message}");
+
     // A runner for another platform is no conflict.
     file("windows");
     built.collect(&host, plan, &[]).unwrap();

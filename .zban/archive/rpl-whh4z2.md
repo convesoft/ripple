@@ -57,3 +57,9 @@ Two extended integration tests failed at `ab93707`. The first starts another tes
 The second passes `-vPchild` to nextest. Ripple now reads the same inherited JUnit file as it does for `-P child`. Matching any `P` in a short option would misread package or feature names.
 
 All 59 cases passed after both changes. A separate disposable check ran identically named tests in a package’s library and executable. Each result contained only its own functions and test binary.
+
+Three regressions failed at `23d9818` and passed after the fixes. The full suite now has 60 cases.
+
+- Ordinary nextest used a runner under `cfg(not(debug_assertions))` that collection silently displaced. Ripple now evaluates runner conditions with `target-spec` against the platforms in the nextest inventory. Asking rustc for its debug build flags gave a different answer.
+- An existing copy of a remapped source file fell outside the build inputs. Ripple keeps the unresolved hit in `unmapped`. File existence alone cannot identify external code.
+- A test replaced itself with another test from the same binary. The PID and build ID matched, but LLVM reported zero calls to the named test function. Ripple marks the attempt incomplete and retains the helper’s hits. This check needs a matching function symbol. An exec that runs the same test again can still leave indistinguishable evidence.

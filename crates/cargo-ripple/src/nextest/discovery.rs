@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 
 use serde::Deserialize;
+use target_spec::summaries::PlatformSummary;
 
 use super::{TestBinaryId, TestId};
 use crate::PackageName;
@@ -428,13 +429,8 @@ pub(crate) struct Platforms {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct BuildPlatform {
-    pub platform: Platform,
+    pub platform: PlatformSummary,
     pub libdir: LibraryDirectory,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Platform {
-    pub triple: String,
 }
 
 /// The toolchain's `lib/rustlib/<triple>/lib`.

@@ -14,11 +14,11 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::AttemptId;
-use super::runner::{Profiles, toolchain_path};
+use super::runner::Profiles;
 use crate::build::{ArtifactId, BuildOutput};
 use crate::items::rust::RustSource;
 use crate::items::{ItemId, SourcePath};
-use crate::nextest::{Platforms, TestBinaryId};
+use crate::nextest::{Platforms, TestBinaryId, TestId};
 
 /// What a test process and its instrumented descendants ran.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -27,8 +27,8 @@ pub struct Coverage {
     /// Test binaries, executables and examples that ran, including as copies. Loading a shared
     /// library does not count as running a program that links it.
     pub programs: BTreeSet<ArtifactId>,
-    /// Local files with hits that match no known item. The code can come from a macro outside
-    /// every function, the file may not parse, or it lies outside the item root.
+    /// Files with hits that match no known item. This includes macros outside every
+    /// function, generated code and source paths rewritten by the compiler.
     pub unmapped: BTreeSet<PathBuf>,
 }
 
@@ -81,6 +81,8 @@ struct ExportData {
 
 #[derive(Deserialize)]
 struct ExportFunction {
+    name: String,
+    count: u64,
     filenames: Vec<PathBuf>,
     regions: Vec<Region>,
 }
@@ -91,11 +93,38 @@ struct Region(usize, usize, usize, usize, u64, usize, IgnoredAny, u64);
 
 const CODE_REGION: u64 = 0;
 
+impl Export {
+    /// A test can replace itself with the same binary running a different test.
+    /// Even the PID and build ID agree then. A zero count for the named test
+    /// shows that its profile is missing. A custom harness may have no such symbol.
+    fn missed_test(&self, test: &str) -> bool {
+        let mut found = false;
+        for function in self.data.iter().flat_map(|data| &data.functions) {
+            let name = format!("{:#}", rustc_demangle::demangle(&function.name));
+            if name.split_once("::").is_some_and(|(_, path)| path == test) {
+                if function.count > 0 {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+}
+
 impl Mapper {
     // @mara implements ADR-BUILD-IDS
     pub fn new(platforms: &Platforms, output: &BuildOutput, root: &Path) -> io::Result<Self> {
+        let tools = platforms
+            .host
+            .libdir
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| io::Error::other("nextest could not locate the Rust toolchain"))?
+            .join("bin");
         let tool = |name: &str| {
-            let path = toolchain_path(platforms, &format!("bin/{name}"), 1)?;
+            let path = tools.join(name);
             if path.is_file() {
                 return Ok(path);
             }
@@ -146,10 +175,7 @@ impl Mapper {
                 let Some((attempt, profiles)) = next else {
                     return Ok(mapped);
                 };
-                mapped.push((
-                    attempt.clone(),
-                    self.attempt(&attempt.test.binary, profiles)?,
-                ));
+                mapped.push((attempt.clone(), self.attempt(&attempt.test, profiles)?));
             }
         };
         let workers = std::thread::available_parallelism()?.get();
@@ -167,7 +193,7 @@ impl Mapper {
     }
 
     // @mara implements REQ-ATTRIBUTION
-    fn attempt(&self, binary: &TestBinaryId, attempt: &Profiles) -> io::Result<AttemptCoverage> {
+    fn attempt(&self, test: &TestId, attempt: &Profiles) -> io::Result<AttemptCoverage> {
         let directory = &attempt.directory;
         let mut profiles = Vec::new();
         let mut empty = false;
@@ -213,6 +239,7 @@ impl Mapper {
             programs: objects.iter().filter_map(|o| o.program.clone()).collect(),
             ..Coverage::default()
         };
+        let mut missed_test = false;
         if !objects.is_empty() {
             let mut export = Command::new(&self.cov);
             // The filter drops the per-file summaries. The functions stay.
@@ -230,22 +257,28 @@ impl Mapper {
                 return Ok(unusable(&exported));
             }
             let export: Export = serde_json::from_slice(&exported.stdout)?;
+            missed_test = export.missed_test(&test.name);
             self.add_hits(&mut coverage, &export);
         }
 
         let known: BTreeSet<_> = self.objects.iter().map(|object| &object.build_id).collect();
         let reason = if ids.iter().any(|id| !known.contains(id)) {
-            "a program outside the instrumented build also wrote a profile"
+            "a program outside the instrumented build also wrote a profile".to_owned()
         } else if empty {
-            "a process left an empty profile"
-        } else if !self.has_test_profile(binary, attempt, &profiles, &objects)? {
-            "the test process left no profile"
+            "a process left an empty profile".to_owned()
+        } else if !self.has_test_profile(&test.binary, attempt, &profiles, &objects)? {
+            "the test process left no profile".to_owned()
+        } else if missed_test {
+            format!(
+                "the profile contains no hits for test function {}",
+                test.name
+            )
         } else {
             return Ok(AttemptCoverage::Recorded(coverage));
         };
         Ok(AttemptCoverage::Incomplete {
             known: coverage,
-            reason: reason.to_owned(),
+            reason,
         })
     }
 
@@ -293,12 +326,13 @@ impl Mapper {
                 let Some(path) = function.filenames.get(file) else {
                     continue;
                 };
-                let source = files.entry(path).or_insert_with(|| self.locate(path));
-                let Ok(source) = source else {
-                    coverage.unmapped.insert(path.clone());
-                    continue;
-                };
+                // A remapped path can name a real file outside the build inputs.
+                // Its existence does not establish that the hit was external.
+                let source = files
+                    .entry(path)
+                    .or_insert_with(|| self.sources.get_key_value(&path.canonicalize().ok()?));
                 let Some((path, source)) = *source else {
+                    coverage.unmapped.insert(path.clone());
                     continue;
                 };
                 let range = source.range((line, column), (end_line, end_column));
@@ -314,15 +348,6 @@ impl Mapper {
                 }
             }
         }
-    }
-
-    /// `Ok(None)` for external or generated code. An error means that the file is gone or its
-    /// path was rewritten, for example by `--remap-path-prefix`.
-    fn locate(&self, path: &Path) -> io::Result<Option<(&PathBuf, &Source)>> {
-        if path.starts_with("/rustc") {
-            return Ok(None);
-        }
-        Ok(self.sources.get_key_value(&path.canonicalize()?))
     }
 }
 

@@ -10,10 +10,9 @@ use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 
-use cargo_platform::{Cfg, Platform};
 use serde::{Deserialize, Serialize};
+use target_spec::TargetSpec;
 use tempfile::TempDir;
 
 use super::AttemptId;
@@ -153,8 +152,8 @@ pub(super) fn configured(suite: &TestSuite) -> io::Result<Option<String>> {
     }
 
     let nextest = suite.nextest();
-    let triples = triples(suite.platforms());
-    for triple in &triples {
+    let platforms = suite.platforms();
+    for triple in triples(platforms) {
         let name = format!(
             "CARGO_TARGET_{}_RUNNER",
             triple.to_ascii_uppercase().replace('-', "_")
@@ -175,19 +174,21 @@ pub(super) fn configured(suite: &TestSuite) -> io::Result<Option<String>> {
     let config: Config = serde_json::from_slice(&stdout("cargo config get", command)?)?;
     let runners: Vec<_> = config
         .target
-        .iter()
+        .into_iter()
         .filter(|(_, settings)| settings.get("runner").is_some())
         .map(|(table, _)| table)
         .collect();
     if runners.is_empty() {
         return Ok(None);
     }
-    for triple in &triples {
-        let conditions = conditions(suite, triple)?;
+    // Nextest evaluates runner conditions against its listed platforms. Rustc's
+    // build flags (for example debug_assertions) can give a different answer.
+    for build in std::iter::once(&platforms.host).chain(&platforms.targets) {
+        let platform = build.platform.to_platform().map_err(io::Error::other)?;
         for table in &runners {
             // An unreadable condition counts as a conflict.
-            let applies = Platform::from_str(table)
-                .map_or(true, |platform| platform.matches(triple, &conditions));
+            let applies = TargetSpec::new(table.clone())
+                .map_or(true, |spec| spec.eval(&platform) == Some(true));
             if applies {
                 return Ok(Some(format!("target.'{table}'.runner")));
             }
@@ -196,33 +197,7 @@ pub(super) fn configured(suite: &TestSuite) -> io::Result<Option<String>> {
     Ok(None)
 }
 
-/// The `cfg` values of a platform.
-fn conditions(suite: &TestSuite, triple: &str) -> io::Result<Vec<Cfg>> {
-    let mut command = Command::new(toolchain_path(suite.platforms(), "bin/rustc", 4)?);
-    command.args(["--print=cfg", "--target", triple]);
-    String::from_utf8_lossy(&stdout("rustc --print=cfg", command)?)
-        .lines()
-        .map(|line| Cfg::from_str(line).map_err(io::Error::other))
-        .collect()
-}
-
-/// A path in the toolchain that built the tests, `depth` levels above its library directory.
-pub(super) fn toolchain_path(
-    platforms: &Platforms,
-    path: &str,
-    depth: usize,
-) -> io::Result<PathBuf> {
-    platforms
-        .host
-        .libdir
-        .path
-        .as_deref()
-        .and_then(|libdir| libdir.ancestors().nth(depth))
-        .map(|directory| directory.join(path))
-        .ok_or_else(|| io::Error::other("nextest could not locate the Rust toolchain"))
-}
-
-pub(super) fn stdout(name: &str, mut command: Command) -> io::Result<Vec<u8>> {
+fn stdout(name: &str, mut command: Command) -> io::Result<Vec<u8>> {
     let output = command.output()?;
     if output.status.success() {
         return Ok(output.stdout);
