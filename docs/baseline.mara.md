@@ -26,7 +26,7 @@ A separate context file can come from a different collection. Updating a last-us
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-PATH-BASE |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Resolve stored paths, path rules, and changed paths against the same reported root. Use the repository root in Git, including for a nested Cargo workspace. Without Git, use the workspace root. Copying the baseline to a matching workspace at another absolute path preserves the selection. Reject a mixture of path bases.
@@ -40,7 +40,7 @@ Resolve stored paths, path rules, and changed paths against the same reported ro
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-CONTEXT |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
@@ -56,7 +56,7 @@ For example, Mara declares `TMPDIR` and the Soufflé executable as inputs. A cha
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-PUBLISH-BASELINE |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 Publish a replacement atomically after the build, tests, coverage checks, and save succeed. Readers and copies see one complete snapshot. A competing writer cannot overwrite a newer collection with stale results.
@@ -72,7 +72,7 @@ A refusal, failed build, failed test, interrupted collection, or failed write le
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-READ-ONLY |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
 The commands `status`, `select`, and `run` leave the baseline unchanged. They create no database, journal, `-wal`, or `-shm` file, even temporarily. Ripple adds no coverage instrumentation to ordinary runs.
@@ -86,7 +86,7 @@ The commands `status`, `select`, and `run` leave the baseline unchanged. They cr
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-BASELINE-IDENTITY |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 Report the same baseline identity for the same published snapshot. A replacement that changes the comparison point, coverage, context, or executable evidence changes that identity, even at the same commit. A caller can compare the identity used for selection with the one it used for its cache key.
