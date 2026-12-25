@@ -449,10 +449,6 @@ Ripple reads the results from nextest's JUnit report, as a collection does. If t
 
 On SIGINT or SIGTERM, Ripple stops the tools as a collection does and reports an `error`.
 
-Known limits:
-
-- A plan whose names exceed Linux's limit for all arguments of a command cannot start, and `run` reports an `error`.
-
 Rejected alternatives:
 
 - Exit status 4 after a full suite that passed would make a caller run the suite twice.

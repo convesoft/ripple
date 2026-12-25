@@ -30,6 +30,7 @@ syn = { version = "3.0.10", default-features = false, features = ["full", "parsi
 target-spec = { version = "3.8.0", features = ["summaries", "custom"] }
 tempfile = "3"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 rustix = { version = "1.1.7", features = ["pty"] }

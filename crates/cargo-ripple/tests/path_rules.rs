@@ -168,7 +168,9 @@ fn both_sides_of_a_rename_select_a_binary_and_named_tests_in_a_nested_workspace(
         planned,
         [&HOST[..], &INTERRUPTS, &["cli::signals starts"]].concat()
     );
-    let output = plan.run_command().output().unwrap();
+    let config = plan.nextest_config(&dir.path().join("rust")).unwrap();
+    let mut run = plan.run_command(&config, dir.path()).unwrap();
+    let output = run.output().unwrap();
     let report = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{report}");
     assert!(report.contains("5 tests run: 5 passed"), "{report}");

@@ -193,12 +193,26 @@ Both inventories cover the packages, targets, and features the caller requests. 
 
 At execution, replace the user's filters with the planned identities and include ignored tests. Discovery has already applied the profile and filters, and applying a partition again would drop planned tests. Keep the profile for its other settings.
 
-Linux limits one argument to 128 KiB. Split a large plan across several `-E` options. Nextest runs their union, which is the plan because no user expression remains.
+Pass a small plan in one `-E` option for each binary. Nextest runs their union, which is the plan because no user expression remains.
+
+Linux limits one argument to 128 KiB, and all arguments and the environment together. Nextest reads a filterset from a file only in its configuration. For a plan above 100 KiB, copy the user's configuration file, add the plan, and pass the copy with `--config-file`. In the copy, the first override of the active profile applies to every platform and has the plan as its `default-filter`. No inherited profile, other override, or tool configuration comes before it, so the plan is the only filter.
+
+Name the active profile with `--profile` in such a run. Nextest prefers this option to `NEXTEST_PROFILE` and to `MIRI_SYSROOT`, which selects `default-miri`. No nextest command reports the profile it picks, so Ripple applies the same order. If a later nextest picks another profile, the run takes the other settings of the profile that Ripple named, but still runs only the plan.
+
+Change nothing else in the copy. Nextest runs setup scripts in the order of the file, so the order of its tables has a meaning. Only the user can read the copy, since the original can be private.
+
+Read the configuration once for each execution. The copy and the check of the JUnit destination use the same content. Nextest itself reads the user's file for a small plan, and tool configurations for any plan, so an edit during the start can still go unnoticed there.
+
+In a run of a large plan, `default()` in the user's own overrides stands for the plan. This differs only if the caller passes `--ignore-default-filter`, since every other planned test already matches the default filter of the profile. Small plans keep `-E` for this reason.
 
 Rejected alternatives:
 
 - Combining the user's expressions with the plan requires parsing nextest's name filters, partitions, and ignored-test options.
-- Writing the plan to a profile's default filter lets another profile replace it.
+- Writing the plan to the `default-filter` of a fixed profile, or to a tool configuration, lets another profile or the user's file replace it.
+- A profile of Ripple's own in a tool configuration can inherit from the active one and leaves the user's file alone. Tests and setup scripts would then see its name in `NEXTEST_PROFILE`, so a large plan could behave differently from a small one.
+- Passing the user's file as a tool configuration below Ripple's own fails, because nextest accepts experimental features such as setup scripts only from the user's own file.
+- Naming a whole binary instead of its tests shortens a full suite, but not a selection. It also runs a test that was added after the listing.
+- Several nextest runs would each apply `--max-fail` and setup scripts, and write a separate report.
 
 ---
 

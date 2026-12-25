@@ -598,7 +598,9 @@ impl Project {
         let suite = nextest.discover().unwrap();
         let plan = suite.plan(&selected);
         assert_eq!(plan.tests(), &selected);
-        let output = plan.run_command().output().unwrap();
+        let config = plan.nextest_config(&self.root()).unwrap();
+        let mut run = plan.run_command(&config, &self.base).unwrap();
+        let output = run.output().unwrap();
         let log = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{log}");
         let count = selected.len();

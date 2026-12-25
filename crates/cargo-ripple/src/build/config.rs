@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::wrapper::{LINK_NAME, PLAN_NAME, PLAN_VERSION, Plan, is_under};
 use crate::PackageName;
-use crate::nextest::{Nextest, origin_base, run};
+use crate::nextest::{Nextest, joined, origin_base, run};
 
 /// Where and how the user would run Cargo.
 #[derive(Clone, Debug)]
@@ -240,7 +240,7 @@ impl BuildOptions {
     fn add_project_args(&self, command: &mut Command) {
         command.args(&self.global_args);
         if let Some(manifest) = &self.manifest_path {
-            command.arg("--manifest-path").arg(manifest);
+            command.arg(joined("--manifest-path", Some(manifest)));
         }
     }
 

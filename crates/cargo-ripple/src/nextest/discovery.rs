@@ -4,20 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use serde::Deserialize;
 use target_spec::summaries::PlatformSummary;
 
 use super::options::Options;
-use super::{Nextest, TestBinaryId, TestId};
+use super::{Nextest, NextestConfig, TestBinaryId, TestId};
 use crate::PackageName;
 use crate::collection::{CollectError, requested};
 use crate::process;
 
-/// Linux rejects a single argument of 128 KiB or more.
-const MAX_FILTERSET_BYTES: usize = 100 * 1024;
+/// A longer plan goes into a file. Linux rejects one argument of 128 KiB, and limits all arguments
+/// and the environment together.
+const MAX_ARGUMENT_BYTES: usize = 100 * 1024;
 
 /// One test binary with all its cases, including ignored and excluded ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -269,20 +270,38 @@ impl TestPlan<'_> {
         self.suite
     }
 
+    /// The configuration that nextest would use now. `workspace` is the root of the Cargo workspace.
+    pub fn nextest_config(&self, workspace: &Path) -> io::Result<NextestConfig> {
+        self.suite.nextest.nextest_config(workspace)
+    }
+
     /// The `cargo nextest run` command for exactly this plan. The caller can append options that
     /// do not filter tests. For an empty plan, nextest runs nothing and exits with status 4.
+    ///
+    /// `config` comes from [`Self::nextest_config`]. The command can need a file in `scratch`, so
+    /// this directory has to exist until nextest exits. Use it for one command.
     // @mara implements ADR-EXACT-EXECUTION
     // @mara implements ADR-TWO-INVENTORIES
-    pub fn run_command(&self) -> Command {
-        let mut command = self.suite.nextest.command("run");
-        command.args(["--ignore-default-filter", "--run-ignored", "all"]);
-        if self.suite.nextest.no_capture() {
+    pub fn run_command(&self, config: &NextestConfig, scratch: &Path) -> io::Result<Command> {
+        let nextest = &self.suite.nextest;
+        let sets = filtersets(&self.tests);
+        let mut command = if sets.iter().map(String::len).sum::<usize>() < MAX_ARGUMENT_BYTES {
+            let mut command = nextest.command("run");
+            command.arg("--ignore-default-filter");
+            for filterset in &sets {
+                command.args(["-E", filterset]);
+            }
+            command
+        } else {
+            let file = scratch.join("plan.toml");
+            let restricted = nextest.with_default_filter(config, &union(&sets), &file)?;
+            restricted.command("run")
+        };
+        command.args(["--run-ignored", "all"]);
+        if nextest.no_capture() {
             command.arg("--no-capture");
         }
-        for filterset in filtersets(&self.tests) {
-            command.args(["-E", &filterset]);
-        }
-        command
+        Ok(command)
     }
 }
 
@@ -326,35 +345,32 @@ fn matching_cases(
     Ok(matching)
 }
 
-/// Expressions whose union is exactly `tests`.
+/// Expressions whose union is exactly `tests`, one for each binary.
 fn filtersets(tests: &BTreeSet<TestId>) -> Vec<String> {
-    let mut sets: Vec<String> = Vec::new();
-    let mut previous = None;
+    let mut cases: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for test in tests {
         let case = format!("test(={})", escape(&test.name));
-        match sets.last_mut() {
-            Some(set)
-                if previous == Some(&test.binary)
-                    && set.len() + case.len() < MAX_FILTERSET_BYTES =>
-            {
-                set.push_str(" + ");
-                set.push_str(&case);
-            }
-            _ => {
-                if let Some(set) = sets.last_mut() {
-                    set.push(')');
-                }
-                let binary = escape(&test.binary.nextest_id);
-                sets.push(format!("binary_id(={binary}) & ({case}"));
-            }
+        cases.entry(&test.binary).or_default().push(case);
+    }
+    if cases.is_empty() {
+        return vec!["none()".into()];
+    }
+    let sets = cases.into_iter().map(|(binary, cases)| {
+        let binary = escape(&binary.nextest_id);
+        format!("binary_id(={binary}) & {}", union(&cases))
+    });
+    sets.collect()
+}
+
+/// Nested in halves, since a long flat expression overflows nextest's stack.
+fn union(sets: &[String]) -> String {
+    match sets {
+        [set] => format!("({set})"),
+        _ => {
+            let (left, right) = sets.split_at(sets.len() / 2);
+            format!("({} + {})", union(left), union(right))
         }
-        previous = Some(&test.binary);
     }
-    match sets.last_mut() {
-        Some(set) => set.push(')'),
-        None => sets.push("none()".into()),
-    }
-    sets
 }
 
 /// Custom harnesses can put filterset syntax in a test name.

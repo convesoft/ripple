@@ -217,7 +217,7 @@ impl Project {
         names
     }
 
-    /// Run the command. The baseline, everything beside it, and the lockfile stay as they are.
+    /// Run the command with a umask that lets others read new files. The baseline, everything beside it, and the lockfile stay as they are.
     fn untouched(&self, args: &[&str]) -> Output {
         let store = self.root().join(DEFAULT_PATH);
         // The time of the directory also shows a file that existed only for a moment.
@@ -226,7 +226,8 @@ impl Project {
             (listing(store.parent().unwrap()), lockfile)
         };
         let before = state();
-        let output = bounded(self.command(RIPPLE, args));
+        let shell = ["-c", "umask 022; exec \"$0\" \"$@\"", RIPPLE];
+        let output = bounded(self.command("sh", &[&shell, args].concat()));
         assert_eq!(before, state(), "{output:?}");
         self.assert_no_temporary_files();
         assert!(!self.base.join("profiled").exists());
@@ -259,6 +260,14 @@ impl Project {
             assert!(report[list].is_array(), "{report}");
         }
         (report, output)
+    }
+
+    /// Collect with a umask that lets others read new files.
+    fn collect(&self, args: &[&str]) -> Json {
+        let shell = ["-c", "umask 022; exec \"$0\" \"$@\"", RIPPLE, "collect"];
+        let output = bounded(self.command("sh", &[&shell, args].concat()));
+        let _ = fs::remove_file(self.base.join("profiled"));
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {output:?}"))
     }
 
     fn run(&self, args: &[&str]) -> Json {
@@ -780,4 +789,309 @@ fn an_interrupted_run_stops_its_tests_and_reports_an_error() {
     assert_no_results(&report, &ELIGIBLE);
     assert!(!Path::new("/proc").join(test).exists());
     project.assert_no_temporary_files();
+}
+
+/// `COUNT` tests with long names, since nextest compares each test with each planned name. Each
+/// records itself, and the first one records who can read the configuration of its nextest.
+const MANY: &str = r#"fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    if !args.iter().any(|arg| arg == "--list") {
+        let scratch = std::path::PathBuf::from(std::env::var("SCRATCH").unwrap());
+        let ran = std::fs::File::options().create(true).append(true).open(scratch.join("ran"));
+        let name = std::env::var("NEXTEST_TEST_NAME").unwrap();
+        let line = format!("{} {name}\n", std::env::var("NEXTEST_BINARY_ID").unwrap());
+        std::io::Write::write_all(&mut ran.unwrap(), line.as_bytes()).unwrap();
+        if name.starts_with("0000") {
+            let nextest = std::os::unix::process::parent_id();
+            let nextest = std::fs::read_to_string(format!("/proc/{nextest}/cmdline")).unwrap();
+            let mut args = nextest.split('\0').skip_while(|arg| *arg != "--config-file");
+            let file = std::path::Path::new(args.nth(1).unwrap());
+            let mode = |path: &std::path::Path| {
+                let permissions = std::fs::metadata(path).unwrap().permissions();
+                std::os::unix::fs::PermissionsExt::mode(&permissions) & 0o777
+            };
+            let modes = format!("{:o} {:o}", mode(file.parent().unwrap()), mode(file));
+            std::fs::write(scratch.join("modes"), modes).unwrap();
+        }
+        if app::write() == 9 && name.starts_with("0000") {
+            std::process::exit(1);
+        }
+    } else if !args.iter().any(|arg| arg == "--ignored") {
+        for index in 0..COUNT {
+            println!("{index:04}{}: test", "m".repeat(2000));
+        }
+    }
+}
+"#;
+
+/// The names of these tests, as each records itself.
+fn many(count: usize) -> Vec<String> {
+    let names = (0..count).map(|index| format!("app::many {index:04}{}", "m".repeat(2000)));
+    names.collect()
+}
+
+/// A checkout with these tests and this nextest configuration.
+fn checkout_with_many(count: usize, config: &str) -> Project {
+    let project = checkout();
+    let manifest = format!("{MANIFEST}\n[[test]]\nname = \"many\"\nharness = false\n");
+    project.write("ws/app/Cargo.toml", &manifest);
+    let tests = MANY.replace("COUNT", &count.to_string());
+    project.write("ws/app/tests/many.rs", &tests);
+    project.write("ws/.config/nextest.toml", config);
+    git(&project.root(), &["add", "."]);
+    git(&project.root(), &["commit", "-q", "-m", "many"]);
+    project
+}
+
+/// All names together exceed what Linux accepts for the arguments of one command. Also returns the
+/// tests that the `ci` profile leaves eligible.
+fn large_checkout() -> (Project, Vec<String>) {
+    // The filter for this platform takes precedence over the plain one of the profile.
+    let config = format!(
+        "{NEXTEST}\n[[profile.ci.overrides]]\nplatform = \"cfg(unix)\"\n\
+         default-filter = \"not test(writes)\"\n"
+    );
+    let project = checkout_with_many(1100, &config);
+    let mut eligible = many(1100);
+    eligible.extend(ELIGIBLE[..3].iter().map(|&test| test.to_owned()));
+    eligible.sort();
+    (project, eligible)
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_full_suite_above_the_argument_limit_runs_exactly() {
+    let (project, eligible) = large_checkout();
+    // Nextest accepts this option only once.
+    let config = ["--config-file", ".config/nextest.toml"];
+    let report = project.run(&[&["--", "--profile", "ci"], &config[..]].concat());
+    let reason = &report["failure"]["reason"];
+    assert_eq!(report["outcome"], "success", "{reason}");
+    assert_eq!(report["executed"], eligible.len());
+    // The names are too long for the message of `assert_eq`.
+    assert!(project.take_ran() == eligible, "other tests ran");
+}
+
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_collection_and_a_selection_above_the_argument_limit_run_exactly() {
+    let (project, mut eligible) = large_checkout();
+    let report = project.collect(&["--full", "--json", "--", "--profile", "ci"]);
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    assert!(project.take_ran() == eligible, "other tests ran");
+
+    // Only the tests of one binary ran this function.
+    project.edit("{ 2 }", "{ 4 }");
+    git(&project.root(), &["commit", "-qam", "edit"]);
+    eligible.retain(|test| test.starts_with("app::many "));
+    let report = project.collect(&["--diff", "--json", "--", "--profile", "ci"]);
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    assert!(project.take_ran() == eligible, "other tests ran");
+
+    // One of them now fails.
+    project.edit("{ 4 }", "{ 9 }");
+    let report = project.run(&["--", "--profile", "ci", "--no-fail-fast"]);
+    assert_eq!(report["selection"], "tests");
+    assert_eq!(report["outcome"], "tests-failed");
+    let failed = vec![eligible[0].clone()];
+    assert!(
+        differences(&report) == [failed, vec![], vec![]],
+        "other results"
+    );
+    assert!(project.take_ran() == eligible, "other tests ran");
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_restricts_the_profile_that_nextest_picks_under_miri() {
+    let config = |filter: &str| {
+        format!(
+            "[profile.default-miri.junit]\npath = \"junit.xml\"\n\n\
+             [[profile.default-miri.overrides]]\nplatform = \"cfg(unix)\"\n\
+             default-filter = \"{filter}\"\n"
+        )
+    };
+    let mut project = checkout_with_many(60, &config("all()"));
+    let sysroot = project.base.join("sysroot").into();
+    project.environment.insert("MIRI_SYSROOT".into(), sysroot);
+    let planned = ["-E", "binary(many)"];
+
+    let report = project.run(&[&["--"], &planned[..]].concat());
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    let report = project.collect(&[&["--full", "--json", "--"], &planned[..]].concat());
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+
+    // The filter of the profile can also exclude the plan.
+    project.write("ws/.config/nextest.toml", &config("none()"));
+    let args = [&["--", "--ignore-default-filter"], &planned[..]].concat();
+    let report = project.run(&args);
+    assert!(project.take_ran() == many(60), "other tests ran");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+}
+
+// @mara verifies REQ-EXECUTED-SET
+// @mara verifies ADR-EXACT-EXECUTION
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_runs_under_a_profile_that_looks_like_an_option() {
+    let config = "[profile.-ci]\ndefault-filter = \"binary(many)\"\n";
+    let mut project = checkout_with_many(60, config);
+    for option in [&["--", "--profile=-ci"][..], &[]] {
+        if option.is_empty() {
+            let name = "NEXTEST_PROFILE".into();
+            project.environment.insert(name, "-ci".into());
+        }
+        // Without a baseline, the plan is the full suite.
+        let report = project.run(&[&["--baseline", "none.sqlite"], option].concat());
+        assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+        assert!(project.take_ran() == many(60), "other tests ran");
+        let report = project.collect(&[&["--full", "--json"], option].concat());
+        assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+        assert!(project.take_ran() == many(60), "other tests ran");
+    }
+}
+
+/// Cargo accepts such a value only in the argument of its option.
+// @mara verifies REQ-RUN-PLAN
+// @mara verifies REQ-EXECUTED-SET
+#[test]
+fn paths_that_look_like_options_reach_every_command() {
+    let project = checkout();
+    let root = project.root();
+    std::os::unix::fs::symlink(".", root.join("-ws")).unwrap();
+    project.write("ws/-cargo.toml", "[env]\nFROM_CONFIG = \"1\"\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "paths"]);
+    for option in [
+        "--manifest-path=-ws/Cargo.toml",
+        "--config=-cargo.toml",
+        "--target-dir=-target",
+    ] {
+        let report = project.collect(&["--full", "--json", "--", option]);
+        assert_eq!(report["outcome"], "success", "{option}: {report}");
+        assert_eq!(project.take_ran(), ELIGIBLE, "{option}");
+        let report = project.run(&["--baseline", "none.sqlite", "--", option]);
+        assert_eq!(report["outcome"], "success", "{option}: {report}");
+        assert_eq!(project.take_ran(), ELIGIBLE, "{option}");
+    }
+}
+
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_keeps_the_order_of_setup_scripts() {
+    let config = r#"experimental = ["setup-scripts"]
+
+[scripts.setup.zprepare]
+command = "sh -c 'echo zprepare >> \"$SCRATCH/scripts\"; echo PREPARED=1 >> \"$NEXTEST_ENV\"'"
+
+[scripts.setup.aconsume]
+command = "sh -c 'echo aconsume >> \"$SCRATCH/scripts\"; grep -q zprepare \"$SCRATCH/scripts\"'"
+
+[[profile.default.scripts]]
+filter = "all()"
+setup = ["zprepare", "aconsume"]
+"#;
+    let project = checkout_with_many(60, config);
+    let scripts = || {
+        let file = project.base.join("scripts");
+        let order = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        order
+    };
+    let planned = ["-E", "binary(many)"];
+
+    let report = project.run(&[&["--"], &planned[..]].concat());
+    assert_eq!(scripts(), "zprepare\naconsume\n");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    let report = project.collect(&[&["--full", "--json", "--"], &planned[..]].concat());
+    assert_eq!(scripts(), "zprepare\naconsume\n");
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+}
+
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn only_the_owner_can_read_the_configuration_of_a_large_plan() {
+    let project = checkout_with_many(60, NEXTEST);
+    let modes = || {
+        let file = project.base.join("modes");
+        let modes = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        modes
+    };
+    project.run(&[]);
+    assert_eq!(modes(), "700 600");
+    project.collect(&["--full", "--json"]);
+    assert_eq!(modes(), "700 600");
+}
+
+/// The checks read the user's configuration, and nextest reads Ripple's copy of it.
+// @mara verifies REQ-READ-ONLY
+// @mara verifies ADR-RUN-REPORT
+// @mara verifies ADR-COLLECT-REPORT
+#[test]
+fn a_large_plan_keeps_the_report_away_from_the_baseline_and_from_pipes() {
+    let project = checkout_with_many(60, NEXTEST);
+    let root = project.root();
+    let options = ["--full", "--json"];
+    assert_eq!(project.collect(&options)["outcome"], "success");
+    project.take_ran();
+    let store = root.join(DEFAULT_PATH);
+    let before = listing(store.parent().unwrap());
+    let made = Command::new("mkfifo")
+        .arg(project.base.join("pipe"))
+        .status();
+    assert!(made.unwrap().success());
+
+    let report = |path: &str| format!("[profile.default.junit]\npath = \"{path}\"\n");
+    let side_file = "belongs to the baseline";
+    for (config, found) in [
+        (
+            report("../../ripple/baseline.sqlite-wal/junit.xml"),
+            side_file,
+        ),
+        (
+            "[store]\ndir = \"target/ripple/baseline.sqlite-wal\"\n".into(),
+            side_file,
+        ),
+        (report("../../../../pipe"), "not a regular file"),
+        (report("missing/../../../../../pipe"), "not a regular file"),
+    ] {
+        project.write("ws/.config/nextest.toml", &config);
+        git(&root, &["commit", "-qam", "report"]);
+        let ran = project.run(&[]);
+        assert_eq!(ran["outcome"], "error");
+        assert_eq!(ran["missing"].as_array().unwrap().len(), 64);
+        let collected = project.collect(&options);
+        assert_eq!(collected["cause"], "conflicting-report", "{collected}");
+        for refused in [&ran, &collected] {
+            assert!(reason(refused).contains(found), "{}", refused["failure"]);
+        }
+        assert_eq!(before, listing(store.parent().unwrap()));
+    }
+    assert_eq!(project.take_ran(), [""; 0]);
+}
+
+// @mara verifies ADR-RUN-EVIDENCE
+// @mara verifies ADR-TWO-INVENTORIES
+#[test]
+fn a_large_plan_keeps_a_tool_configuration_named_like_that_of_ripple() {
+    let project = checkout_with_many(60, NEXTEST);
+    project.write("tool.toml", "[profile.tool]\nretries = 1\n");
+    let tool = format!("ripple:{}", project.base.join("tool.toml").display());
+    let suite = ["--", "--profile", "tool", "--tool-config-file", &tool];
+    let report = project.run(&suite);
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
+    assert_eq!(report["executed"], 64);
+    let report = project.collect(&[&["--full", "--json"], &suite[..]].concat());
+    assert_eq!(report["outcome"], "success", "{}", report["failure"]);
 }

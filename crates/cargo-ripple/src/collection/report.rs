@@ -12,7 +12,7 @@ use toml::Value;
 
 use super::{AttemptId, CollectError};
 use crate::baseline::store::{destination, displaced_by, overwrites};
-use crate::nextest::{ConfigLayer, Nextest, TestId, TestSuite, open_file};
+use crate::nextest::{ConfigLayer, Nextest, NextestConfig, TestId, TestSuite, open_file};
 
 /// Nextest's verdict on one test.
 pub(super) struct TestResult {
@@ -108,12 +108,12 @@ impl Destination {
     // @mara implements ADR-RUN-EVIDENCE
     // @mara implements ADR-COLLECT-REPORT
     pub fn choose(
-        suite: &TestSuite,
+        config: &NextestConfig,
         workspace: &Path,
         scratch: &Path,
         baseline: Option<&Path>,
     ) -> Result<Self, CollectError> {
-        let report = requested(suite.nextest(), workspace)?;
+        let report = configured(config, workspace);
         if let Some(baseline) = baseline {
             report.require_apart(baseline)?;
         }
@@ -135,7 +135,7 @@ impl Destination {
             &tool_config,
             format!("[profile.{name}.junit]\npath = {file}\n"),
         )?;
-        let tool = free_tool_name(suite.nextest());
+        let tool = free_tool_name(config);
         Ok(Self {
             path,
             tool_config: Some(format!("{tool}:{}", tool_config.display())),
@@ -213,16 +213,11 @@ impl Destination {
 
 /// Nextest accepts one configuration file for each tool, and the caller can have named one `ripple`.
 // @mara implements ADR-RUN-EVIDENCE
-fn free_tool_name(nextest: &Nextest) -> String {
-    let taken = nextest.option_values("--tool-config-file");
-    let is_taken = |name: &str| {
-        let prefix = format!("{name}:");
-        let mut taken = taken.iter().map(|value| value.as_encoded_bytes());
-        taken.any(|value| value.starts_with(prefix.as_bytes()))
-    };
+fn free_tool_name(config: &NextestConfig) -> String {
+    let taken = config.layers.iter().map(|layer| layer.tool.as_deref());
     let mut name = "ripple".to_owned();
     let mut number = 0;
-    while is_taken(&name) {
+    while taken.clone().any(|tool| tool == Some(&name)) {
         number += 1;
         name = format!("ripple-{number}");
     }
@@ -239,16 +234,19 @@ fn run_id(report: &Report) -> Option<String> {
 
 /// The report that the user's own configuration asks nextest for.
 pub(crate) fn requested(nextest: &Nextest, workspace: &Path) -> io::Result<UserReport> {
-    let config = nextest.nextest_config(workspace)?;
+    Ok(configured(&nextest.nextest_config(workspace)?, workspace))
+}
+
+fn configured(config: &NextestConfig, workspace: &Path) -> UserReport {
     let profile = config.profile.to_string_lossy().into_owned();
     let store = setting(&config.layers, &["store", "dir"]).unwrap_or("target/nextest");
     let store = workspace.join(store).join(&profile);
     let path = configured_report(&config.layers, &profile).map(|path| store.join(path));
-    Ok(UserReport {
+    UserReport {
         profile,
         path,
         store,
-    })
+    }
 }
 
 /// The first value of a setting, as nextest merges the files.

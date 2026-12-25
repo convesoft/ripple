@@ -6,9 +6,10 @@ mod request;
 
 pub use discovery::{DiscoveryError, Presence, TestBinary, TestPlan, TestSuite};
 
-pub use request::Nextest;
+pub use request::{Nextest, NextestConfig};
 
 pub(crate) use discovery::{Platforms, Protected};
+pub(crate) use options::joined;
 pub(crate) use request::{
     ConfigLayer, message, open_file, origin_base, origin_file, read_table, run,
 };

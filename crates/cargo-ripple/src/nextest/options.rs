@@ -375,7 +375,7 @@ fn is_reused_build(name: &str) -> bool {
 }
 
 /// One argument, so that a value cannot look like an option.
-fn joined(name: &str, value: Option<&OsString>) -> OsString {
+pub(crate) fn joined<V: AsRef<OsStr>>(name: &str, value: Option<V>) -> OsString {
     let mut arg = OsString::from(name);
     if let Some(value) = value {
         if name.starts_with("--") {

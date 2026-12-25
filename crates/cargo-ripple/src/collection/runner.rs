@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,10 +68,7 @@ pub(super) struct Profiles {
 impl Session {
     pub fn create(config: &BuildConfig, platforms: &Platforms) -> io::Result<Self> {
         // The profiles and their copies show what the tests ran. Other users have no business here.
-        let directory = tempfile::Builder::new()
-            .prefix("collect-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(config.scratch_parent())?;
+        let directory = super::private_directory("collect-", config.scratch_parent())?;
         let path = directory.path();
         if path.as_os_str().as_encoded_bytes().contains(&b'%') {
             // LLVM expands it and offers no escape.
