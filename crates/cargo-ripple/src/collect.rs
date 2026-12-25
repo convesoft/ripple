@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Serialize, Serializer};
 
 use crate::baseline::history::Checkout;
-use crate::baseline::store::{DEFAULT_PATH, StoreError, load, publish_unless};
+use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
@@ -265,12 +265,14 @@ fn replace(
 ) -> Result<CollectionResult, Stop> {
     let base = PathBase::of(&workspace.root).map_err(Stop::Checkout)?;
     let checkout = Checkout::open(&base).map_err(Stop::Checkout)?;
+    let own = BaselineFiles::of(file).map_err(Stop::Store)?;
+    // @mara implements ADR-COLLECTION-INPUTS
     let require_clean = |except: Option<&Path>| {
         if checkout.is_none() {
             return Ok(());
         }
         let mut paths = uncommitted(&base.root).map_err(Stop::Checkout)?;
-        paths.retain(|path| Some(path.as_path()) != except);
+        paths.retain(|path| Some(path.as_path()) != except && !own.contains(&base.root.join(path)));
         match paths.is_empty() {
             true => Ok(()),
             false => Err(Stop::Dirty(paths)),
@@ -305,7 +307,7 @@ fn replace(
     })
     .map_err(Stop::Setup)?;
     let capture = |known| {
-        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known);
+        let snapshot = WorkspaceSnapshot::capture(&workspace.root, known, Some(&own));
         snapshot.map_err(Stop::Checkout)
     };
     let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);

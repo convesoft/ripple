@@ -1,7 +1,8 @@
 //! The files that supply a build, listed with Git when the workspace has it.
 //!
 //! Both listings cover the whole root, follow `.gitignore`, and leave out cache directories such
-//! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it.
+//! as `target/`. An ignored file counts only if Git tracks it or an earlier snapshot has it. The
+//! files of the baseline in use never count.
 //!
 //! Opening a pipe waits for a writer. An ignore file that is a pipe is never opened and supplies
 //! no rules, so the listing can only grow.
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 use super::changes::SourceChanges;
 use super::rust::RustSource;
 use super::{ItemHash, SourcePath};
+use crate::baseline::store::BaselineFiles;
 use crate::process;
 
 /// Every input below one root, read from the working tree.
@@ -34,6 +36,9 @@ pub struct WorkspaceSnapshot {
     /// Two snapshots share a path base when these match.
     pub workspace: PathBuf,
     pub inputs: BTreeMap<SourcePath, Input>,
+    /// The listed paths that [`WorkspaceSnapshot::capture`] left out as files of the baseline. An
+    /// earlier snapshot can hold one as an input.
+    pub baseline_files: BTreeSet<SourcePath>,
 }
 
 /// The directory that every reported path starts from, found without reading the inputs.
@@ -80,9 +85,15 @@ pub struct PathBaseMismatch {
 
 impl WorkspaceSnapshot {
     /// Read the inputs of the Cargo workspace at `workspace`. Pass the snapshot to compare with
-    /// as `known`. Its paths stay inputs even if this listing would leave them out.
+    /// as `known`. Its paths stay inputs even if this listing would leave them out. Only the files
+    /// of `baseline`, the one in use, are never inputs.
     // @mara implements ADR-OPTIONAL-GIT
-    pub fn capture(workspace: &Path, known: Option<&Self>) -> Result<Self, SnapshotError> {
+    // @mara implements REQ-WORKSPACE-CHANGES
+    pub fn capture(
+        workspace: &Path,
+        known: Option<&Self>,
+        baseline: Option<&BaselineFiles>,
+    ) -> Result<Self, SnapshotError> {
         let workspace = canonical_workspace(workspace)?;
         let (root, mut files) = match git_listing(&workspace)? {
             Some(listing) => listing,
@@ -93,12 +104,14 @@ impl WorkspaceSnapshot {
             files.extend(known.inputs.keys().map(|path| root.join(path.as_path())));
         }
 
-        let mut inputs = BTreeMap::new();
+        let (mut inputs, mut baseline_files) = (BTreeMap::new(), BTreeSet::new());
         for file in files {
             let Some(path) = file.strip_prefix(&root).ok().and_then(SourcePath::new) else {
                 continue;
             };
-            if let Some(input) = Input::read(&file, &path)? {
+            if baseline.is_some_and(|baseline| baseline.contains(&file)) {
+                baseline_files.insert(path);
+            } else if let Some(input) = Input::read(&file, &path)? {
                 inputs.insert(path, input);
             }
         }
@@ -106,10 +119,12 @@ impl WorkspaceSnapshot {
             workspace: relative.to_path_buf(),
             root,
             inputs,
+            baseline_files,
         })
     }
 
-    /// List every input that differs in `after`.
+    /// List every input that differs in `after`, except those that `after` recognized as files of
+    /// the baseline. For this, `after` must have been captured with `self` as `known`.
     // @mara implements REQ-WORKSPACE-CHANGES
     // @mara implements REQ-PATH-BASE
     pub fn changes_to(
@@ -125,6 +140,7 @@ impl WorkspaceSnapshot {
         let paths: BTreeSet<_> = self.inputs.keys().chain(after.inputs.keys()).collect();
         Ok(paths
             .into_iter()
+            .filter(|path| !after.baseline_files.contains(*path))
             .filter_map(|path| {
                 let change = InputChange::between(self.inputs.get(path), after.inputs.get(path))?;
                 Some((path.clone(), change))

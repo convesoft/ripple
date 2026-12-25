@@ -884,6 +884,34 @@ fn a_dirty_checkout_is_refused_before_the_build() {
     assert_eq!(project.collected()["result"], "unchanged-coverage");
 }
 
+/// No ignore rule covers the baseline, and Git tracks it after the first collection.
+// @mara verifies REQ-FULL-COLLECTION
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_baseline_inside_the_checkout_does_not_make_it_dirty() {
+    let project = checkout();
+    let root = project.root();
+    let collect = || project.collect_with(&["--baseline", "coverage.sqlite"]).0;
+    assert_eq!(collect()["result"], "new-coverage");
+    git(&root, &["add", "Cargo.lock"]);
+    git(&root, &["commit", "-qm", "lockfile"]);
+    let untracked = collect();
+    assert_eq!(untracked["result"], "unchanged-coverage", "{untracked}");
+    commit(&root);
+    // Each of these replaces a tracked file, and the second starts with that difference.
+    for _ in 0..2 {
+        let tracked = collect();
+        assert_eq!(tracked["result"], "unchanged-coverage", "{tracked}");
+    }
+    assert!(!git(&root, &["status", "--porcelain"]).is_empty());
+    let baseline = load(&root.join("coverage.sqlite")).unwrap().unwrap();
+    assert!(!baseline.inputs.keys().any(|path| {
+        let path = path.as_path().to_str().unwrap();
+        path.contains("coverage.sqlite")
+    }));
+}
+
 // @mara verifies REQ-PUBLISH-BASELINE
 // @mara verifies ADR-EVIDENCE-IDENTITY
 // @mara verifies ADR-COLLECT-REPORT

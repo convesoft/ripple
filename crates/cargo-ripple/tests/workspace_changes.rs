@@ -101,7 +101,7 @@ const EXPECTED: &[&str] = &[
 ];
 
 fn capture(workspace: &Path) -> WorkspaceSnapshot {
-    WorkspaceSnapshot::capture(workspace, None).unwrap()
+    WorkspaceSnapshot::capture(workspace, None, None).unwrap()
 }
 
 // @mara verifies REQ-WORKSPACE-CHANGES
@@ -178,11 +178,11 @@ fn a_snapshot_applies_to_a_shallow_clone_and_an_unpacked_copy() {
     assert_eq!(describe(&changes, ""), expected);
 
     fs::remove_dir_all(clone.join(".git")).unwrap();
-    let after = WorkspaceSnapshot::capture(&clone, Some(&before)).unwrap();
+    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None).unwrap();
     let changes = before.changes_to(&after).unwrap();
     assert_eq!(describe(&changes, ""), expected);
     write(&clone, "debug.log", "2");
-    let after = WorkspaceSnapshot::capture(&clone, Some(&before)).unwrap();
+    let after = WorkspaceSnapshot::capture(&clone, Some(&before), None).unwrap();
     let changes = before.changes_to(&after).unwrap();
     assert!(describe(&changes, "").contains(&"modified debug.log".into()));
 }
@@ -493,11 +493,11 @@ fn a_cache_marker_that_is_a_pipe_does_not_block() {
 #[test]
 fn a_broken_checkout_and_a_missing_workspace_are_errors() {
     let scratch = TempDir::new().unwrap();
-    let missing = WorkspaceSnapshot::capture(scratch.path(), None);
+    let missing = WorkspaceSnapshot::capture(scratch.path(), None, None);
     assert!(matches!(missing, Err(SnapshotError::Io { .. })));
     populate(scratch.path());
     write(scratch.path(), ".git", "gitdir: nowhere\n");
-    let broken = WorkspaceSnapshot::capture(scratch.path(), None);
+    let broken = WorkspaceSnapshot::capture(scratch.path(), None, None);
     assert!(
         matches!(broken, Err(SnapshotError::Git { .. })),
         "{broken:?}"

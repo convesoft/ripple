@@ -63,6 +63,8 @@ Compare each item's normalized hash with the hash recorded for the test that ran
 
 Compare the current workspace with the inputs at the last successful refresh. Include additions, edits, deletions, and both paths of a rename. In Git this includes intervening commits, staged and unstaged changes, and untracked inputs. Without Git, use the saved input paths and content.
 
+The baseline in use is no input, wherever it lies and even if Git tracks it. The same holds for its lock file, its temporary files, the files that SQLite names after it, and every link that leads to one of these. If a stored baseline lists such a path as an input, the comparison ignores it.
+
 A change handled by a successful refresh cannot widen later selections unless that input changes again. Retained coverage from an older revision does not move the comparison point back.
 
 ---

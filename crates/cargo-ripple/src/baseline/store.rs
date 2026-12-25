@@ -154,9 +154,8 @@ pub(crate) fn publish_unless(
         });
     }
 
-    let prefix = joined(&[OsStr::new("."), name, OsStr::new(".partial-")]);
     let partial = tempfile::Builder::new()
-        .prefix(&prefix)
+        .prefix(&partial_prefix(name))
         // The default allows only the owner to read it. This leaves the choice to the umask.
         .permissions(Permissions::from_mode(0o666))
         .tempfile_in(directory)
@@ -179,16 +178,65 @@ pub(crate) fn publish_unless(
     Ok(identity)
 }
 
+/// The baseline at one path and the files that belong to it. None of them needs to exist yet.
+#[derive(Clone, Debug)]
+pub struct BaselineFiles {
+    /// The baseline and its side files, with every link followed.
+    files: Vec<PathBuf>,
+    /// The directory of the baseline, and how the name of each temporary file starts there.
+    directory: PathBuf,
+    partial: OsString,
+}
+
+impl BaselineFiles {
+    pub fn of(path: &Path) -> Result<Self, StoreError> {
+        let path = destination(path)?;
+        let mut files = vec![path.clone()];
+        for suffix in SIDE_FILES {
+            files.push(destination(&beside(&path, suffix))?);
+        }
+        Ok(Self {
+            files,
+            directory: directory_of(&path).into(),
+            partial: partial_prefix(path.file_name().unwrap_or_default()),
+        })
+    }
+
+    /// Whether this absolute path names one of the files, directly or through links.
+    pub(crate) fn contains(&self, file: &Path) -> bool {
+        let is_link = fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_symlink());
+        // Most files have another name, and following links costs several system calls.
+        if !is_link && !self.has_name_of(file) {
+            return false;
+        }
+        // A link that leads nowhere, such as a circle, leads to none of them.
+        destination(file).is_ok_and(|file| {
+            self.files.contains(&file)
+                || (file.parent() == Some(&self.directory) && self.is_partial(&file))
+        })
+    }
+
+    fn has_name_of(&self, file: &Path) -> bool {
+        let mut files = self.files.iter();
+        files.any(|own| own.file_name() == file.file_name()) || self.is_partial(file)
+    }
+
+    fn is_partial(&self, file: &Path) -> bool {
+        let name = file.file_name().unwrap_or_default().as_bytes();
+        name.starts_with(self.partial.as_bytes())
+    }
+}
+
+/// How the name of an unfinished replacement for the baseline of this name starts.
+fn partial_prefix(name: &OsStr) -> OsString {
+    joined(&[OsStr::new("."), name, OsStr::new(".partial-")])
+}
+
 /// Whether a file that another program writes at `other` would change the baseline at `path` or a
 /// file that belongs to it. None of them needs to exist yet.
 pub(crate) fn overwrites(other: &Path, path: &Path) -> Result<bool, StoreError> {
     let other = destination(other)?;
-    let path = destination(path)?;
-    let mut own = vec![path.clone()];
-    for suffix in SIDE_FILES {
-        own.push(destination(&beside(&path, suffix))?);
-    }
-    for own in own {
+    for own in BaselineFiles::of(path)?.files {
         if own == other || is_same_file(&own, &other)? {
             return Ok(true);
         }

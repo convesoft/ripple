@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread};
 
 use cargo_ripple::PackageName;
-use cargo_ripple::baseline::store::{DEFAULT_PATH, StoreError, load, publish, read_header};
+use cargo_ripple::baseline::store::{
+    BaselineFiles, DEFAULT_PATH, StoreError, load, publish, read_header,
+};
 use cargo_ripple::baseline::{
     Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision, TestCoverage,
     TestEvidence, Value,
@@ -354,7 +356,7 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
     ] {
         let (first, second) = (tree(in_git), tree(in_git));
         let workspace = |tree: &TempDir| tree.path().join("tools");
-        let collected = WorkspaceSnapshot::capture(&workspace(&first), None).unwrap();
+        let collected = WorkspaceSnapshot::capture(&workspace(&first), None, None).unwrap();
         assert_eq!(collected.workspace, Path::new(path_base));
         let mut original = baseline('a');
         original.path_base = collected.workspace;
@@ -372,9 +374,10 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
             root: second.path().into(),
             workspace: loaded.path_base,
             inputs: loaded.inputs,
+            baseline_files: BTreeSet::new(),
         };
         let changes = |workspace: &Path| {
-            let current = WorkspaceSnapshot::capture(workspace, None).unwrap();
+            let current = WorkspaceSnapshot::capture(workspace, None, None).unwrap();
             let changes = stored.changes_to(&current)?;
             Ok::<_, PathBaseMismatch>(changes.into_keys().collect::<Vec<_>>())
         };
@@ -385,6 +388,83 @@ fn a_copy_serves_an_equivalent_tree_at_another_path() {
         // The outer workspace of the same checkout names its paths from another base.
         if in_git {
             assert!(changes(second.path()).is_err());
+        }
+    }
+}
+
+/// The tree has no ignore rule and no cache marker, so nothing else keeps the files out.
+// @mara verifies REQ-WORKSPACE-CHANGES
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_baseline_inside_the_tree_is_not_an_input() {
+    for (in_git, tracked) in [(false, false), (true, false), (true, true)] {
+        for place in [DEFAULT_PATH, "coverage.sqlite"] {
+            let new_tree = || {
+                let tree = TempDir::new().unwrap();
+                fs::create_dir(tree.path().join("src")).unwrap();
+                fs::write(tree.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+                fs::write(tree.path().join("src/lib.rs"), SOURCE).unwrap();
+                if in_git {
+                    git(tree.path(), &["init", "-q"]);
+                }
+                tree
+            };
+            let (first, second) = (new_tree(), new_tree());
+            let file = first.path().join(place);
+            let files = BaselineFiles::of(&file).unwrap();
+            let collected = WorkspaceSnapshot::capture(first.path(), None, Some(&files)).unwrap();
+            let mut original = baseline('a');
+            original.path_base = collected.workspace;
+            original.inputs = collected.inputs;
+            publish(&file, &original, None).unwrap();
+
+            let root = second.path();
+            let copy = root.join(place);
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            fs::copy(&file, &copy).unwrap();
+            let name = copy.file_name().unwrap().to_str().unwrap();
+            let beside = |name: String| copy.with_file_name(name);
+            for suffix in [".lock", "-wal", "-journal", "-shm"] {
+                fs::write(beside(format!("{name}{suffix}")), "").unwrap();
+            }
+            fs::write(beside(format!(".{name}.partial-a1B2c3")), "unfinished").unwrap();
+            symlink(&copy, root.join("link")).unwrap();
+            if tracked {
+                git(root, &["add", "-f", "."]);
+            }
+
+            let loaded = load(&copy).unwrap().unwrap();
+            let mut stored = WorkspaceSnapshot {
+                root: root.into(),
+                workspace: loaded.path_base,
+                inputs: loaded.inputs,
+                baseline_files: BTreeSet::new(),
+            };
+            // The copy can also be named through a link.
+            for named in [copy.clone(), root.join("link")] {
+                let files = BaselineFiles::of(&named).unwrap();
+                let changes = |stored: &WorkspaceSnapshot| {
+                    let current =
+                        WorkspaceSnapshot::capture(root, Some(stored), Some(&files)).unwrap();
+                    let changes = stored.changes_to(&current).unwrap();
+                    changes.into_keys().collect::<Vec<_>>()
+                };
+                assert_eq!(changes(&stored), [], "{in_git} {tracked} {place}");
+
+                // An earlier Ripple stored these paths, whether they still exist or not.
+                let gone = format!("{place}.lock");
+                let _ = fs::remove_file(root.join(&gone));
+                for own in [place, &gone, "link"] {
+                    stored.inputs.insert(path(own), Input::Other(hash(9)));
+                }
+                assert_eq!(changes(&stored), [], "{in_git} {tracked} {place}");
+
+                // A similar name is an ordinary input.
+                let other = format!("{place}.txt");
+                fs::write(root.join(&other), "1").unwrap();
+                assert_eq!(changes(&stored), [path(&other)]);
+                fs::remove_file(root.join(&other)).unwrap();
+            }
         }
     }
 }
