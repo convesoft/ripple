@@ -273,18 +273,40 @@ impl Drop for Partial {
 /// file that belongs to it. None of them needs to exist yet.
 pub(crate) fn overwrites(other: &Path, path: &Path) -> Result<bool, StoreError> {
     let other = destination(other)?;
+    for own in own_files(path)? {
+        if own == other || is_same_file(&own, &other)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The baseline or the file that belongs to it whose place another program would take when it
+/// creates `directory` and every missing one on the way. That includes those before a `..`.
+pub(crate) fn displaced_by(directory: &Path, path: &Path) -> Result<Option<PathBuf>, StoreError> {
+    let own = own_files(path)?;
+    let mut found = PathBuf::new();
+    for part in path::absolute(directory)
+        .map_err(io_error(directory))?
+        .components()
+    {
+        found = step(found, part)?;
+        if own.contains(&found) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the baseline at `path` and the files that belong to it are, or would be.
+fn own_files(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
     let path = destination(path)?;
     let mut own = vec![path.clone()];
     for suffix in SIDE_FILES {
         own.push(destination(&beside(&path, suffix))?);
     }
     own.extend(Partial::path_for(&path));
-    for own in own {
-        if own == other || is_same_file(&own, &other)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(own)
 }
 
 /// Whether both names lead to one existing file, as hard links do.
@@ -299,19 +321,22 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StoreError> {
 }
 
 /// The file that a program would write at this path after it creates the directories above it.
-fn destination(path: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn destination(path: &Path) -> Result<PathBuf, StoreError> {
     let target = resolve(&path::absolute(path).map_err(io_error(path))?)?;
     let mut found = PathBuf::new();
     for part in target.components() {
-        match part {
-            // `found` has no link in it, so its parent is the directory above it.
-            Component::ParentDir => {
-                found.pop();
-            }
-            part => found = resolve(&found.join(part))?,
-        }
+        found = step(found, part)?;
     }
     Ok(found)
+}
+
+/// Go from `found`, which has no link in it, to the next part of a path.
+fn step(mut found: PathBuf, part: Component<'_>) -> Result<PathBuf, StoreError> {
+    if part == Component::ParentDir {
+        found.pop();
+        return Ok(found);
+    }
+    resolve(&found.join(part))
 }
 
 /// The file whose name continues that of the baseline.

@@ -19,7 +19,7 @@ use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
 use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
-use crate::nextest::{DiscoveryError, Nextest, Presence, TestId, TestSuite};
+use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
 use crate::status::{Evidence, Reason, Reasons};
@@ -272,7 +272,11 @@ impl From<decision::Stop> for Stop {
                 paths: BTreeSet::from([moved.after.join("Cargo.toml")]),
                 inputs: Vec::new(),
             },
-            decision::Stop::Discovery(error) => Self::Discovery(error),
+            decision::Stop::Discovery(error)
+            | decision::Stop::Rule(RuleError {
+                source: error @ DiscoveryError::Conflict(_),
+                ..
+            }) => Self::of_listing(error),
             decision::Stop::Rule(error) => Self::Rule(error),
         }
     }
@@ -425,6 +429,7 @@ fn replace(
     let report = report.map_err(|error| Stop::Context(error.into()))?;
     // The run checks this again, since the build can change it. This spares the user the wait.
     report.require_apart(file).map_err(Stop::of_run)?;
+    report.require_regular().map_err(Stop::of_run)?;
     let lockfile = base.workspace.join("Cargo.lock");
     let had_lockfile = base.root.join(&lockfile).exists();
     // Cargo resolves the dependencies here and writes a missing lockfile. Everything below
@@ -459,8 +464,12 @@ fn replace(
     let mut output = None;
     let mut list = || {
         output = Some(config.build(&parts.build).map_err(Stop::Build)?);
-        let suite = config.nextest(&parts.suite, &parts.filters).discover();
-        suite.map_err(Stop::Discovery)
+        let suite = config.nextest(&parts.suite, &parts.filters);
+        let suite = suite.discover_beside(Some(Protected {
+            baseline: file.into(),
+            workspace: workspace.root.clone(),
+        }));
+        suite.map_err(Stop::of_listing)
     };
 
     let compare = |basis| {
@@ -645,6 +654,13 @@ impl Stop {
         }
     }
 
+    fn of_listing(error: DiscoveryError) -> Self {
+        match error {
+            DiscoveryError::Conflict(error) => Self::of_run(*error),
+            error => Self::Discovery(error),
+        }
+    }
+
     /// The cause, the reason, and what the caller can do next. Everything that a report says about
     /// a stop comes from here.
     // @mara implements ADR-COLLECT-REPORT
@@ -678,8 +694,14 @@ impl Stop {
             Self::Run(error @ CollectError::ReportConflict { .. }) => (
                 Cause::ConflictingReport,
                 error.to_string(),
-                "Change `junit.path` in the nextest profile, or name another file with \
-                 `--baseline`, then collect again",
+                "Change `junit.path` or `store.dir` in the nextest configuration, or name \
+                 another file with `--baseline`, then collect again",
+            ),
+            Self::Run(error @ CollectError::UnusableReport { .. }) => (
+                Cause::ConflictingReport,
+                error.to_string(),
+                "Change `junit.path` in the nextest profile, or move away what is at this path, \
+                 then collect again",
             ),
             Self::Setup(error) => (
                 Cause::SetupFailed,
