@@ -131,7 +131,7 @@ For each selected test, give the package, binary ID, test name, and reasons for 
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-NODE-API |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 
 The npm package resolves its own native executable and provides typed operations for capabilities, collection, inspection, selection, and execution. Expose synchronous inspection for Nx task hashing. Return the same outcomes and reasons as the CLI without requiring a separate installation of `cargo-ripple`.
@@ -384,7 +384,7 @@ With `full-suite`, the outcome is `no-safe-selection`, the exit status is 4, and
 | `other-format` | Another version of Ripple wrote the file. |
 | `unbounded-change` | A changed path has the effect `unbounded`. |
 
-A full-suite answer costs no build, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects.
+A full-suite answer costs no build, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects. On SIGINT or SIGTERM, Ripple stops the build and the listing and reports an `error`.
 
 Whenever a baseline was read, the report holds its `baseline` file and `identity`. Whenever the inputs were compared, `changes` lists every changed path.
 
@@ -463,7 +463,7 @@ Rejected alternatives:
 | Type | Decision |
 | --- | --- |
 | ID | ADR-NODE-API |
-| Status | Draft |
+| Status | Accepted |
 | Enforcement | behavioral |
 | Contributes to | [GOAL-INTEGRATION](product.mara.md#01MAN066597S07J0H47SE1TGH7) |
 | Justifies | [REQ-NODE-API](#01MAN08ZBC36FEG1DY4H1XT8W5) |
