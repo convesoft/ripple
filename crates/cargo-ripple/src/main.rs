@@ -11,6 +11,10 @@ fn notice() -> String {
 }
 
 fn main() -> ExitCode {
+    if let Some(error) = cargo_ripple::build::wrapper::exec_if_invoked() {
+        eprintln!("cargo-ripple: cannot run the compiler: {error}");
+        return ExitCode::FAILURE;
+    }
     eprintln!("{}", notice());
     ExitCode::from(2)
 }

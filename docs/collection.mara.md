@@ -85,7 +85,7 @@ Advance the comparison point for the whole baseline only after every affected te
 | Type | Requirement |
 | --- | --- |
 | ID | REQ-INSTRUMENTATION |
-| Status | Draft |
+| Status | Accepted |
 | Contributes to | [GOAL-FOCUSED-TESTS](product.mara.md#01MAN0664NQS8MCDD26R0PZBJ7) |
 
 Keep instrumentation for workspace members, path dependencies, vendored sources, and their direct and transitive dependents. Skip registry and Git dependencies only when they cannot compile local code. Preserve the user's compiler wrappers. Exclude generated files in build output directories from the source index.

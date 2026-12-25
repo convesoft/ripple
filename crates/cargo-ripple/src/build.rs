@@ -1,6 +1,14 @@
-//! Runnable outputs of an instrumented build.
+//! An instrumented build kept apart from ordinary ones, and its runnable outputs.
+
+mod config;
+mod output;
+#[doc(hidden)]
+pub mod wrapper;
 
 use std::path::PathBuf;
+
+pub use config::{BuildConfig, BuildOptions};
+pub use output::BuildOutput;
 
 use crate::PackageName;
 use crate::nextest::TestBinaryId;
