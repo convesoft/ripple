@@ -42,7 +42,7 @@ pub struct ItemId {
 }
 
 /// A nonempty digest of the normalized item content.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ItemHash(Box<[u8]>);
 
 impl ItemHash {

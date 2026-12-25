@@ -1,5 +1,6 @@
 //! Shared identities for Rust source analysis, test discovery, and coverage collection.
 
+pub mod baseline;
 pub mod build;
 pub mod collection;
 pub mod items;

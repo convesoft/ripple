@@ -15,3 +15,7 @@ See [REQ-PROFILE-RECOVERY, REQ-COLLECTION-RESULTS, RISK-LOST-CHILD](../docs/coll
 - [ ] Collect from a real child under `umask 0777`. Limit permission changes to the staged profiles Ripple owns.
 - [ ] Recover usable hits from a mix of valid and corrupt profiles. Distinguish incomplete coverage, no usable coverage, and a missing test result.
 - [ ] Check that an unreadable profile cannot hide a test failure or make an incomplete test safe to skip.
+
+## Shared contracts
+
+`baseline::TestCoverage::of` turns the attempts of a test into complete, incomplete, or missing coverage ([ADR-BASELINE-VALUE](../docs/baseline.mara.md)). Keep the meaning of each `AttemptCoverage` variant, or change both together.
