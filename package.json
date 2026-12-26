@@ -6,7 +6,7 @@
     "test": "nx run-many -t test --output-style=static",
     "check": "nx run-many -t fmt-check lint typecheck --output-style=static",
     "check:assumptions": "scripts/check-assumptions.sh",
-    "checks": "nx run-many -t fmt-check lint typecheck test --output-style=static && scripts/check-assumptions.sh"
+    "checks": "rm -f target/nx-rust/junit/cargo-ripple.xml target/node-test/ripple.json && nx run-many -t fmt-check lint typecheck test --skip-nx-cache --output-style=static && scripts/check-verification.sh && scripts/check-assumptions.sh"
   },
   "devDependencies": {
     "@convesoft/mara": "0.4.1-rc.3",
