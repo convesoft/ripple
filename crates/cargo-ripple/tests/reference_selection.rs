@@ -39,7 +39,15 @@ struct Edit {
     link: Option<PathBuf>,
     #[serde(default)]
     environment: BTreeMap<String, String>,
-    known_miss: Option<String>,
+    known_miss: Option<KnownMiss>,
+}
+
+/// An open bug, with exactly the failing tests that `select` leaves out because of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownMiss {
+    issue: String,
+    tests: Tests,
 }
 
 impl Edit {
@@ -142,6 +150,10 @@ impl Project {
             total: 0,
         };
         for suite in &report.test_suites {
+            // Nextest reports each setup script as a suite with one case.
+            if suite.name.as_str().starts_with("@setup-script:") {
+                continue;
+            }
             for case in &suite.test_cases {
                 run.total += 1;
                 if !matches!(case.status, TestCaseStatus::Success { .. }) {
@@ -160,24 +172,43 @@ impl Project {
     }
 }
 
-/// A copy of one workspace in a disposable directory, with a baseline.
-fn collected(workspace: &str) -> Project {
-    let project = Project::new();
-    let root = project.root();
-    // Keeps the symbolic links.
-    let mut copy = Command::new("cp");
-    copy.args(["-RP", &format!("{DATA}/{workspace}")])
-        .arg(&root);
-    assert!(copy.status().unwrap().success());
-    for directory in fs::read_dir(root.join("crates")).unwrap() {
-        let directory = directory.unwrap().path();
-        fs::rename(
-            directory.join("manifest.toml"),
-            directory.join("Cargo.toml"),
-        )
-        .unwrap();
+/// The name in the copy of a file in `DATA`. The head of corpus.toml gives the reasons.
+fn copied_name(stored: &str) -> String {
+    match stored.strip_suffix(".rs.txt") {
+        Some(stem) => format!("{stem}.rs"),
+        None if stored == "manifest.toml" => "Cargo.toml".to_owned(),
+        None => stored.to_owned(),
     }
-    fs::rename(root.join("manifest.toml"), root.join("Cargo.toml")).unwrap();
+}
+
+/// Copy a directory. A symbolic link stays one and leads to the copied name.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = to.join(copied_name(entry.file_name().to_str().unwrap()));
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy(&path, &target);
+        } else if kind.is_symlink() {
+            let link = fs::read_link(&path).unwrap();
+            symlink(copied_name(link.to_str().unwrap()), target).unwrap();
+        } else {
+            fs::copy(path, target).unwrap();
+        }
+    }
+}
+
+/// A copy of one workspace in a disposable directory, with a baseline. The `controlled` variables
+/// are set only by an edit, whatever the caller's environment holds.
+fn collected(workspace: &str, controlled: &BTreeSet<&str>) -> Project {
+    let mut project = Project::new();
+    project
+        .environment
+        .retain(|name, _| !name.to_str().is_some_and(|name| controlled.contains(name)));
+    let root = project.root();
+    copy(&Path::new(DATA).join(workspace), &root);
     project.write("ws/.gitignore", "/target/\n/Cargo.lock\n");
     project.write(
         "junit.toml",
@@ -195,7 +226,7 @@ fn collected(workspace: &str) -> Project {
 struct Row {
     text: String,
     /// What is wrong with the edit.
-    problem: Option<String>,
+    problems: Vec<String>,
 }
 
 fn check(project: &Project, edit: &Edit) -> Row {
@@ -219,36 +250,47 @@ fn check(project: &Project, edit: &Edit) -> Row {
         None => (total, "full-suite"),
     };
     let omitted = selected.map_or_else(Tests::new, |selected| &failed - &selected);
-    let names = Vec::from_iter(omitted).join(", ");
+    let names = |tests: &Tests| Vec::from_iter(tests.iter().map(String::as_str)).join(", ");
     let name = &edit.name;
-    let (verdict, problem) = match &edit.known_miss {
-        _ if failed.is_empty() => {
-            let problem = "no test fails in the full run, so the edit proves nothing";
-            ("no failure".into(), Some(problem.into()))
-        }
-        None if names.is_empty() => ("ok".into(), None),
-        None => {
-            let problem = format!("`select` leaves out tests that fail: {names}");
-            ("MISS".into(), Some(problem))
-        }
-        Some(issue) if names.is_empty() => {
-            let problem = format!(
-                "`select` now names every test that fails. Remove `known-miss = \"{issue}\"`"
-            );
-            ("passes now".into(), Some(problem))
-        }
-        Some(issue) => (format!("known miss of {names}, {issue}"), None),
+    let none = Tests::new();
+    let known = edit.known_miss.as_ref();
+    let recorded = known.map_or(&none, |known| &known.tests);
+    let (new, stale) = (&omitted - recorded, recorded - &omitted);
+    let mut problems = Vec::new();
+    if failed.is_empty() {
+        problems.push("no test fails in the full run, so the edit proves nothing".to_owned());
+    }
+    if !new.is_empty() {
+        let new = names(&new);
+        problems.push(format!("`select` leaves out tests that fail: {new}"));
+    }
+    if !stale.is_empty() {
+        let stale = names(&stale);
+        problems.push(format!(
+            "`known-miss` lists tests that are selected now or do not fail: {stale}. Remove them, \
+             or the whole key if no test is left"
+        ));
+    }
+    let verdict = match known {
+        _ if failed.is_empty() => "no failure".to_owned(),
+        _ if !new.is_empty() => format!("MISS of {}", names(&new)),
+        _ if !stale.is_empty() => "stale known miss".to_owned(),
+        Some(KnownMiss { issue, .. }) => format!("known miss of {}, {issue}", names(&omitted)),
+        None => "ok".to_owned(),
     };
     let failing = failed.len();
     Row {
         text: format!("| {name} | {failing} | {count} | {total} | {outcome} | {verdict} |"),
-        problem: problem.map(|problem| format!("{name}: {problem}")),
+        problems: problems
+            .iter()
+            .map(|problem| format!("{name}: {problem}"))
+            .collect(),
     }
 }
 
 /// Check these edits of one workspace, each from the same state.
-fn rows(workspace: &str, edits: &[&Edit]) -> Vec<Row> {
-    let project = collected(workspace);
+fn rows(workspace: &str, edits: &[&Edit], controlled: &BTreeSet<&str>) -> Vec<Row> {
+    let project = collected(workspace, controlled);
     project.assert_unchanged();
     let rows = edits.iter().map(|edit| check(&project, edit)).collect();
     // Shows that no edit left something behind for the next one.
@@ -265,6 +307,16 @@ fn every_test_that_an_edit_breaks_is_selected() {
     let Corpus { edit: edits } = toml::from_str(&corpus).unwrap();
     let names: BTreeSet<_> = edits.iter().map(|edit| &edit.name).collect();
     assert_eq!(names.len(), edits.len(), "two edits have one name");
+    for edit in &edits {
+        let empty = |known: &KnownMiss| known.tests.is_empty();
+        let name = &edit.name;
+        assert!(
+            !edit.known_miss.as_ref().is_some_and(empty),
+            "{name}: `known-miss` lists no test"
+        );
+    }
+    let variables = edits.iter().flat_map(|edit| edit.environment.keys());
+    let controlled: BTreeSet<_> = variables.map(String::as_str).collect();
     let mut workspaces = BTreeMap::<_, Vec<_>>::new();
     for edit in &edits {
         let edits = workspaces.entry(edit.workspace.as_str()).or_default();
@@ -273,7 +325,10 @@ fn every_test_that_an_edit_breaks_is_selected() {
     assert!(!workspaces.is_empty());
 
     let rows: Vec<_> = thread::scope(|scope| {
-        let start = |(workspace, edits): (_, Vec<_>)| scope.spawn(move || rows(workspace, &edits));
+        let controlled = &controlled;
+        let start = |(workspace, edits): (_, Vec<_>)| {
+            scope.spawn(move || rows(workspace, &edits, controlled))
+        };
         let running: Vec<_> = workspaces.into_iter().map(start).collect();
         let rows = running.into_iter().flat_map(|rows| rows.join().unwrap());
         rows.collect()
@@ -281,6 +336,6 @@ fn every_test_that_an_edit_breaks_is_selected() {
     println!("| Edit | Failing | Selected | Total | Outcome | Verdict |");
     println!("| --- | --- | --- | --- | --- | --- |");
     rows.iter().for_each(|row| println!("{}", row.text));
-    let problems: Vec<_> = rows.into_iter().filter_map(|row| row.problem).collect();
+    let problems: Vec<_> = rows.into_iter().flat_map(|row| row.problems).collect();
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
