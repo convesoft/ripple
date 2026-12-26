@@ -114,7 +114,6 @@ workspace = "files"
 file = "crates/lender/src/code.rs"
 replace = "= 1"
 with = "= 2"
-known-miss = { issue = "rpl-1b88wc", tests = ["borrower compiles_by_include", "borrower compiles_by_path"] }
 
 [[edit]]
 name = "function in a Rust file that another package reads with include_str!"

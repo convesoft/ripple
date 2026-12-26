@@ -30,15 +30,15 @@ pub struct BuildOutput {
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
     /// Each file that this build compiled, and each symbolic link on the way to one, with the
-    /// canonical directories of the packages that compile it. Rust files that are no link and
-    /// generated files are absent. The parent directory of each path is canonical. The compiler
-    /// lists the data of `include_str!` and `include_bytes!` in the same way as the source of
-    /// `include!`.
+    /// canonical directories of the packages that compile it. A Rust file that is no link is
+    /// absent if only the package nearest above it compiles it. Generated files are absent too. The
+    /// parent directory of each path is canonical. The compiler lists the data of `include_str!`
+    /// and `include_bytes!` in the same way as the source of `include!`.
     pub compiled_by: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// The compiled files behind each symbolic link in [`Self::compiled_by`].
     pub behind: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    /// Whether every compiler named each local source by its own path, and an edit to any of them
-    /// selects the package that compiles it. Generated files are exempt from the second part.
+    /// Whether every compiler named each local source by its own path, and [`selects`] holds for each
+    /// of them. Generated files are exempt from the second part.
     /// `sources` can still name a file outside the item root or one that no baseline holds. Also
     /// `false` if the build does not show it.
     pub traceable: bool,
@@ -329,7 +329,7 @@ impl BuildConfig {
                     let files = behind.entry(link.clone()).or_default();
                     files.insert(real.clone());
                 }
-                paths.extend((!is_rust(&real)).then_some(real));
+                paths.insert(real);
                 paths.retain(|path| !is_under(path, &output_dirs));
                 for path in paths {
                     let packages = compiled_by.entry(path).or_default();
@@ -337,6 +337,12 @@ impl BuildConfig {
                 }
             }
         }
+        compiled_by.retain(|path, packages: &mut BTreeSet<_>| {
+            let nearest = || nearest_package(path);
+            !is_rust(path)
+                || behind.contains_key(path)
+                || packages.iter().any(|package| nearest() != Some(package))
+        });
         output.sources = sources;
         output.compiled_by = compiled_by;
         output.behind = behind;
@@ -405,9 +411,10 @@ fn replaces_macros(source: &Path) -> bool {
         .unwrap_or(is_rust(source))
 }
 
-/// Whether an edit outside every function of `source` selects `package`. It selects the package
-/// whose directory is nearest above the file, and the full suite if there is none. In a file that
-/// is no `.rs` file, Ripple sees no functions, and a path rule can decide for one without hits.
+/// Whether the place of `source` alone shows that an edit outside every function selects `package`.
+/// Such an edit selects the package nearest above the file, and the full suite if there is none. In
+/// a file that is no `.rs` file, Ripple sees no functions, and a path rule can decide for one
+/// without hits.
 // @mara implements ADR-BASELINE-VALUE
 fn selects(source: &Path, package: &Path) -> bool {
     if !is_rust(source) {
@@ -417,21 +424,20 @@ fn selects(source: &Path, package: &Path) -> bool {
             _ => return false,
         }
     }
-    for directory in source.ancestors().skip(1) {
-        if directory == package {
-            return true;
-        }
+    nearest_package(source).is_none_or(|nearest| nearest == package)
+}
+
+/// The directory of the package nearest above a file, whether it is local or not.
+fn nearest_package(source: &Path) -> Option<&Path> {
+    source.ancestors().skip(1).find(|directory| {
         let manifest = directory.join("Cargo.toml");
         let is_package = |table: toml::Table| {
             ["package", "project"]
                 .iter()
                 .any(|key| table.contains_key(*key))
         };
-        if manifest.exists() && read_table(&manifest).map_or(true, is_package) {
-            return false;
-        }
-    }
-    true
+        manifest.exists() && read_table(&manifest).map_or(true, is_package)
+    })
 }
 
 fn read_messages<T: DeserializeOwned>(messages: &[u8], reason: &str) -> io::Result<Vec<T>> {
