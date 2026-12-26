@@ -71,7 +71,8 @@ pub enum Stop {
 /// The decision borrows from the baseline, so `then` receives it. The error means that the usual
 /// place is unknown.
 ///
-/// Only a bounded set of changes reaches the build, which nextest needs to list the tests.
+/// Nextest needs a build to list the tests. An unbounded change gets there only if a rule matches a
+/// changed path, so that nextest checks its filterset.
 // @mara implements REQ-RUN-PLAN
 // @mara implements REQ-READ-ONLY
 // @mara implements ADR-SELECT-REPORT
@@ -160,6 +161,7 @@ pub(crate) struct Compared {
     now: WorkspaceSnapshot,
     changes: BTreeMap<SourcePath, InputChange>,
     explained: BTreeSet<SourcePath>,
+    silencing: BTreeMap<SourcePath, Vec<String>>,
     relinked: BTreeSet<SourcePath>,
 }
 
@@ -214,12 +216,15 @@ impl Compared {
             let same = InputChange::Modified(is_rust.then(SourceChanges::default));
             changes.entry(link.clone()).or_insert(same);
         }
-        let explained = fit.workspace.configuration.explained(changes.keys());
+        let configuration = &fit.workspace.configuration;
+        let explained = configuration.explained(changes.keys());
+        let silencing = configuration.silencing(changes.keys());
         Ok(Ok(Self {
             fit,
             now,
             changes,
             explained,
+            silencing,
             relinked,
         }))
     }
@@ -229,7 +234,8 @@ impl Compared {
         (self.now, self.fit.inputs.context)
     }
 
-    /// Calls `list` only for a bounded set of changes, and leaves the suite in `listed`.
+    /// Calls `list` if every change is bounded or a rule matches one, and leaves the suite in
+    /// `listed`.
     pub fn select<'a, E: From<Stop>>(
         &'a self,
         baseline: &'a Baseline,
@@ -247,6 +253,7 @@ impl Compared {
             changes: &self.changes,
             context_files: &self.fit.inputs.files,
             explained: &self.explained,
+            silencing: &self.silencing,
             relinked: &self.relinked,
             packages: &self.fit.inputs.packages,
         };

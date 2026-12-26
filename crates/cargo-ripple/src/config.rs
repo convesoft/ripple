@@ -433,6 +433,23 @@ impl Configuration {
         changed.into_iter().filter(named).cloned().collect()
     }
 
+    /// The changed paths that only rules with the filterset `none()` name, each with the fields of
+    /// these rules. This needs no build.
+    // @mara implements REQ-INPUT-RULES
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub fn silencing<'a>(
+        &self,
+        changed: impl IntoIterator<Item = &'a SourcePath>,
+    ) -> BTreeMap<SourcePath, Vec<String>> {
+        let silencing = |path: &'a SourcePath| {
+            let rules: Vec<_> = self.rules.iter().filter(|rule| rule.names(path)).collect();
+            let silent = !rules.is_empty() && rules.iter().all(|rule| rule.selects_nothing());
+            let fields = rules.iter().map(|rule| rule.field.clone());
+            silent.then(|| (path.clone(), fields.collect()))
+        };
+        changed.into_iter().filter_map(silencing).collect()
+    }
+
     /// The rules that name at least one of the changed paths, with those of `tests` that they add.
     /// `suite` must have listed the tests, and can exclude some of them from the request. Take the
     /// paths from [`WorkspaceSnapshot::changes_to`], which reports both sides of a rename.
@@ -482,6 +499,12 @@ impl Configuration {
 impl PathRule {
     fn names(&self, path: &SourcePath) -> bool {
         self.paths.iter().any(|pattern| pattern.is_match(path))
+    }
+
+    /// Only the text counts. A filterset that happens to match no test can be a mistake.
+    fn selects_nothing(&self) -> bool {
+        let written = self.filterset.chars().filter(|char| !char.is_whitespace());
+        written.eq("none()".chars())
     }
 
     fn parse(table: Table<'_>) -> Result<Self, ConfigError> {

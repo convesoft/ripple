@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::PackageName;
-use crate::baseline::{Baseline, Gaps, Link, ScriptInputs, TestCoverage};
+use crate::baseline::{Baseline, Gaps, ScriptInputs, TestCoverage};
 use crate::build::ArtifactId;
 use crate::config::{LocalPackages, RuleMatch};
 use crate::items::changes::{SourceChanges, Uncertainty};
@@ -35,6 +35,10 @@ pub struct Comparison<'a> {
     ///
     /// [`Configuration::explained`]: crate::config::Configuration::explained
     pub explained: &'a BTreeSet<SourcePath>,
+    /// Those that only rules with the filterset `none()` match, from [`Configuration::silencing`].
+    ///
+    /// [`Configuration::silencing`]: crate::config::Configuration::silencing
+    pub silencing: &'a BTreeMap<SourcePath, Vec<String>>,
     /// The changed paths that are a link in [`Baseline::links`] and lead elsewhere now.
     pub relinked: &'a BTreeSet<SourcePath>,
     pub packages: &'a LocalPackages,
@@ -83,6 +87,9 @@ pub struct PathEffect<'a> {
     pub only_scripts: bool,
     /// Whether the path is a link that leads elsewhere now. Hits name only the file behind it.
     pub relinked: bool,
+    /// The rules that keep packages out of the effect although the build shows that they depend on
+    /// the path. Empty if no rule does.
+    pub silenced_by: &'a [String],
 }
 
 impl PathEffect<'_> {
@@ -107,6 +114,21 @@ pub enum Effect<'a> {
     Unbounded {
         causes: BTreeSet<Cause>,
     },
+}
+
+impl Effect<'_> {
+    /// Whether this selects tests by package that `other` does not.
+    fn exceeds(&self, other: &Self) -> bool {
+        match (self, other) {
+            (_, Self::Unbounded { .. }) => false,
+            (Self::Unbounded { .. }, _) => true,
+            (Self::Packages { packages, .. }, Self::Packages { packages: kept, .. }) => {
+                !packages.is_subset(kept)
+            }
+            (Self::Packages { packages, .. }, _) => !packages.is_empty(),
+            (Self::Harmless | Self::Tests, _) => false,
+        }
+    }
 }
 
 /// Why a change can affect more than the tests with hits in it.
@@ -189,14 +211,17 @@ pub struct Unlisted<'a, E> {
 }
 
 /// Give each changed path its effect. If all are bounded, call `list` and judge each eligible test.
-/// `list` usually builds the tests, so an unbounded change must not reach it.
+/// `list` usually builds the tests, so an unbounded change reaches it only if a rule matches. A
+/// wrong filterset is then an error, although the full suite would run.
 // @mara implements ADR-CHANGE-EFFECTS
+// @mara implements REQ-INPUT-RULES
 pub fn select<'a, E>(
     comparison: Comparison<'a>,
     list: impl FnOnce() -> Result<Listing, E>,
 ) -> Result<Selection<'a>, Unlisted<'a, E>> {
     let Effects { paths, differing } = Effects::of(comparison);
-    let answer = if paths.values().any(PathEffect::is_unbounded) {
+    let is_unbounded = paths.values().any(PathEffect::is_unbounded);
+    let answer = if is_unbounded && comparison.explained.is_empty() {
         Answer::FullSuite
     } else {
         let Listing { eligible, rules } = match list() {
@@ -210,9 +235,12 @@ pub fn select<'a, E>(
             let reasons = reasons(&test, comparison.baseline, &paths, &differing, &rules);
             Some((test, Reasons::new(reasons)?))
         });
-        Answer::Tests {
-            tests: tests.collect(),
-            rules,
+        match is_unbounded {
+            true => Answer::FullSuite,
+            false => Answer::Tests {
+                tests: tests.collect(),
+                rules,
+            },
         }
     };
     Ok(Selection {
@@ -289,88 +317,23 @@ impl<'a> Effects<'a> {
         }
 
         let paths = changes.iter().map(|(path, change)| {
-            let mut causes = causes.remove(path).unwrap_or_default();
-            // An unlisted file only matters to the scripts that read it.
-            let unlisted =
-                !baseline.inputs.contains_key(path) && !comparison.current.contains_key(path);
-            let mut compiling = BTreeSet::new();
-            // Such code leaves no hit in any test. A build script need not be a Rust file.
-            if !change.rust().is_some_and(SourceChanges::is_empty) {
-                compiling.extend(comparison.packages.compiling_with(path));
-                if !compiling.is_empty() {
-                    causes.insert(Cause::CompileTime);
-                }
-            }
-            let relinked = comparison.relinked.contains(path);
-            let to_rust = |link: &Link| link.leads_to_rust || change.rust().is_some();
-            let other_code = relinked && baseline.links.get(path).is_some_and(to_rust);
-            let has_hits = covered.contains_key(path);
-            // Without hits, a compiled file can be data, and a rule can explain it.
-            let explained = !has_hits
-                && !other_code
-                && change.rust().is_none()
-                && comparison.explained.contains(path);
-            let compiled = baseline.compiled.get(path).filter(|_| !explained);
-            compiling.extend(compiled.into_iter().flatten().map(PathBuf::as_path));
-            let bounded = match change.rust() {
-                _ if other_code => {
-                    causes.insert(Cause::OutsideFunctions);
-                    Effect::Tests
-                }
-                Some(rust) if rust.is_empty() => Effect::Harmless,
-                Some(_) => Effect::Tests,
-                None if unlisted => Effect::Tests,
-                None if has_hits || comparison.context_files.contains(path) => {
-                    causes.extend(compiled.map(|_| Cause::OutsideFunctions));
-                    match has_hits {
-                        true => Effect::Tests,
-                        false => Effect::Harmless,
-                    }
-                }
-                None => {
-                    if !explained {
-                        causes.insert(Cause::Unexplained);
-                    }
-                    Effect::Tests
-                }
-            };
-            let directory = comparison.packages.directory_of(path);
-            // Hits show that the file is code, and the build shows which packages compile it.
-            let known = has_hits
-                && compiled.is_some()
-                && causes == BTreeSet::from([Cause::OutsideFunctions]);
-            let readers = readers(&comparison, path, change);
-            // Without another cause, the change reaches only the packages of these scripts.
-            let only_scripts = causes.is_empty() && !readers.is_empty();
-            let is_bounded = only_scripts || known || directory.is_some();
-            if !only_scripts {
-                compiling.extend(directory);
-            }
-            if !readers.is_empty() {
-                causes.insert(Cause::CompileTime);
-            }
-            let is_local = |directory: &&Path| comparison.packages.0.contains_key(*directory);
-            let effect = match is_bounded && readers.iter().all(is_local) {
-                _ if causes.is_empty() => bounded,
-                false => Effect::Unbounded { causes },
-                true => {
-                    compiling.extend(readers);
-                    let packages = compiling.into_iter();
-                    let packages = packages
-                        .flat_map(|directory| comparison.packages.with_dependents(directory));
-                    Effect::Packages {
-                        causes,
-                        packages: packages.collect(),
-                    }
-                }
-            };
+            let causes = causes.remove(path).unwrap_or_default();
             let (covering, programs) = covered.remove(path).unwrap_or_default();
+            let edit = Edit::new(comparison, path, change, causes, !covering.is_empty());
+            let (
+                Extent {
+                    effect,
+                    only_scripts,
+                },
+                silenced_by,
+            ) = edit.judge();
             let effect = PathEffect {
                 effect,
                 covering,
                 programs,
                 only_scripts,
-                relinked,
+                relinked: comparison.relinked.contains(path),
+                silenced_by,
             };
             (path, effect)
         });
@@ -381,37 +344,213 @@ impl<'a> Effects<'a> {
     }
 }
 
-/// The directories of the packages with a build script that reads this changed file.
-// @mara implements ADR-CHANGE-EFFECTS
-// @mara implements REQ-UNCERTAIN-CHANGES
-fn readers<'a>(
-    comparison: &Comparison<'a>,
-    path: &SourcePath,
-    change: &InputChange,
-) -> BTreeSet<&'a Path> {
-    let nearest = comparison.packages.directory_of(path);
-    let explained = comparison.explained.contains(path);
-    let code_differs = !change.rust().is_some_and(SourceChanges::is_empty);
-    let file = path.as_path();
-    let reads = |directory: &Path, script: &ScriptInputs| {
-        let (root, module) = (script.roots.contains(file), script.modules.contains(file));
-        if explained {
-            // A rule accounts for data, never for code.
-            return (root || module) && code_differs && file.extension() == Some("rs".as_ref());
+/// The packages that the build shows to depend on a path, by directory. Rules play no part here.
+#[derive(Clone, Debug)]
+struct BuildEvidence<'a> {
+    /// They compile the file, which is no Rust file or a link.
+    compiled: BTreeSet<&'a Path>,
+    /// They can run code of the file during compilation.
+    running: BTreeSet<&'a Path>,
+    /// A build script of theirs reads the file.
+    reading: BTreeSet<&'a Path>,
+}
+
+impl BuildEvidence<'_> {
+    fn is_empty(&self) -> bool {
+        self.compiled.is_empty() && self.running.is_empty() && self.reading.is_empty()
+    }
+}
+
+struct Extent<'a> {
+    effect: Effect<'a>,
+    /// As in [`PathEffect::only_scripts`].
+    only_scripts: bool,
+}
+
+/// One changed path, with what holds for it whatever the rules say.
+struct Edit<'a> {
+    comparison: Comparison<'a>,
+    path: &'a SourcePath,
+    change: &'a InputChange,
+    /// Why changed Rust code can reach further than its hits.
+    causes: BTreeSet<Cause>,
+    has_hits: bool,
+    /// Whether it is a link that led or leads to Rust and leads elsewhere now.
+    other_code: bool,
+    /// Hits, the extension `rs`, and the source of a build script show that a file is code.
+    is_data: bool,
+}
+
+impl<'a> Edit<'a> {
+    fn new(
+        comparison: Comparison<'a>,
+        path: &'a SourcePath,
+        change: &'a InputChange,
+        causes: BTreeSet<Cause>,
+        has_hits: bool,
+    ) -> Self {
+        let is_rust = change.rust().is_some();
+        let link = comparison.baseline.links.get(path);
+        let other_code = comparison.relinked.contains(path)
+            && link.is_some_and(|link| link.leads_to_rust || is_rust);
+        let mut packages = comparison.packages.0.values();
+        let is_script = packages.any(|package| package.compile_time.contains(path.as_path()));
+        Self {
+            comparison,
+            path,
+            change,
+            causes,
+            has_hits,
+            other_code,
+            is_data: !(has_hits || is_rust || other_code || is_script),
         }
-        let mut named = script.named.iter();
-        root && code_differs
-            // Such a file can be the text of `include_str!`.
-            || module
-            || named.any(|named| file.starts_with(named))
-            // Cargo also starts such a script again after an edit to a Rust file. That would select
-            // the whole package each time.
-            || script.names_nothing && nearest == Some(directory) && change.rust().is_none()
-    };
-    let scripts = comparison.baseline.scripts.packages.iter();
-    let scripts = scripts.map(|(directory, script)| (directory.as_path(), script));
-    let reading = scripts.filter(|(directory, script)| reads(directory, script));
-    reading.map(|(directory, _)| directory).collect()
+    }
+
+    /// How far the path reaches, and the rules that silence it. The build evidence counts first.
+    /// Only rules with the filterset `none()` take from it. Any other rule accounts only for data
+    /// without such evidence.
+    // @mara implements ADR-CHANGE-EFFECTS
+    // @mara implements REQ-INPUT-RULES
+    fn judge(&self) -> (Extent<'a>, &'a [String]) {
+        let evidence = self.evidence();
+        let explained = self.is_data && self.comparison.explained.contains(self.path);
+        let rules = self.comparison.silencing.get(self.path);
+        let Some(rules) = rules.filter(|_| !evidence.is_empty()) else {
+            let explained = explained && evidence.is_empty();
+            return (self.reach(evidence, explained), &[]);
+        };
+        let mut left = evidence.clone();
+        left.reading = self.readers(true);
+        if self.is_data {
+            left.compiled.clear();
+            left.running.clear();
+        }
+        let whole = self.reach(evidence, false);
+        let left = self.reach(left, explained);
+        // Code can keep every package that the evidence names. The rules then silence nothing.
+        let silenced = whole.effect.exceeds(&left.effect);
+        (left, if silenced { rules } else { &[] })
+    }
+
+    fn evidence(&self) -> BuildEvidence<'a> {
+        let Comparison {
+            baseline, packages, ..
+        } = self.comparison;
+        let compiled = baseline.compiled.get(self.path).into_iter().flatten();
+        // Such code leaves no hit in any test.
+        let running = self
+            .code_differs()
+            .then(|| packages.compiling_with(self.path));
+        BuildEvidence {
+            compiled: compiled.map(PathBuf::as_path).collect(),
+            running: running.into_iter().flatten().collect(),
+            reading: self.readers(false),
+        }
+    }
+
+    fn code_differs(&self) -> bool {
+        !self.change.rust().is_some_and(SourceChanges::is_empty)
+    }
+
+    /// `explained` says that rules account for the path.
+    fn reach(&self, evidence: BuildEvidence<'a>, explained: bool) -> Extent<'a> {
+        let Comparison {
+            baseline, packages, ..
+        } = self.comparison;
+        let path = self.path;
+        let mut causes = self.causes.clone();
+        // An unlisted file only matters to the scripts that read it.
+        let unlisted =
+            !baseline.inputs.contains_key(path) && !self.comparison.current.contains_key(path);
+        let is_compiled = !evidence.compiled.is_empty();
+        let mut reached = evidence.compiled;
+        if !evidence.running.is_empty() {
+            reached.extend(evidence.running);
+            causes.insert(Cause::CompileTime);
+        }
+        let bounded = match self.change.rust() {
+            _ if self.other_code => {
+                causes.insert(Cause::OutsideFunctions);
+                Effect::Tests
+            }
+            Some(rust) if rust.is_empty() => Effect::Harmless,
+            Some(_) => Effect::Tests,
+            None if unlisted => Effect::Tests,
+            None if self.has_hits || self.comparison.context_files.contains(path) => {
+                causes.extend(is_compiled.then_some(Cause::OutsideFunctions));
+                match self.has_hits {
+                    true => Effect::Tests,
+                    false => Effect::Harmless,
+                }
+            }
+            None => {
+                causes.extend((!explained).then_some(Cause::Unexplained));
+                Effect::Tests
+            }
+        };
+        let directory = packages.directory_of(path);
+        // Hits show that the file is code, and the build shows which packages compile it.
+        let known =
+            self.has_hits && is_compiled && causes == BTreeSet::from([Cause::OutsideFunctions]);
+        let readers = evidence.reading;
+        // Without another cause, the change reaches only the packages of these scripts.
+        let only_scripts = causes.is_empty() && !readers.is_empty();
+        let is_bounded = only_scripts || known || directory.is_some();
+        if !only_scripts {
+            reached.extend(directory);
+        }
+        if !readers.is_empty() {
+            causes.insert(Cause::CompileTime);
+        }
+        let is_local = |directory: &&Path| packages.0.contains_key(*directory);
+        let effect = match is_bounded && readers.iter().all(is_local) {
+            _ if causes.is_empty() => bounded,
+            false => Effect::Unbounded { causes },
+            true => {
+                reached.extend(readers);
+                let reached = reached.into_iter();
+                let reached = reached.flat_map(|directory| packages.with_dependents(directory));
+                Effect::Packages {
+                    causes,
+                    packages: reached.collect(),
+                }
+            }
+        };
+        Extent {
+            effect,
+            only_scripts,
+        }
+    }
+
+    /// The directories of the packages with a build script that reads this changed file, or only
+    /// of those with a script that compiles its code.
+    // @mara implements ADR-CHANGE-EFFECTS
+    // @mara implements REQ-UNCERTAIN-CHANGES
+    fn readers(&self, only_code: bool) -> BTreeSet<&'a Path> {
+        let nearest = self.comparison.packages.directory_of(self.path);
+        let code_differs = self.code_differs();
+        let file = self.path.as_path();
+        let reads = |directory: &Path, script: &ScriptInputs| {
+            let (root, module) = (script.roots.contains(file), script.modules.contains(file));
+            if only_code {
+                return (root || module) && code_differs && file.extension() == Some("rs".as_ref());
+            }
+            let mut named = script.named.iter();
+            root && code_differs
+                // Such a file can be the text of `include_str!`.
+                || module
+                || named.any(|named| file.starts_with(named))
+                // Cargo also starts such a script again after an edit to a Rust file. That would
+                // select the whole package each time.
+                || script.names_nothing
+                    && nearest == Some(directory)
+                    && self.change.rust().is_none()
+        };
+        let scripts = self.comparison.baseline.scripts.packages.iter();
+        let scripts = scripts.map(|(directory, script)| (directory.as_path(), script));
+        let reading = scripts.filter(|(directory, script)| reads(directory, script));
+        reading.map(|(directory, _)| directory).collect()
+    }
 }
 
 /// Every hash that each function has in these files.

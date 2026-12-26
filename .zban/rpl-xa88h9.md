@@ -26,5 +26,7 @@ Collect with `--full` and change `{ 1 }` to `{ 2 }`. `select` names `shared own`
 
 `rpl-1b88wc` covers an edit outside every function of a file that another package compiles as code. `rpl-1zfnmr` covers files that a build script reads. Neither covers this case. For build scripts, Ripple counts any change to a file that rustc read, because rustc lists text and modules alike. Doing that for every crate would select the package for each edit to its own code.
 
+The review of PR #49 found that an edit to a comment alone also changes the text. Ripple treats it as harmless, so it selects nothing, and `cargo nextest run` fails the test that reads the text. In the workspace above, start `shared/src/lib.rs` with `// 1`, let `text` assert that the included text starts with `// 1`, collect, and change the comment to `// 2`. `main` behaves the same.
+
 - [ ] Decide how to tell text from a module, or which files to treat as text.
 - [ ] Test an edit to a function and to a comment through the built binary.
