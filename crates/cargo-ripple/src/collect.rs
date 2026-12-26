@@ -26,6 +26,7 @@ use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapsho
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
+use crate::select::Silenced;
 use crate::status::{Evidence, Reason, Reasons};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,18 +45,21 @@ pub struct Collected {
     /// The file that holds the baseline.
     pub baseline: String,
     #[serde(flatten)]
-    pub fallback: Fallback,
+    pub findings: Findings,
     #[serde(flatten)]
     pub result: CollectionResult,
 }
 
-/// Why a refresh had to run the full eligible suite. At most one list holds something.
+/// What a refresh found when it compared the workspace with the baseline. `paths` and `reasons` say
+/// why it had to run the full eligible suite. At most one of them holds something.
 // @mara implements ADR-COLLECT-REPORT
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct Fallback {
+pub struct Findings {
     /// The changed paths that can affect any test.
     #[serde(rename = "fallback_paths")]
     pub paths: Vec<String>,
+    /// The changed files that rules silenced, as `select` reports them.
+    pub silenced: Vec<Silenced>,
     /// Why the baseline does not fit, as `status` reports it.
     pub reasons: Vec<Reason>,
 }
@@ -338,17 +342,17 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
     // The signals have their usual effect again once this goes out of scope.
     let watch = match Watch::start() {
         Ok(watch) => watch,
-        Err(error) => return Stop::Setup(error).report(None, unverified, Fallback::default()),
+        Err(error) => return Stop::Setup(error).report(None, unverified, Findings::default()),
     };
     // A signal also makes the tools fail, and that is not the cause.
-    let failed = |stop, file, previous, fallback| {
+    let failed = |stop, file, previous, findings| {
         let stop = watch.received().map_or(stop, Stop::Interrupted);
-        stop.report(file, previous, fallback)
+        stop.report(file, previous, findings)
     };
-    let mut fallback = Fallback::default();
+    let mut findings = Findings::default();
     let workspace = match Workspace::read(nextest) {
         Ok(workspace) => workspace,
-        Err(error) => return failed(Stop::Workspace(error), None, unverified, fallback),
+        Err(error) => return failed(Stop::Workspace(error), None, unverified, findings),
     };
     let file = match path {
         Some(path) => nextest.working_directory.join(path),
@@ -362,7 +366,7 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
                 Mode::Full => Stop::Store(error),
                 Mode::Diff => Stop::Unreadable(error),
             };
-            return failed(stop, Some(&file), unverified, fallback);
+            return failed(stop, Some(&file), unverified, findings);
         }
     };
     let state = match &previous {
@@ -371,27 +375,27 @@ pub fn collect(nextest: &Nextest, path: Option<&Path>, mode: Mode) -> Report<Col
     };
     if mode == Mode::Diff && previous.is_none() {
         let stop = Stop::NoBaseline(file.clone());
-        return failed(stop, Some(&file), state, fallback);
+        return failed(stop, Some(&file), state, findings);
     }
     let previous = previous.as_ref();
-    match replace(nextest, &workspace, &file, previous, mode, &mut fallback) {
+    match replace(nextest, &workspace, &file, previous, mode, &mut findings) {
         Ok(result) => Report::success(Collected {
             baseline: file.display().to_string(),
-            fallback,
+            findings,
             result,
         }),
-        Err(stop) => failed(stop, Some(&file), state, fallback),
+        Err(stop) => failed(stop, Some(&file), state, findings),
     }
 }
 
-/// `fallback` receives why a refresh needs the full suite, even if the collection fails later.
+/// `findings` receives what a refresh found, even if the collection fails later.
 fn replace(
     nextest: &Nextest,
     workspace: &Workspace,
     file: &Path,
     previous: Option<&Baseline>,
     mode: Mode,
-    fallback: &mut Fallback,
+    findings: &mut Findings,
 ) -> Result<CollectionResult, Stop> {
     // What this collection builds on. A full one compares its result with the previous baseline,
     // but takes nothing from it.
@@ -518,20 +522,18 @@ fn replace(
                 require_unmoved()?;
                 let (changes, answer) =
                     compared.select(basis, Judged::Stored, &mut suite, &mut list);
-                match answer? {
-                    Answer::Tests { tests, .. } => {
-                        affected = Some(tests.into_keys().collect::<BTreeSet<_>>());
-                    }
-                    Answer::FullSuite(_) => {
-                        let changes = changes.iter();
-                        let unbounded = changes.filter(|(_, change)| change.is_unbounded());
-                        fallback.paths = unbounded.map(|(path, _)| text(path)).collect();
-                    }
+                let effects = changes.iter().map(|(path, effect)| (*path, effect));
+                findings.silenced = Silenced::among(effects);
+                // A failure can still follow, and its report names these paths too.
+                let unbounded = changes.iter().filter(|(_, change)| change.is_unbounded());
+                findings.paths = unbounded.map(|(path, _)| text(path)).collect();
+                if let Answer::Tests { tests, .. } = answer? {
+                    affected = Some(tests.into_keys().collect::<BTreeSet<_>>());
                 }
                 compared.into_current()
             }
             Err(unfit) => {
-                fallback.reasons = Reasons::of(&unfit.differences).as_slice().to_vec();
+                findings.reasons = Reasons::of(&unfit.differences).as_slice().to_vec();
                 let snapshot = capture(None)?;
                 require_unmoved()?;
                 (snapshot, unfit.context)
@@ -920,7 +922,7 @@ impl Stop {
         self,
         file: Option<&Path>,
         previous: PreviousBaseline,
-        fallback: Fallback,
+        findings: Findings,
     ) -> Report<Collected> {
         let previous_baseline = match &self {
             Self::Store(StoreError::Stale { current, .. }) => match current {
@@ -938,7 +940,7 @@ impl Stop {
         let (_, code) = cause.contract();
         let content = file.map(|file| Collected {
             baseline: file.display().to_string(),
-            fallback,
+            findings,
             result: CollectionResult::NotStored(cause),
         });
         let failure = Failure {
@@ -964,10 +966,13 @@ impl TestName {
 impl fmt::Display for Collected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "baseline: {}", self.baseline)?;
-        for path in &self.fallback.paths {
+        for path in &self.findings.paths {
             writeln!(f, "full suite needed: {path} can affect any test")?;
         }
-        for reason in &self.fallback.reasons {
+        for silenced in &self.findings.silenced {
+            writeln!(f, "{silenced}")?;
+        }
+        for reason in &self.findings.reasons {
             writeln!(f, "full suite needed: {}", reason.explanation)?;
         }
         f.write_str("result: ")?;

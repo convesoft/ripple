@@ -24,6 +24,7 @@ export type {
   RunReport,
   SelectedTest,
   SelectReport,
+  SilencedFile,
   StatusReport,
   TestName,
   TestReason,

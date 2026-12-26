@@ -516,7 +516,7 @@ fn a_named_path_that_appears_or_changes_its_kind_selects_the_package_of_the_scri
 // @mara verifies ADR-CHANGE-EFFECTS
 // @mara verifies REQ-INPUT-RULES
 #[test]
-fn a_rule_decides_for_the_files_of_git_that_a_script_names() {
+fn only_none_silences_the_files_of_git_that_a_script_names() {
     let script = "fn main() {\n\
                       println!(\"cargo::rerun-if-changed=../.git/refs/heads\");\n\
                       generate(\"1\");\n\
@@ -533,7 +533,7 @@ fn a_rule_decides_for_the_files_of_git_that_a_script_names() {
     let projects = [
         (collected(script, "", &[]), APP.to_vec()),
         (with_rule("none()"), vec![]),
-        (with_rule("test(=reads)"), vec!["app reads"]),
+        (with_rule("test(=reads)"), APP.to_vec()),
     ];
     for (project, expected) in projects {
         assert!(project.selected().is_empty());
