@@ -107,8 +107,8 @@ pub enum Effect<'a> {
     Tests,
     Packages {
         causes: BTreeSet<Cause>,
-        /// The package of the path, those that compile it if it is no Rust file or a link, and the
-        /// local packages that depend on them.
+        /// The package of the path, those that [`Baseline::compiled`] holds for it, and the local
+        /// packages that depend on them.
         packages: BTreeSet<&'a PackageName>,
     },
     Unbounded {
@@ -347,7 +347,7 @@ impl<'a> Effects<'a> {
 /// The packages that the build shows to depend on a path, by directory. Rules play no part here.
 #[derive(Clone, Debug)]
 struct BuildEvidence<'a> {
-    /// They compile the file, which is no Rust file or a link.
+    /// They compile the file, as in [`Baseline::compiled`].
     compiled: BTreeSet<&'a Path>,
     /// They can run code of the file during compilation.
     running: BTreeSet<&'a Path>,
@@ -437,13 +437,23 @@ impl<'a> Edit<'a> {
             baseline, packages, ..
         } = self.comparison;
         let compiled = baseline.compiled.get(self.path).into_iter().flatten();
+        let compiled: BTreeSet<_> = compiled.map(PathBuf::as_path).collect();
         // Such code leaves no hit in any test.
-        let running = self
-            .code_differs()
-            .then(|| packages.compiling_with(self.path));
+        let mut running = BTreeSet::new();
+        if self.code_differs() {
+            running.extend(packages.compiling_with(self.path));
+            // Any other file can be data, and it reaches these packages without this.
+            if self.change.rust().is_some() {
+                let is_macro = |directory: &&Path| {
+                    let package = packages.0.get(*directory);
+                    package.is_some_and(|package| package.proc_macro)
+                };
+                running.extend(compiled.iter().copied().filter(is_macro));
+            }
+        }
         BuildEvidence {
-            compiled: compiled.map(PathBuf::as_path).collect(),
-            running: running.into_iter().flatten().collect(),
+            compiled,
+            running,
             reading: self.readers(false),
         }
     }
@@ -490,13 +500,18 @@ impl<'a> Edit<'a> {
         };
         let directory = packages.directory_of(path);
         // Hits show that the file is code, and the build shows which packages compile it.
-        let known =
-            self.has_hits && is_compiled && causes == BTreeSet::from([Cause::OutsideFunctions]);
+        let known = self.change.rust().is_none()
+            && self.has_hits
+            && is_compiled
+            && causes == BTreeSet::from([Cause::OutsideFunctions]);
         let readers = evidence.reading;
         // Without another cause, the change reaches only the packages of these scripts.
         let only_scripts = causes.is_empty() && !readers.is_empty();
         let is_bounded = only_scripts || known || directory.is_some();
-        if !only_scripts {
+        if only_scripts {
+            // Hits name everything that differs in the packages that compile the file.
+            reached.clear();
+        } else {
             reached.extend(directory);
         }
         if !readers.is_empty() {

@@ -186,7 +186,7 @@ The first step needs no build. Compare the current inputs with those of the refr
 | --- | --- | --- |
 | `harmless` | Only comments or formatting of a Rust file differ. Or the context read the file, as it reads a manifest or the lockfile, and its input matches. | None |
 | `tests` | A function differs, a file with hits outside every function differs, or unchanged code moved and can observe its position. | Those that recorded the function or the file |
-| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package, or it is a compiled file with hits. | Every eligible test of those packages and of the local packages that depend on them |
+| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package, or it is a compiled file with hits and without the extension `rs`. | Every eligible test of those packages and of the local packages that depend on them |
 | `unbounded` | The same, and the path lies in no local package. | The full eligible suite |
 
 A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
@@ -208,13 +208,15 @@ The compiler also reads files without the extension `rs`, through `include!`, `i
 - If the context read the file, such as a manifest that a test includes as text, a matching input does not make the change `harmless`, because the text differs. Only `none()` can silence it.
 - If the compiler reached a file through a symbolic link whose name lacks the extension `rs`, the baseline records the same packages for the link and for the file. This holds for a link to a directory and for each link in a chain. If only data lies behind the link, rules treat the link like the file.
 
+A package can also compile a Rust file that lies in another package, through `#[path]` or `include!`. The baseline then records every package that compiled the file. If only the package nearest above a Rust file compiles it, the baseline records nothing, since the place of the file shows it. A change with the effect `packages` reaches the recorded packages and their dependents besides the package of the path. An edit to a function that hits can name stays with the tests that recorded it. No rule silences such a file. If it lies in no local package, the effect stays `unbounded`. The compiler lists a Rust file that `include_str!` reads as text in the same way, so its package counts too. An edit to a function or a comment of that file still misses the tests that read the text, which `rpl-xa88h9` tracks.
+
 If a symbolic link on the way to a Rust file then leads elsewhere, that counts as a change outside every function for each package that compiled the file through the link, and it also selects the tests that ran a program of these packages or of their dependents. The baseline stores the target of each link, so an edit to the file behind an unchanged link `a.rs` still selects by function.
 
 No rule silences such a link when it leads elsewhere, whatever its name is. This includes a link to a directory and one in the middle of a path. The baseline stores for each link whether Rust lies behind it. That holds if a file behind it has the extension `rs`, or if a test has hits in one. A file without either counts as data, even if it holds constants. A link with the extension `rs` always counts.
 
 Cargo compares only the times of the files that links lead to, so it reuses the old binary if the new file is older than the last build. A collection builds again in that case, as [ADR-COLLECTION-INPUTS](collection.mara.md#01MAPJPR6FAN3BGACPRKVES06T) describes, but `run` selects the tests and then behaves like plain `cargo nextest run`, which can start the old binary.
 
-A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file of a package with a `proc-macro` target. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. One limit remains. Ripple does not recognize a local library that a build script or a procedural macro calls. A rule must name its files.
+A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file that lies in a package with a `proc-macro` target or that such a package compiles. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. One limit remains. Ripple does not recognize a local library that a build script or a procedural macro calls. A rule must name its files.
 
 A build script also reads files, and generated code can follow from them. Cargo keeps what a script printed, and rustc lists the files that it read for the script. rustc does not tell a module from the text of `include_str!`. A collection reads both after its build and stores the paths for each package. As for the files above, records of other builds do not count, since an earlier build can have used other features. A change to such a path has the effect `packages` for the package of the script and its dependents, with the cause `compile-time`. This adds to whatever the path selects by itself. Tests that ran code in the file need no more than that. The effect is `unbounded` if Ripple does not know the package.
 
@@ -252,7 +254,7 @@ The second step needs the eligible tests, so Ripple builds and lists them. If a 
 
 Only eligible tests are judged, so the plan holds no test that the build lacks or the request excludes. A stored test that is absent or excluded now gets no verdict and stays in the baseline. This holds for `select` and `run`. `collect --diff` also judges excluded stored tests, and removes an absent one if the baseline is compatible.
 
-The package of a path is the local package whose directory is nearest above it. This misses a Rust file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
+The package of a path is the local package whose directory is nearest above it.
 
 - A selector that collects tests path by path spreads the reasons of one test over several passes. Nothing then shows that every eligible test was considered.
 - Running or wrapping a build script to see what it reads would change the build that is measured. Cargo already keeps what the script names.
