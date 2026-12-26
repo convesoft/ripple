@@ -130,7 +130,6 @@ workspace = "rust"
 file = "crates/ruled/src/value.txt"
 replace = "1"
 with = "2"
-known-miss = { issue = "rpl-snqvxm", tests = ["ruled reads"] }
 
 # Code that runs while other code compiles
 
