@@ -250,3 +250,62 @@ Single runs with warm builds, one after the other: `collect --full` took 83.5 s 
 - ARM64, nx-rust, Mara's default profile, and Mara's workflow files.
 - A time for either command on a quiet machine.
 - A full run after an edit to a template or to the other included files.
+
+## Evidence of 2026-12-26, after #49
+
+Every number under "d9bb3fd" was measured in this run. Those under "43370f4" come from the section above.
+
+Measured with an unstripped debug build of d9bb3fd, called directly and not packed. The consumer was a disposable copy of Mara at 10968159 on x86-64, with the environment of the last run: `NEXTEST_PROFILE=ci-affected`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `NEXTEST_TEST_THREADS=48` (30 for the full runs). The configuration was that of the last run too, without the two additional rules for included files: `runtime` for Soufflé, `built` for the addon, `environment = ["TMPDIR"]`, both rules of Mara, and `none()` for `.zban/**`, `.github/**`, and `*.md`. The `none()` rule is our recommendation. Mara at 10968159 has only the other two.
+
+Verdict: #49 fixes the omissions of rpl-snqvxm in Mara. Three of its four edits omit nothing. The `none()` rule silences the fourth, `items.md`, and `select` reports it. The five ordinary edits select as many tests as before and omit none.
+
+`collect --full` passed 1,007 of 1,007 tests and stored 6 with a gap, all `lost-hits`. The unchanged tree selected those 6. A full run of the unchanged tree had no failure.
+
+### The files that a path rule matches
+
+"Selected" is `select --json` with the 6 tests that only a gap selects.
+
+| Edit | Failed | Selected at 43370f4 | Omitted | Selected at d9bb3fd | Omitted | `silenced` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `[languages.rust]` renamed in `code/catalog.toml` | 10 | 24 | 10 | 782 | 0 | Empty |
+| The first heading of `guide.md` | 2 | 24 | 2 | 782 | 0 | Empty |
+| `results/reporters.toml` emptied | 17 | 24 | 17 | 782 | 0 | Empty |
+| `items.md` of `docs-checks` emptied | 2 | 6 | 2 | 6 | 2 | The file, by `workspace.metadata.ripple.rule[0]`, the `none()` rule |
+
+The full run for `guide.md` had a third failure, `mara::hosts` `library_timing`, which `select` had also named. The event loop waited 278 ms against a limit of 200 ms while the machine was loaded. With the same edit and less load, the test passed alone.
+
+### Whether Mara must narrow its rule
+
+- `catalog.toml` and `reporters.toml`: no. Only rules that name tests match them.
+- `guide.md`: no. The `none()` rule matches it, but so do both rules for `crates/mara/src/**`, which name tests.
+- `items.md`: yes. Only the `none()` rule matches it. The rule must not match `crates/docs-checks/tests/fixtures/items.md`. A pattern cannot exclude a path, so replace `*.md` with the places of the documents:
+
+  ```toml
+  [[workspace.metadata.ripple.rule]]
+  paths = [".zban/**", ".github/**", ".agents/**", "docs/*.md", "AGENTS.md", "CLAUDE.md", "README.md", "SECURITY.md"]
+  filterset = "none()"
+  ```
+
+With this rule and the same baseline, the edit to `items.md` selects 17 tests, omits 0 of the 2 failing ones, and silences nothing. One line added to each of `README.md`, `docs/distribution.mara.md`, and `docs/template/index.mara.md` together still selects 6. The edit to `guide.md` still selects 782.
+
+This replaces the two additional rules under "Consumer changes before a rollout". Mara needs neither.
+
+### The five edits
+
+| Edit | Failed | Selected at 43370f4 | Selected at d9bb3fd | Omitted |
+| --- | --- | --- | --- | --- |
+| `schema_list` in `cli/read.rs` | 16 | 83 | 83 | 0 |
+| `item_line` in `cli/read.rs` | 248 | 266 | 266 | 0 |
+| `rename` in `mara-engine/src/relink.rs` | 31 | 52 | 52 | 0 |
+| `packages/mara-browser/output-limit.js`, full run of `mara::hosts` only | 7 | 16 | 16 | 0 |
+| The code of `daemon-lost` in `cli/client.rs` | 8 | 31 | 31 | 0 |
+
+The totals are equal. The names were not compared with the earlier run, whose reports no longer exist.
+
+### Refresh
+
+One commit added a line to `schema_list`. `collect --diff --json` ran 83 tests, retained 924, and removed 0, with 6 gaps. Afterwards `status` was `usable` and the unchanged tree selected 6. A panic in `schema_get` selected 79, 74 without gaps, and `cli/read.rs` was the only changed file.
+
+### Not measured
+
+ARM64, nx-rust, Mara's default profile, Mara's workflow files, the packed executable, and the cost on a quiet machine. The first open task needs the first four, so it stays open.
