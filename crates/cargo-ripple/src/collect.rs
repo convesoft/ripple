@@ -58,7 +58,7 @@ pub struct Findings {
     /// The changed paths that can affect any test.
     #[serde(rename = "fallback_paths")]
     pub paths: Vec<String>,
-    /// The compiled files that rules silenced, as `select` reports them.
+    /// The changed files that rules silenced, as `select` reports them.
     pub silenced: Vec<Silenced>,
     /// Why the baseline does not fit, as `status` reports it.
     pub reasons: Vec<Reason>,

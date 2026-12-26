@@ -109,7 +109,8 @@ pub struct Change {
     pub programs: Vec<Program>,
 }
 
-/// A changed file that a crate compiled in, but whose edit does not select the packages that did.
+/// A changed file on which the build depends, but whose rules keep packages or the full suite out
+/// of the selection.
 // @mara implements REQ-INPUT-RULES
 // @mara implements ADR-SELECT-REPORT
 #[derive(Clone, Debug, Serialize)]

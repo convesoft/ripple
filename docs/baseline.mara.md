@@ -176,6 +176,7 @@ Such a hit does not name the code behind it. Ignore it only if every check below
 These cases stay unnoticed:
 
 - Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
+- A build script generates code from an input that a rule with the filterset `none()` silences, and `select` names it.
 - A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit. `rpl-1zfnmr` and `rpl-5pmrm6` track this for every test.
 - An edit changes a constant in an included file without the extension `rs`, or a symbolic link then leads to another such file. No test has hits under the changed path, and every path rule that matches it has the filterset `none()`. The rules then silence the path, and `select` names it.
 - A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.

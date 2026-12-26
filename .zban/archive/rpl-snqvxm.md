@@ -85,3 +85,24 @@ Ruled out:
 - Keeping the full suite for a compiled file outside every package once a rule names tests. The rule accounts for the programs that read the file when they run, and the build shows which packages compile it.
 
 The lead repeats the measurement in Mara afterwards. Nothing here ran in Mara. There, an included `.md` file that only the broad `*.md` rule matches, such as `items.md`, stays silenced until that rule names narrower paths.
+
+## Changes after the review
+
+An independent review of PR #49 found two faults with one cause. The code applied rules in three places while it still gathered what the build shows. It now gathers that first. A rule that names tests takes nothing from it, and only rules with `none()` do. This replaces the points above that say otherwise.
+
+- A rule that names tests no longer drops the tests that depend on an input of a build script. The change selects what it selects without the rule, which can be the full suite.
+- The same holds for a compiled file outside every package. With a rule that names tests, it now needs the full suite again. The third point under "Ruled out" no longer applies.
+- `none()` also silences a data file in a package with a procedural macro, and an input of a build script. `silenced` lists a path exactly if the rules removed a package or the full suite from its effect. The source of a build script is code, so no rule silences it.
+
+Each reproduction is a test in `tests/included_sources.rs` and failed before this change. The failing tests come from a full run of nextest without Ripple.
+
+| Edit | Fails in the full run | Selected before | Selected now |
+| --- | --- | --- | --- |
+| `shared.txt`, which `reader` includes and the script of `builder` reads | `generated`, `reads` | `hosts`, `reads` | Full suite |
+| The same with only `builder` and `host` | `generated` | `hosts` | Full suite |
+| A new file that the script declares and that enables a `cfg` | `generated` | `hosts` | Full suite |
+| A file in a procedural macro package, with `none()` | `reads` | `reads`, and listed as silenced | None, and listed as silenced |
+
+In the second case, `run` now reports `tests-failed`, and `collect --diff` fails and keeps the baseline. In the last case, the user declares that the file affects no test, so the failing test is left out on purpose.
+
+Proof: `pnpm run checks` passed with 375 nextest cases and 29 Node tests. Mara schema and project validation passed.

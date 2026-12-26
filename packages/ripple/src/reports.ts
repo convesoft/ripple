@@ -143,7 +143,7 @@ const change = object(
 );
 export type Change = Infer<typeof change>;
 
-/** A compiled file that only path rules with the filterset `none()` match. */
+/** A file on which the build depends and that path rules with the filterset `none()` silence. */
 const silencedFile = object(
   fields({
     /** From the reported root. */
@@ -157,7 +157,7 @@ export type SilencedFile = Infer<typeof silencedFile>;
 /** What the comparison with a baseline that fits found. */
 const compared = {
   changes: list(change),
-  /** Editing these files does not select the packages that compile them. */
+  /** Rules keep what the build shows to depend on these files out of the selection. */
   silenced: list(silencedFile),
 };
 
@@ -274,7 +274,7 @@ const collection = allOf(
     fields({
       /** The changed paths that made a refresh run the full suite. */
       fallback_paths: list(string),
-      /** Editing these files did not select the packages that compile them. */
+      /** Rules kept what the build shows to depend on these files out of the refresh. */
       silenced: list(silencedFile),
       reasons: none,
     }),

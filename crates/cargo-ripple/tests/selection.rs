@@ -35,6 +35,12 @@ fn paths(texts: &[&str]) -> BTreeSet<SourcePath> {
     texts.iter().map(|text| path(text)).collect()
 }
 
+/// One rule with the filterset `none()` matches each of these paths.
+fn silencing(texts: &[&str]) -> BTreeMap<SourcePath, Vec<String>> {
+    let rules = || vec!["rule[0]".to_owned()];
+    texts.iter().map(|text| (path(text), rules())).collect()
+}
+
 fn item(name: &str) -> ItemId {
     ItemId {
         source: path(LIB),
@@ -500,8 +506,12 @@ fn an_edit_to_code_that_runs_at_compile_time_selects_the_package() {
     other.explained = paths(&[script]);
     let tool = other.packages.0.get_mut(&PathBuf::from("crates/tool"));
     tool.unwrap().compile_time.insert(script.into());
-    let expected = "packages app core tool: CompileTime";
+    let expected = "packages app core tool: CompileTime Unexplained";
     assert_eq!(effect(&other.select(), script), expected);
+    other.silencing = silencing(&[script]);
+    let selection = other.select();
+    assert_eq!(effect(&selection, script), expected);
+    assert!(selection.changes[&path(script)].silenced_by.is_empty());
 
     // Outside every local package.
     world.packages.0.remove(&core);
@@ -539,12 +549,9 @@ fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
     ];
     assert_eq!(selected(&selection), expected);
 
-    // A rule decides for data, whether the script names it, includes it, or names nothing.
+    // Only `none()` silences data, whether the script names it, includes it, or names nothing.
     let table = "crates/core/table.txt";
     let mut world = World::new(SOURCE, &[(table, Some("2"))]);
-    world.explained = paths(&[table]);
-    world.baseline.scripts.packages = [named("crates/tool", table)].into();
-    assert_eq!(effect(&world.select(), table), "tests");
     let compiling = |path: &str| {
         let script = ScriptInputs {
             modules: [path.into()].into(),
@@ -552,31 +559,60 @@ fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
         };
         (PathBuf::from("crates/tool"), script)
     };
-    world.baseline.scripts.packages = [compiling(table)].into();
-    assert_eq!(effect(&world.select(), table), "tests");
-    let script = ScriptInputs {
+    let names_nothing = ScriptInputs {
         names_nothing: true,
         ..ScriptInputs::default()
     };
-    world.baseline.scripts.packages = [("crates/core".into(), script)].into();
-    assert_eq!(effect(&world.select(), table), "tests");
-    world.explained.clear();
-    let expected = "packages app core: CompileTime Unexplained";
-    assert_eq!(effect(&world.select(), table), expected);
+    let of_tool = "packages app core tool: CompileTime Unexplained";
+    for (script, expected) in [
+        (named("crates/tool", table), of_tool),
+        (compiling(table), of_tool),
+        (
+            ("crates/core".into(), names_nothing),
+            "packages app core: CompileTime Unexplained",
+        ),
+    ] {
+        world.baseline.scripts.packages = [script].into();
+        world.explained.clear();
+        world.silencing.clear();
+        assert_eq!(effect(&world.select(), table), expected);
+        world.explained = paths(&[table]);
+        assert_eq!(effect(&world.select(), table), expected);
+        world.silencing = silencing(&[table]);
+        let selection = world.select();
+        assert_eq!(effect(&selection, table), "tests");
+        assert!(!selection.changes[&path(table)].silenced_by.is_empty());
+    }
+    world.silencing.clear();
 
-    // A rule does not decide for code that the script compiles.
+    // Not even `none()` silences code that the script compiles. The script can also read a comment
+    // as text, and that is data.
     let commented = format!("// Why.\n{SOURCE}");
-    for (after, expected) in [
+    let of_script = "packages tool: CompileTime";
+    for (after, script, expected, silenced) in [
         (
             &SOURCE.replace("{ 1 }", "{ 3 }"),
-            "packages tool: CompileTime",
+            compiling(LIB),
+            of_script,
+            false,
         ),
-        (&commented, "harmless"),
+        (&commented, compiling(LIB), "harmless", true),
+        (
+            &SOURCE.replace("{ 1 }", "{ 3 }"),
+            named("crates/tool", LIB),
+            "tests",
+            true,
+        ),
     ] {
         let mut edited = World::edit(SOURCE, after);
-        edited.baseline.scripts.packages = [compiling(LIB)].into();
+        edited.baseline.scripts.packages = [script].into();
         edited.explained = paths(&[LIB]);
-        assert_eq!(effect(&edited.select(), LIB), expected);
+        assert_eq!(effect(&edited.select(), LIB), of_script);
+        edited.silencing = silencing(&[LIB]);
+        let selection = edited.select();
+        assert_eq!(effect(&selection, LIB), expected);
+        let rules = selection.changes[&path(LIB)].silenced_by;
+        assert_eq!(!rules.is_empty(), silenced);
     }
 
     // Nothing is known about the dependents of this package.
@@ -1102,24 +1138,20 @@ fn a_compiled_file_that_is_no_rust_file_reaches_the_packages_that_compile_it() {
         edits.map(|name| effect(&selection, name))
     };
     let of_core = "packages app core tool: OutsideFunctions";
-    assert_eq!(
-        effects(&world),
-        [
-            of_core,
-            "packages app core tool: Unexplained",
-            "unbounded: OutsideFunctions",
-            "unbounded: Unexplained",
-        ]
-    );
+    let without_rules = [
+        of_core,
+        "packages app core tool: Unexplained",
+        "unbounded: OutsideFunctions",
+        "unbounded: Unexplained",
+    ];
+    assert_eq!(effects(&world), without_rules);
 
-    // A rule accounts for the programs that read a file, but not for the packages that compile it.
+    // A rule takes nothing from what the build shows.
     world.explained = edits.map(path).into();
-    let of_tool = "packages tool: OutsideFunctions";
-    assert_eq!(effects(&world), [of_core, of_core, of_tool, of_tool]);
+    assert_eq!(effects(&world), without_rules);
 
     // Only `none()` silences data, and only hits show that a file is none.
-    let rules = || vec!["rule[0]".to_owned()];
-    world.silencing = edits.map(|name| (path(name), rules())).into();
+    world.silencing = silencing(&edits);
     assert_eq!(effects(&world), [of_core, "tests", "harmless", "tests"]);
     let changes = select(world.comparison(), || Err::<Listing, _>(()));
     let changes = changes.unwrap_err().changes;

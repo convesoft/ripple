@@ -1,4 +1,5 @@
-//! Runs `cargo ripple` on disposable workspaces that compile files without the extension `rs`.
+//! Runs `cargo ripple` on disposable workspaces that compile files without the extension `rs`, or
+//! read them in a build script.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -73,6 +74,22 @@ impl Project {
         let report = self.ripple(&["select"]);
         let name = |test: &Json| test["test"].as_str().unwrap().to_owned();
         Some(report["tests"].as_array()?.iter().map(name).collect())
+    }
+
+    /// The names of the tests that fail in a full run of nextest without Ripple.
+    fn failing(&self) -> BTreeSet<String> {
+        let output = Command::new("cargo")
+            .args(["nextest", "run", "--no-fail-fast", "--color=never"])
+            .current_dir(self.base.join("ws"))
+            .env_clear()
+            .envs(&self.environment)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains("Summary"), "{text}");
+        let failures = text.lines().filter(|line| line.trim().starts_with("FAIL "));
+        let name = |line: &str| line.split_whitespace().last().unwrap().to_owned();
+        failures.map(name).collect()
     }
 
     /// The tests that one edit selects. The file is restored afterwards.
@@ -511,11 +528,11 @@ fn only_rules_that_select_nothing_silence_a_compiled_file() {
     assert_eq!(after(catalog), (cli.clone(), none.clone()));
     // One of the two rules names tests.
     assert_eq!(after(guide), (cli, none.clone()));
-    // No package lies around these files. A filterset without a match still names tests.
-    let docs = set(&["items", "sizes"]);
-    assert_eq!(after("shared/nothing.txt"), (docs, none.clone()));
-    let docs_and_hosts = set(&["hosts", "items", "sizes"]);
-    assert_eq!(after("web/compiled.txt"), (docs_and_hosts, none.clone()));
+    // No package lies around these files, so they need the full suite, as without a rule. A
+    // filterset without a match still names tests.
+    for path in ["shared/nothing.txt", "web/compiled.txt"] {
+        assert_eq!(after(path), (None, none.clone()));
+    }
 
     // No crate compiles these files, so the rule decides alone.
     let hosts = set(&["hosts"]);
@@ -549,4 +566,141 @@ fn only_rules_that_select_nothing_silence_a_compiled_file() {
     );
     // The refresh accepted the edit.
     assert_eq!(project.ripple(&["select"])["silenced"], none);
+}
+
+/// Independent packages: `host` holds the test that the rule names, `reader` includes `shared.txt`,
+/// and the script of `builder` passes on the text of the file at `input`.
+fn scripted(input: &str, filterset: &str, members: &[&str]) -> Project {
+    let project = Project::new();
+    let workspace = format!("[workspace]\nmembers = {members:?}\nresolver = \"3\"\n");
+    let rules = rules("workspace", &[("*.txt", filterset)]);
+    project.write("ws/Cargo.toml", &(workspace + &rules));
+    let reads = "#[test] fn reads() { assert_eq!(include_str!(\"../../shared.txt\"), \"1\"); }\n";
+    let generated = "#[test] fn generated() { assert_eq!(env!(\"VALUE\"), \"1\"); }\n";
+    let hosts = "#[test] fn hosts() {}\n";
+    for (package, library) in [("reader", reads), ("builder", generated), ("host", hosts)] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest(package, ""));
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    let script = format!(
+        "fn main() {{\n\
+             println!(\"cargo:rerun-if-changed={input}\");\n\
+             let value = std::fs::read_to_string(\"{input}\").unwrap_or(\"1\".into());\n\
+             println!(\"cargo:rustc-env=VALUE={{value}}\");\n\
+         }}\n"
+    );
+    project.write("ws/builder/build.rs", &script);
+    project
+}
+
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_rule_adds_its_tests_to_those_of_a_script_that_reads_the_file() {
+    let every = ["reader", "builder", "host"];
+    let project = scripted("../shared.txt", "test(=hosts)", &every);
+    project.write("ws/shared.txt", "1");
+    project.collect();
+    project.write("ws/shared.txt", "2");
+    let failing = ["generated", "reads"].map(str::to_owned).into();
+    assert_eq!(project.failing(), failing);
+    // No package lies around the file, so it needs the full suite, as without the rule.
+    assert_eq!(project.selected(), None);
+    assert_eq!(project.ripple(&["select"])["silenced"], json!([]));
+
+    // The package around the file bounds the change.
+    let project = scripted("value.txt", "test(=hosts)", &every);
+    project.write("ws/shared.txt", "1");
+    project.write("ws/builder/value.txt", "1");
+    project.collect();
+    project.write("ws/builder/value.txt", "2");
+    assert_eq!(project.failing(), ["generated".to_owned()].into());
+    assert_eq!(project.selected(), set(&["generated", "hosts"]));
+}
+
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_rule_does_not_hide_a_failure_that_a_script_causes() {
+    let project = scripted("../shared.txt", "test(=hosts)", &["builder", "host"]);
+    project.write("ws/shared.txt", "1");
+    project.collect();
+    project.write("ws/shared.txt", "2");
+    assert_eq!(project.failing(), ["generated".to_owned()].into());
+    assert_eq!(project.selected(), None);
+
+    let output = project.output(&["run", "--json", "--", "--no-fail-fast"]);
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["outcome"], "tests-failed", "{report}");
+    assert_eq!(report["failed"][0]["test"], "generated", "{report}");
+    let output = project.output(&["collect", "--diff", "--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    // The baseline still waits for the change.
+    assert_eq!(project.selected(), None);
+}
+
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_rule_adds_its_tests_to_those_of_a_script_that_waits_for_the_file() {
+    let project = scripted("../flag.txt", "test(=hosts)", &["builder", "host"]);
+    let script = "fn main() {\n\
+                      println!(\"cargo:rerun-if-changed=../flag.txt\");\n\
+                      println!(\"cargo:rustc-check-cfg=cfg(flag)\");\n\
+                      if std::path::Path::new(\"../flag.txt\").exists() {\n\
+                          println!(\"cargo:rustc-cfg=flag\");\n\
+                      }\n\
+                  }\n";
+    project.write("ws/builder/build.rs", script);
+    let library = "#[test] fn generated() { assert!(!cfg!(flag)); }\n";
+    project.write("ws/builder/src/lib.rs", library);
+    project.collect();
+    project.write("ws/flag.txt", "");
+    assert_eq!(project.failing(), ["generated".to_owned()].into());
+    assert_eq!(project.selected(), None);
+}
+
+/// The user declares that the file affects no test. The report is all that shows the failure.
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies ADR-SELECT-REPORT
+#[test]
+fn a_silenced_file_selects_nothing_whatever_part_of_the_build_reads_it() {
+    let script = scripted("../shared.txt", "none()", &["reader", "builder", "host"]);
+    script.write("ws/shared.txt", "1");
+
+    let library = "#[test] fn reads() { assert_eq!(include_str!(\"data.txt\"), \"1\"); }\n";
+    let macros = Project::new();
+    let manifest = manifest("macros", "") + "\n[lib]\nproc-macro = true\n";
+    let rules = rules("package", &[("*.txt", "none()")]);
+    macros.write("ws/Cargo.toml", &(manifest + &rules));
+    macros.write("ws/src/lib.rs", library);
+    macros.write("ws/src/data.txt", "1");
+
+    let cases = [
+        (
+            script,
+            "shared.txt",
+            "workspace",
+            &["generated", "reads"][..],
+        ),
+        (macros, "src/data.txt", "package", &["reads"]),
+    ];
+    for (project, path, scope, failing) in cases {
+        project.collect();
+        project.write(&format!("ws/{path}"), "2");
+        assert_eq!(Some(project.failing()), set(failing));
+        let rule = format!("{scope}.metadata.ripple.rule[0]");
+        let expected = json!([{ "path": path, "rules": [rule] }]);
+        let report = project.ripple(&["select"]);
+        assert_eq!(
+            (&report["tests"], &report["silenced"]),
+            (&json!([]), &expected)
+        );
+        for args in [&["run"][..], &["collect", "--diff"]] {
+            let report = project.ripple(args);
+            assert_eq!(report["silenced"], expected, "{report}");
+        }
+        assert_eq!(project.ripple(&["select"])["silenced"], json!([]));
+    }
 }

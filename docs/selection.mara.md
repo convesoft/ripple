@@ -106,9 +106,9 @@ Build Ripple's execution filter from current eligible identities. Omit stale bas
 
 A workspace rule pairs path globs with a nextest filterset. A matching change adds all eligible tests that satisfy the filterset, even when they have no coverage of that path. Rules can select a whole test binary or individual tests by name.
 
-A rule only adds tests if a crate compiled the matching file in, for example with `include_str!`. The packages that compile the file and their dependents are selected too. Only the filterset `none()` can silence such a file, and only if every matching rule has it. Name each silenced file and its rules in the result, so that a broad pattern cannot drop tests unnoticed.
+A rule only adds tests if the build depends on the matching file. This holds if a crate compiles it in, for example with `include_str!`, or if a build script reads it. The change then selects what it would select without the rule, and the tests of the rule as well. Only the filterset `none()` can silence such a file, and only if every matching rule has it. Name each silenced file and its rules in the result, so that a broad pattern cannot drop tests unnoticed.
 
-For a path that is no Rust file and that no crate compiles, a matching rule decides alone. This covers a file outside every package and a fixture that a test reads when it runs. Without this, a rule for `packages/**` could never replace the full suite with a few tests.
+For a path that is no Rust file and on which the build does not depend, a matching rule decides alone. This covers a file outside every package and a fixture that a test reads when it runs. Without this, a rule for `packages/**` could never replace the full suite with a few tests.
 
 Match each pattern against the whole path from the reported root. `*` matches any run of characters, `/` included, so `*.snap` covers every directory. `**` as a whole component matches any number of components. Every other character is literal. Reject `?`, brackets, braces, and backslashes. A rename matches through its old or new path. If several rules match, combine their tests.
 
@@ -186,19 +186,25 @@ The first step needs no build. Compare the current inputs with those of the refr
 | --- | --- | --- |
 | `harmless` | Only comments or formatting of a Rust file differ. Or the context read the file, as it reads a manifest or the lockfile, and its input matches. | None |
 | `tests` | A function differs, a file with hits outside every function differs, or unchanged code moved and can observe its position. | Those that recorded the function or the file |
-| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package, or it is a compiled file with hits or a rule. | Every eligible test of those packages and of the local packages that depend on them |
+| `packages` | The change can alter code that no hit names, or no evidence explains the path. The path lies in a local package, or it is a compiled file with hits. | Every eligible test of those packages and of the local packages that depend on them |
 | `unbounded` | The same, and the path lies in no local package. | The full eligible suite |
 
 A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
 
-A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. With an attribute macro or a declaration in its body it stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains such a path, whatever its filterset is, so only the tests of the rule are selected. A rule with the filterset `none()` therefore declares that its paths affect no test. A package depends on another through its normal, development, and build dependencies, directly or not. A local package that enters through `paths`, `[patch]`, or `[replace]` counts as a dependency of every local package, since it can stand for any other package.
+A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. With an attribute macro or a declaration in its body it stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains such a path, whatever its filterset is, so only the tests of the rule are selected. This does not hold for a path on which the build depends.
+
+The build depends on a path if a crate compiles the file in, if a build script reads it, or if it lies in a package with a `proc-macro` target. Ripple first finds what the path selects without any rule. A rule that names tests takes nothing from that, not even the full suite, and adds its tests. Rules with the filterset `none()` declare that the path affects no test, so they remove what follows from the build. If several rules match the path, each must have this filterset. Only the text `none()` counts, whatever spaces it holds. A filterset that happens to match no test still names tests.
+
+No rule silences code. This covers a changed function, a file with hits, the source of a build script, and a Rust module that such a script compiles. If a script names a Rust file or reads it as text, `none()` removes only what the script adds. `select` lists a path as silenced exactly if the rules removed a package or the full suite from its effect. It judges this by package, because that needs no build.
+
+A package depends on another through its normal, development, and build dependencies, directly or not. A local package that enters through `paths`, `[patch]`, or `[replace]` counts as a dependency of every local package, since it can stand for any other package.
 
 The compiler also reads files without the extension `rs`, through `include!`, `include_str!`, or `include_bytes!`. Ripple does not parse them, because an included file can be a fragment. The compiler lists source and data alike, so Ripple treats both as code outside every function. The baseline records which packages compiled each such file in the last refresh. Records that the build directory keeps from other builds do not count, unless an artifact of this build has no record of its own. An edit has the effect `packages` for the package of the path and for every package that compiled the file. The tests with hits in the file are selected too. The rules for other paths still hold with these differences:
 
 - If a test has hits in the file, the file holds code, and no rule can silence it. The effect is `packages` even if the path lies in no local package.
 - If no test has hits in the file, it can be data that a program also reads when it runs. Without a rule, the effect is `unbounded` if the path lies in no local package, even if the context read the file.
-- A rule that names tests accounts for the programs that read the file when they run, but not for the packages that compile it. The effect is `packages` even if the path lies in no local package, and the tests of the rule are added.
-- A rule with the filterset `none()` silences a file without hits, so its edit selects no test through the packages that compile it. If several rules match the file, each must have this filterset. Only the text `none()` counts, whatever spaces it holds. A filterset that happens to match no test still names tests. `select` lists each silenced file with its rules.
+- A rule that names tests changes nothing about this and adds its tests.
+- A rule with the filterset `none()` silences a file without hits, so its edit selects no test, even in a package with a `proc-macro` target. `select` lists the file with its rules.
 - If the context read the file, such as a manifest that a test includes as text, a matching input does not make the change `harmless`, because the text differs. Only `none()` can silence it.
 - If the compiler reached a file through a symbolic link whose name lacks the extension `rs`, the baseline records the same packages for the link and for the file. This holds for a link to a directory and for each link in a chain. If only data lies behind the link, rules treat the link like the file.
 
@@ -220,9 +226,9 @@ A build script also reads files, and generated code can follow from them. Cargo 
 | A symbolic link on the way to one of these paths | Any change of its target. |
 | The package, if the script names no path | A change to a file that is no Rust file. Cargo also runs the script again after an edit to Rust code, but that would select the whole package each time. |
 
-A rule that matches a path decides for it here, whatever its filterset is, so the path no longer counts as an input of the script. If a crate also compiles the file in, the packages that do so are still selected as described above. A changed function or other code in a Rust file that rustc read for the script still counts, as it does for every other Rust file.
+A rule that names tests adds them to all this. Only rules with the filterset `none()` stop a path from counting as an input of the script, and `select` then lists it as silenced. A changed function or other code in a Rust file that rustc read for the script still counts, as it does for every other Rust file. If a script names no path, `none()` for a file such as the README keeps an edit to it from selecting the package.
 
-A build script that embeds the Git revision often names files under `.git`, so every commit selects the tests of its package and of the dependents. If those tests do not depend on the revision, add a rule for `.git/**` with the filterset `none()`, or name the tests that check the revision instead.
+A build script that embeds the Git revision often names files under `.git`, so every commit selects the tests of its package and of the dependents. If those tests do not depend on the revision, add a rule for `.git/**` with the filterset `none()`. A rule that names the tests that check the revision would only add them.
 
 [ADR-COLLECTION-INPUTS](collection.mara.md#01MAPJPR6FAN3BGACPRKVES06T) describes the files that no listing holds. These limits remain:
 
@@ -251,7 +257,8 @@ The package of a path is the local package whose directory is nearest above it. 
 - A selector that collects tests path by path spreads the reasons of one test over several passes. Nothing then shows that every eligible test was considered.
 - Running or wrapping a build script to see what it reads would change the build that is measured. Cargo already keeps what the script names.
 - Parsing an included file as Rust would be a guess, since it can hold an expression or a part of an item.
-- Letting any rule replace the packages that compile a file loses the tests that read it. In Mara, a rule that added 24 host tests left out up to 17 tests that failed.
+- Letting any rule replace the packages that compile a file, or those with a script that reads it, loses the tests that depend on it. In Mara, a rule that added 24 host tests left out up to 17 tests that failed.
+- Letting a rule that names tests replace the full suite with the packages that the build shows would need a second meaning of such a rule, and a test that reads the file when it runs could go missing.
 - Evaluating a filterset to find out whether it selects nothing needs a build. A mistyped name would then silence a file.
 - Treating an unexplained path as harmless loses the tests of a fixture that only a build script reads.
 - Widening to the package of the path alone, as nx-rust does today, misses a dependent crate that inlines the changed code.

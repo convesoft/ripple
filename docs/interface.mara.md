@@ -327,7 +327,7 @@ The report adds these fields. A list that does not apply is empty.
 | `removed` | Stored | The stored tests that the build of a compatible baseline no longer has. Their evidence is gone from the baseline. |
 | `losses` | Stored | The reason for each loss of coverage in a test that ran. |
 | `fallback_paths` | All | The changed paths with the effect `unbounded`. They made `collect --diff` run the full eligible suite. |
-| `silenced` | All | The compiled files that path rules silenced, as `select` reports them. |
+| `silenced` | All | The changed files that path rules silenced, as `select` reports them. |
 | `reasons` | All | Why the baseline does not fit, as `select` reports it. This too made `collect --diff` run the full eligible suite. |
 | `hidden` | `not-stored` | The stored tests that need a refresh but that the request excludes or does not build. |
 
@@ -389,7 +389,7 @@ With `full-suite`, the outcome is `no-safe-selection`, the exit status is 4, and
 
 A full-suite answer costs no build, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects. On SIGINT or SIGTERM, Ripple stops the build and the listing and reports an `error`.
 
-Whenever a baseline was read, the report holds its `baseline` file and `identity`. Whenever the inputs were compared, `changes` lists every changed path and `silenced` lists the compiled files that path rules silenced.
+Whenever a baseline was read, the report holds its `baseline` file and `identity`. Whenever the inputs were compared, `changes` lists every changed path and `silenced` lists the files among them that path rules silenced.
 
 | Field | Content |
 | --- | --- |
@@ -401,7 +401,7 @@ Whenever a baseline was read, the report holds its `baseline` file and `identity
 | `covering_tests` | The number of stored tests with hits in the path. |
 | `programs` | The programs that those tests ran, as `status` names them. |
 
-Each entry of `silenced` holds the `path` and the `rules` that match it, named as in the reason of a test. It is a file that a crate compiled in, and every matching rule has the filterset `none()`, so its edit does not select the packages that compile it. [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) describes when this happens. An empty list means that no rule silenced a compiled file.
+Each entry of `silenced` holds the `path` and the `rules` that match it, named as in the reason of a test. The build depends on this file, because a crate compiles it in or a build script reads it, for example. Every matching rule has the filterset `none()`, and the rules removed packages or the full suite from what the change selects. A Rust file in the list can still select the tests that ran a changed function. [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) describes when this happens. An empty list means that no rule removed anything that follows from the build.
 
 A caller that knows more than Ripple can use `changes` to run less than the full suite after status 4. It then takes the responsibility for the paths that Ripple could not bound.
 
