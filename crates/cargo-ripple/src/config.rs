@@ -52,6 +52,10 @@ struct Member {
     name: PackageName,
     /// The directories of its path dependencies of every kind.
     dependencies: BTreeSet<PathBuf>,
+    /// Those that are normal dependencies.
+    normal: BTreeSet<PathBuf>,
+    /// Those that are build dependencies.
+    build: BTreeSet<PathBuf>,
     proc_macro: bool,
     /// The source files of its build scripts and procedural macros.
     compile_time: BTreeSet<PathBuf>,
@@ -160,23 +164,26 @@ impl Workspace {
             pending.extend(dependencies.map(|path| path.join("Cargo.toml")));
         }
 
+        let replaced = all_canonical(&replacements)?;
         let mut packages = BTreeMap::new();
         for manifest in &visited {
             let (Some(member), Some(directory)) = (known.get(manifest), manifest.parent()) else {
                 continue;
             };
+            let directory = canonical(directory)?;
             // A replacement can stand for a path dependency, or for a remote one that only other
             // remote packages name. Nothing here lists those.
             let dependencies = member.dependencies.iter().chain(&replacements);
             let package = LocalPackage {
                 name: member.name.clone(),
-                dependencies: dependencies
-                    .map(|path| canonical(path))
-                    .collect::<Result<_, _>>()?,
+                dependencies: all_canonical(dependencies)?,
+                normal: all_canonical(&member.normal)?,
+                build: all_canonical(&member.build)?,
+                replaces: replaced.contains(&directory),
                 proc_macro: member.proc_macro,
                 compile_time: member.compile_time.clone(),
             };
-            packages.insert(canonical(directory)?, package);
+            packages.insert(directory, package);
         }
         manifests.append(&mut visited);
         let manifests = manifests.iter().map(|path| canonical(path));
@@ -248,8 +255,12 @@ impl Metadata {
 
     fn members(&self) -> BTreeMap<PathBuf, Member> {
         let packages = self.packages.iter().map(|package| {
-            let dependencies = package.dependencies.iter();
-            let paths = dependencies.filter_map(|found| found.path.clone());
+            // Cargo names every dependency here, also an optional one or one of another target.
+            let paths = |included: fn(&Dependency) -> bool| {
+                let dependencies = package.dependencies.iter();
+                let dependencies = dependencies.filter(move |found| included(found));
+                dependencies.filter_map(|found| found.path.clone())
+            };
             let is = |target: &Target, kind: &str| target.kind.iter().any(|found| found == kind);
             let compile_time = package
                 .targets
@@ -257,7 +268,9 @@ impl Metadata {
                 .filter(|target| is(target, "custom-build") || is(target, "proc-macro"));
             let member = Member {
                 name: PackageName(package.name.clone()),
-                dependencies: paths.collect(),
+                dependencies: paths(|_| true).collect(),
+                normal: paths(|found| found.kind.is_none()).collect(),
+                build: paths(|found| found.kind.as_deref() == Some("build")).collect(),
                 proc_macro: package
                     .targets
                     .iter()
@@ -732,6 +745,14 @@ struct Target {
 struct Dependency {
     /// The directory of a path dependency.
     path: Option<PathBuf>,
+    /// `dev` or `build`. `None` for a normal dependency.
+    kind: Option<String>,
+}
+
+fn all_canonical<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<BTreeSet<PathBuf>, ConfigError> {
+    paths.into_iter().map(|path| canonical(path)).collect()
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, ConfigError> {

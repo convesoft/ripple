@@ -140,6 +140,9 @@ impl World {
             let package = LocalPackage {
                 name: PackageName(name.into()),
                 dependencies: dependencies.iter().map(Into::into).collect(),
+                normal: dependencies.iter().map(Into::into).collect(),
+                build: BTreeSet::new(),
+                replaces: false,
                 proc_macro: false,
                 compile_time: BTreeSet::new(),
             };
@@ -528,6 +531,57 @@ fn an_edit_to_code_that_runs_at_compile_time_selects_the_package() {
 }
 
 // @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn an_edit_to_a_library_that_runs_at_compile_time_selects_the_packages_that_call_it() {
+    let edited = SOURCE.replace("{ 1 }", "{ 3 }");
+    let core = PathBuf::from("crates/core");
+    let tool = PathBuf::from("crates/tool");
+    let calling = |source: &str, edited: &str, proc_macro: bool| {
+        let mut world = World::edit(source, edited);
+        let package = world.packages.0.get_mut(&tool).unwrap();
+        package.dependencies.insert(core.clone());
+        package.proc_macro = proc_macro;
+        let kind = match proc_macro {
+            true => &mut package.normal,
+            false => &mut package.build,
+        };
+        kind.insert(core.clone());
+        world
+    };
+    for proc_macro in [false, true] {
+        // `core` and `app` keep the tests that recorded the function.
+        let mut world = calling(SOURCE, &edited, proc_macro);
+        let expected = [
+            "core reads: item read",
+            "tool idles: CompileTime",
+            "tool starts: CompileTime",
+        ];
+        assert_eq!(selected(&world.select()), expected);
+
+        // No rule silences code.
+        world.explained = paths(&[LIB]);
+        world.silencing = silencing(&[LIB]);
+        let selection = world.select();
+        assert_eq!(effect(&selection, LIB), "packages tool: CompileTime");
+        assert_eq!(selected(&selection), expected);
+        assert!(selection.changes[&path(LIB)].silenced_by.is_empty());
+
+        let world = calling(SOURCE, &format!("// Why.\n{SOURCE}"), proc_macro);
+        assert_eq!(effect(&world.select(), LIB), "harmless");
+    }
+
+    // Tests that use the library do not run during compilation.
+    let mut world = World::edit(SOURCE, &edited);
+    let package = world.packages.0.get_mut(&tool).unwrap();
+    package.dependencies.insert(core);
+    package.proc_macro = true;
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "tests");
+    assert_eq!(selected(&selection), ["core reads: item read"]);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
 #[test]
 fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
     let named = |package: &str, path: &str| {
@@ -695,6 +749,9 @@ fn an_unexplained_path_selects_its_package_or_the_whole_suite() {
         let root = LocalPackage {
             name: PackageName("root".into()),
             dependencies: BTreeSet::new(),
+            normal: BTreeSet::new(),
+            build: BTreeSet::new(),
+            replaces: false,
             proc_macro: false,
             compile_time: BTreeSet::new(),
         };
@@ -1050,7 +1107,79 @@ fn a_package_that_replaces_another_reaches_every_local_package() {
         let names = current.packages.with_dependents(directory);
         let names: Vec<_> = names.into_iter().map(|name| name.0.as_str()).collect();
         assert_eq!(names, ["a", "b", "found"]);
+        // A remote build script or procedural macro can call it.
+        assert_eq!(callers(&current, "vendor/found"), "vendor/found");
     }
+}
+
+/// The packages whose compilation can call `<library>/src/lib.rs`.
+fn callers(current: &CurrentInputs, library: &str) -> String {
+    let file = path(&format!("{library}/src/lib.rs"));
+    let found = current.packages.calling(&file).into_iter();
+    let names: Vec<_> = found.map(|path| path.to_str().unwrap()).collect();
+    names.join(" ")
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn cargo_names_the_libraries_that_run_at_compile_time() {
+    let members = "[workspace]\nresolver = \"3\"\nmembers = [\"*\"]\n";
+    let (_project, current) = current_inputs(members, |project| {
+        let depends =
+            |kind: &str, name: &str| format!("[{kind}]\n{name} = {{ path = \"../{name}\" }}\n");
+        let packages = [
+            // Renamed and transitive, with a cycle that only tests close.
+            (
+                "a",
+                "[build-dependencies]\nother = { path = \"../lib\", package = \"lib\" }".into(),
+            ),
+            ("lib", depends("dependencies", "deep")),
+            ("deep", depends("dev-dependencies", "a")),
+            // Optional, or only for another target.
+            (
+                "b",
+                "[build-dependencies]\noptional = { path = \"../optional\", optional = true }\n"
+                    .to_owned()
+                    + &depends("target.'cfg(windows)'.build-dependencies", "windows"),
+            ),
+            ("optional", String::new()),
+            ("windows", String::new()),
+            (
+                "macros",
+                "[lib]\nproc-macro = true\n".to_owned()
+                    + &depends("dependencies", "parse")
+                    + &depends("dev-dependencies", "tested"),
+            ),
+            ("parse", String::new()),
+            ("tested", String::new()),
+            // The code of a user of the macro does not run then.
+            ("user", depends("dependencies", "macros")),
+        ];
+        for (name, dependencies) in packages {
+            project.write(
+                &format!("ws/{name}/Cargo.toml"),
+                &manifest(name, &dependencies),
+            );
+            project.write(&format!("ws/{name}/src/lib.rs"), "");
+        }
+        project.write("ws/a/build.rs", "fn main() {}\n");
+        project.write("ws/b/build.rs", "fn main() {}\n");
+    });
+    for (library, expected) in [
+        ("lib", "a"),
+        ("deep", "a"),
+        ("optional", "b"),
+        ("windows", "b"),
+        ("macros", "macros"),
+        ("parse", "macros"),
+        ("a", ""),
+        ("tested", ""),
+        ("user", ""),
+    ] {
+        assert_eq!(callers(&current, library), expected, "{library}");
+    }
+    assert!(current.packages.calling(&path("lib/notes.txt")).is_empty());
 }
 
 // @mara verifies ADR-CHANGE-EFFECTS
