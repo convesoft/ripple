@@ -95,12 +95,18 @@ nx-rust:
 
 Packages: an executable built on this machine needs glibc 2.39, and Mara's runners have 2.35 (Ubuntu 22.04). The Debian 12 build for ARM64 needs 2.34. rpl-j87jm5 chooses the version.
 
-## Handoff (2026-12-25T22:21:38Z)
+## Handoff (2026-12-26T12:57:59Z)
 
-- Measured on 82e5380, on branch `test/mara-repeat`. See the section "after #38, #39 and #41".
-- Next: rpl-09yf6x. It needs a decision of the maintainer and blocks the rollout in Mara. Afterwards repeat an edit with a rebuilt addon.
-- Open, box 1: Mara's nightly collection and pull request flow on a real ARM64 machine, and a collection under Mara's default profile.
-- Rejected: leaving the addon out of `runtime`, since the host tests then fail in a collection. Building the addon again does not restore the baseline, since two builds of one commit differ.
+- State on 2026-12-26: `main` at 2857315 or later, every pull request of this round merged (49, 51 to 56), none open. The previous lead's branch `feat/run-diff-collection` holds nothing that is not on `main` after the tracker pull request from `chore/handoff-slice-4`.
+- Done this round: path rules add tests and only `none()` silences (rpl-snqvxm, proven on Mara: 10, 2 and 17 omitted tests became 0); Node tests run on Vitest so Mara reads all results; `tests/reference_selection.rs` checks 26 edits against a full nextest run; `scripts/check-verification.sh` fails the checks on a test that did not run or a lost check; the interruption test fixture no longer depends on Bash timing.
+- Working mode set by the maintainer: the lead decides merges, wording, triage and reviewers and reports them. Ask only for product decisions (user-visible behavior, the contract of a released format, scope) or crucial ones (data safety, security, irreversible steps). Report progress by waves. Write `pnpm nx` and `pnpm mara`, never `pnpm exec`.
+- How the work ran: one worker per issue in its own worktree on a branch from `origin/main`, each opening its own pull request without merging; an independent Codex review of the pushed commit that tries to break the claim; a fresh worker per fix round; the lead reads narrow fix diffs itself; merge one pull request at a time and check CI on `main`.
+- Next, in this order. First the eight known misses in `crates/cargo-ripple/tests/reference_selection/corpus.toml`; each has a failing entry ready, and a fix must remove its `known-miss` key: rpl-1b88wc, rpl-xa88h9, rpl-d90dkr, rpl-5pmrm6, rpl-f2xs4w, rpl-zwftwa, rpl-2q5gf8, rpl-1zfnmr. Fixes that touch `selection.rs` or the baseline format conflict with each other, so keep those in order and run only independent ones in parallel.
+- Then rpl-bsvv8r (a flaky failure reported as passed gives `run` the wrong outcome), rpl-0y4z4e, rpl-e89dz1 (interrupt lost at spawn, no data loss), rpl-3vse6e (an included text file selects 782 of 1,007 tests in Mara).
+- Then the open task of this issue: nx-rust inside Nx, and Mara's nightly and pull request flow. Never change, build in or push to the clones of Mara and nx-rust; use disposable copies.
+- Mara's configuration for Ripple, measured: `runtime = ["target/souffle-2.5/souffle"]`, `built = ["target/debug/libmara_node.so"]`, the host-test rule, and a `none()` rule that lists `.agents/**`, `docs/*.md`, `AGENTS.md`, `CLAUDE.md`, `README.md`, `SECURITY.md`, `.zban/**`, `.github/**`. A plain `*.md` there silences a fixture and omits 2 failing tests.
+- Left to the maintainer: rpl-j87jm5 and rpl-18rrta (publishing, licences, glibc floor 2.39 against 2.35 on Mara's runners). Deferred to the release: rpl-kny43c (ARM64 job in CI, stored baselines of released formats). REQ-PLATFORMS stays Draft until then.
+- Limits accepted by the lead: a change that removes a check on purpose is blocked by the gate and needs the maintainer; a stale local `origin/main` can pass the comparison locally; `pnpm run checks` skips the Nx cache; after a retargeted symbolic link `run` behaves like plain Cargo (rpl-hbg3wv).
 
 ## Evidence of 2026-12-25, after #38, #39 and #41
 
