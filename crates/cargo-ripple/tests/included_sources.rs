@@ -568,6 +568,71 @@ fn only_rules_that_select_nothing_silence_a_compiled_file() {
     assert_eq!(project.ripple(&["select"])["silenced"], none);
 }
 
+/// `reader` includes `outside.txt`, and the filterset of the rule for `pattern` is wrong.
+fn misruled(pattern: &str) -> Project {
+    let project = Project::new();
+    let workspace = "[workspace]\nmembers = [\"reader\"]\nresolver = \"3\"\n";
+    let rules = rules("workspace", &[(pattern, "no_such_predicate(x)")]);
+    project.write("ws/Cargo.toml", &format!("{workspace}{rules}"));
+    project.write("ws/reader/Cargo.toml", &manifest("reader", ""));
+    let library =
+        "#[test] fn reads() { assert!(!include_str!(\"../../outside.txt\").is_empty()); }\n";
+    project.write("ws/reader/src/lib.rs", library);
+    project.write("ws/outside.txt", "1");
+    project.write("ws/reader/data.txt", "1");
+    project.collect();
+    project
+}
+
+/// Every command names the wrong filterset, and the baseline stays as it is.
+fn assert_rule_rejected(project: &Project) {
+    let baseline = project.ripple(&["status"])["baseline"].clone();
+    let baseline = || fs::read(baseline.as_str().unwrap()).unwrap();
+    let before = baseline();
+    let reports = [&["select"][..], &["run"], &["collect", "--diff"]].map(|args| {
+        let output = project.output(&[args, &["--json"]].concat());
+        serde_json::from_slice::<Json>(&output.stdout).unwrap()
+    });
+    let kept = baseline() == before;
+    let outcomes = reports.each_ref().map(|report| &report["outcome"]);
+    assert_eq!((outcomes, kept), ([&json!("error"); 3], true));
+
+    for report in &reports {
+        let reason = report["failure"]["reason"].as_str().unwrap();
+        for part in ["ripple.rule[0].filterset", "no_such_predicate(x)"] {
+            assert!(reason.contains(part), "{report}");
+        }
+    }
+    let [select, run, collect] = &reports;
+    assert_eq!(select["selection"], Json::Null, "{select}");
+    assert_eq!(run["executed"], json!(0), "{run}");
+    assert_eq!(collect["cause"], "discovery-failed", "{collect}");
+    let unbounded = json!(["outside.txt"]);
+    assert_eq!(collect["fallback_paths"], unbounded, "{collect}");
+}
+
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_wrong_rule_for_a_file_that_needs_the_full_suite_is_an_error() {
+    let project = misruled("outside.txt");
+    project.write("ws/outside.txt", "2");
+    assert_rule_rejected(&project);
+}
+
+/// The rule matches a file that a package bounds. Another change needs the full suite.
+// @mara verifies REQ-INPUT-RULES
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_wrong_rule_beside_a_change_that_needs_the_full_suite_is_an_error() {
+    let project = misruled("reader/data.txt");
+    project.write("ws/outside.txt", "2");
+    // Without a matching rule, nothing asks nextest about the filterset.
+    assert_eq!(project.selected(), None);
+    project.write("ws/reader/data.txt", "2");
+    assert_rule_rejected(&project);
+}
+
 /// Independent packages: `host` holds the test that the rule names, `reader` includes `shared.txt`,
 /// and the script of `builder` passes on the text of the file at `input`.
 fn scripted(input: &str, filterset: &str, members: &[&str]) -> Project {

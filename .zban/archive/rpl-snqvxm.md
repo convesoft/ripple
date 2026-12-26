@@ -106,3 +106,14 @@ Each reproduction is a test in `tests/included_sources.rs` and failed before thi
 In the second case, `run` now reports `tests-failed`, and `collect --diff` fails and keeps the baseline. In the last case, the user declares that the file affects no test, so the failing test is left out on purpose.
 
 Proof: `pnpm run checks` passed with 375 nextest cases and 29 Node tests. Mara schema and project validation passed.
+
+## Changes after the second review
+
+The second review found that a wrong filterset went unnoticed when the change needed the full suite. `select` returned that answer before nextest saw the rule, so `run` succeeded and `collect --diff` replaced the baseline. On `main`, the same happened if another change needed the full suite.
+
+Nextest now checks the filterset of every rule that matches a changed path, whatever the selection is. A wrong one is an error and the baseline stays. A valid rule selects what it did before.
+
+- `select` now builds the tests for a full-suite answer if a rule matches a changed path, since nextest needs the build. If that build fails, `select` reports an `error`. Without a matching rule, the answer still costs no build. ADR-CHANGE-EFFECTS and ADR-SELECT-REPORT say so.
+- `collect --diff` also lists `fallback_paths` if this check fails.
+
+`a_wrong_rule_for_a_file_that_needs_the_full_suite_is_an_error` and `a_wrong_rule_beside_a_change_that_needs_the_full_suite_is_an_error` run `select`, `run`, and `collect --diff`. Both failed before the change. Proof: `pnpm run checks` passed with 377 nextest cases.

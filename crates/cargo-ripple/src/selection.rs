@@ -211,14 +211,17 @@ pub struct Unlisted<'a, E> {
 }
 
 /// Give each changed path its effect. If all are bounded, call `list` and judge each eligible test.
-/// `list` usually builds the tests, so an unbounded change must not reach it.
+/// `list` usually builds the tests, so an unbounded change reaches it only if a rule matches. A
+/// wrong filterset is then an error, although the full suite would run.
 // @mara implements ADR-CHANGE-EFFECTS
+// @mara implements REQ-INPUT-RULES
 pub fn select<'a, E>(
     comparison: Comparison<'a>,
     list: impl FnOnce() -> Result<Listing, E>,
 ) -> Result<Selection<'a>, Unlisted<'a, E>> {
     let Effects { paths, differing } = Effects::of(comparison);
-    let answer = if paths.values().any(PathEffect::is_unbounded) {
+    let is_unbounded = paths.values().any(PathEffect::is_unbounded);
+    let answer = if is_unbounded && comparison.explained.is_empty() {
         Answer::FullSuite
     } else {
         let Listing { eligible, rules } = match list() {
@@ -232,9 +235,12 @@ pub fn select<'a, E>(
             let reasons = reasons(&test, comparison.baseline, &paths, &differing, &rules);
             Some((test, Reasons::new(reasons)?))
         });
-        Answer::Tests {
-            tests: tests.collect(),
-            rules,
+        match is_unbounded {
+            true => Answer::FullSuite,
+            false => Answer::Tests {
+                tests: tests.collect(),
+                rules,
+            },
         }
     };
     Ok(Selection {

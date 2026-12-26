@@ -387,7 +387,7 @@ With `full-suite`, the outcome is `no-safe-selection`, the exit status is 4, and
 | `other-format` | Another version of Ripple wrote the file. |
 | `unbounded-change` | A changed path has the effect `unbounded`. |
 
-A full-suite answer costs no build, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects. On SIGINT or SIGTERM, Ripple stops the build and the listing and reports an `error`.
+A full-suite answer costs no build unless a path rule matches a changed path, because Ripple reads the baseline and compares the inputs before it asks nextest for the tests. With such a rule, nextest has to check the filterset, and that needs the build. A baseline that is damaged or cannot be opened is an `error`, as in `status`. So is a failed build, a failed listing, and a filterset that nextest rejects. On SIGINT or SIGTERM, Ripple stops the build and the listing and reports an `error`.
 
 Whenever a baseline was read, the report holds its `baseline` file and `identity`. Whenever the inputs were compared, `changes` lists every changed path and `silenced` lists the files among them that path rules silenced.
 

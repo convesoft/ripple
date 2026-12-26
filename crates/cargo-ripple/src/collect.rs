@@ -524,15 +524,11 @@ fn replace(
                     compared.select(basis, Judged::Stored, &mut suite, &mut list);
                 let effects = changes.iter().map(|(path, effect)| (*path, effect));
                 findings.silenced = Silenced::among(effects);
-                match answer? {
-                    Answer::Tests { tests, .. } => {
-                        affected = Some(tests.into_keys().collect::<BTreeSet<_>>());
-                    }
-                    Answer::FullSuite(_) => {
-                        let changes = changes.iter();
-                        let unbounded = changes.filter(|(_, change)| change.is_unbounded());
-                        findings.paths = unbounded.map(|(path, _)| text(path)).collect();
-                    }
+                // A failure can still follow, and its report names these paths too.
+                let unbounded = changes.iter().filter(|(_, change)| change.is_unbounded());
+                findings.paths = unbounded.map(|(path, _)| text(path)).collect();
+                if let Answer::Tests { tests, .. } = answer? {
+                    affected = Some(tests.into_keys().collect::<BTreeSet<_>>());
                 }
                 compared.into_current()
             }

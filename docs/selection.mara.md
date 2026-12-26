@@ -239,7 +239,7 @@ A build script that embeds the Git revision often names files under `.git`, so e
 
 The context leaves out the `metadata` tables of a manifest, so a change to them is `harmless`. A build script that reads the `metadata` tables of a manifest must name the manifest, or a rule must. A script that names no path covers the manifest of its own package. A rule adds its tests whatever the effect of the path is. A declared `runtime` file does not count as read by the context, because its digest leaves out the executable bit. If only that bit changes, no evidence explains the path.
 
-The second step needs the eligible tests, so Ripple builds and lists them only if no path is `unbounded`. Each eligible test gets every reason that applies. A test without a reason is left out.
+The second step needs the eligible tests, so Ripple builds and lists them. If a path is `unbounded`, it does so only when a rule matches a changed path. Nextest then checks the filterset of each such rule, and a wrong one is an error although the full suite would run. Each eligible test gets every reason that applies. A test without a reason is left out.
 
 | Reason | Meaning |
 | --- | --- |
