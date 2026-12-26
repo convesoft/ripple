@@ -2,7 +2,6 @@
 title: Keep the evidence of a program that a test did not start again in a refresh
 status: todo
 type: bug
-priority: high
 parent: rpl-9ybw0t
 discovered_from: rpl-yn27zm
 created_at: 2026-12-25T21:08:11Z
@@ -32,3 +31,7 @@ See [ADR-REFRESH-POINT, ADR-BASELINE-VALUE](../docs/baseline.mara.md) and [REQ-D
 
 - [ ] Decide when a refresh may drop earlier evidence. Keeping the union forever would select a test for a program that it no longer uses, until the next full collection.
 - [ ] Test the four rows through the built binary.
+
+## Lead's ruling of 2026-12-26
+
+The reproduction needs a test that keeps state in a file outside the workspace between runs, which is an input that Ripple does not see ([RISK-INDIRECT-INPUTS](../docs/selection.mara.md)). The miss is real but does not block the first release. The fix, if any, is to decide when a refresh may drop earlier evidence.
