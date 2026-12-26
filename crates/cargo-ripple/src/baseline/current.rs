@@ -329,10 +329,15 @@ impl Request<'_> {
         let settings = self.portable(Json::Object(settings));
         manifests.insert("configuration".into(), settings);
         let packages = local.packages.into_iter().map(|(directory, package)| {
-            let dependencies = package.dependencies.iter();
+            let directories = |paths: &BTreeSet<PathBuf>| {
+                let paths = paths.iter().map(|path| relative(self.root, path));
+                paths.collect()
+            };
             let compile_time = package.compile_time.iter();
             let package = LocalPackage {
-                dependencies: dependencies.map(|path| relative(self.root, path)).collect(),
+                dependencies: directories(&package.dependencies),
+                normal: directories(&package.normal),
+                build: directories(&package.build),
                 compile_time: compile_time
                     .flat_map(|path| below(self.root, path))
                     .map(|path| path.as_path().to_owned())

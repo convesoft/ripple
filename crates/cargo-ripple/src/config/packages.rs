@@ -18,6 +18,13 @@ pub struct LocalPackage {
     /// The directories of the local packages that this one names as normal, development, or build
     /// dependencies, and of those that replace a package.
     pub dependencies: BTreeSet<PathBuf>,
+    /// Those of `dependencies` that it names as normal dependencies.
+    pub normal: BTreeSet<PathBuf>,
+    /// Those of `dependencies` that it names as build dependencies, if it has a build script.
+    pub build: BTreeSet<PathBuf>,
+    /// Whether Cargo uses it in place of another package, through `paths`, `[patch]`, or
+    /// `[replace]`.
+    pub replaces: bool,
     /// Whether it has a `proc-macro` target.
     pub proc_macro: bool,
     /// The source files of its build scripts and procedural macros, from the reported root. They
@@ -42,6 +49,39 @@ impl LocalPackages {
                 || package.proc_macro && nearest == Some(directory.as_path())
         });
         packages.map(|(directory, _)| directory.as_path())
+    }
+
+    /// The directories of the packages whose compilation can call this Rust file as part of a
+    /// library: those with a build dependency that reaches its package through normal dependencies,
+    /// and those with a procedural macro that does.
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub fn calling(&self, path: &SourcePath) -> BTreeSet<&Path> {
+        let is_rust = path.as_path().extension() == Some("rs".as_ref());
+        let library = self.directory_of(path).filter(|_| is_rust);
+        let Some(library) = library else {
+            return BTreeSet::new();
+        };
+        let mut callers = BTreeSet::new();
+        let mut reached = BTreeSet::new();
+        let mut pending = vec![library];
+        while let Some(library) = pending.pop() {
+            if !reached.insert(library) {
+                continue;
+            }
+            for (directory, package) in &self.0 {
+                // A remote build script or procedural macro can call a replacement. Cargo does not
+                // list remote packages here, so count every package that can depend on it.
+                let is_caller = package.build.contains(library)
+                    || directory == library && (package.proc_macro || package.replaces);
+                if is_caller {
+                    callers.insert(directory.as_path());
+                }
+                if package.normal.contains(library) {
+                    pending.push(directory);
+                }
+            }
+        }
+        callers
     }
 
     /// The package in `directory` and every package that depends on it, directly or not.
