@@ -117,3 +117,16 @@ Nextest now checks the filterset of every rule that matches a changed path, what
 - `collect --diff` also lists `fallback_paths` if this check fails.
 
 `a_wrong_rule_for_a_file_that_needs_the_full_suite_is_an_error` and `a_wrong_rule_beside_a_change_that_needs_the_full_suite_is_an_error` run `select`, `run`, and `collect --diff`. Both failed before the change. Proof: `pnpm run checks` passed with 377 nextest cases.
+
+## Verdict in Mara
+
+Measured on 2026-12-26 with d9bb3fd on a copy of Mara at 10968159, profile `ci-affected`, with the same rules and edits as under "In Mara". The fix holds.
+
+| Edit | Failed in the full run | Selected | Omitted |
+| --- | --- | --- | --- |
+| `catalog.toml` | 10 | 782 | 0 |
+| `guide.md` | 2 | 782 | 0 |
+| `reporters.toml` | 17 | 782 | 0 |
+| `items.md` | 2 | 6 | 2, and `silenced` names the file and the `none()` rule |
+
+Mara must narrow `*.md` in its `none()` rule because of `items.md`. With a narrower rule, that edit selects 17 tests and omits none. The five ordinary edits still select 83, 266, 52, 16, and 31 tests and omit none. The last section of `rpl-4j4zz0` holds the rule and the method.
