@@ -1,0 +1,10 @@
+mod error;
+
+fn convert() -> Result<(), error::Error> {
+    Err(())?
+}
+
+#[test]
+fn reads() {
+    assert_eq!(convert().unwrap_err().line, 4);
+}

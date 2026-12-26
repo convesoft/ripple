@@ -1,5 +1,5 @@
 #[track_caller]
-fn here() -> u32 {
+pub fn here() -> u32 {
     std::panic::Location::caller().line()
 }
 
@@ -11,3 +11,5 @@ fn position() -> u32 {
 fn reads() {
     assert_eq!(position(), 7);
 }
+
+pub mod constant;

@@ -11,10 +11,11 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, Block, FnArg, ImplItem, Item, Meta, ReceiverKind, Signature, Token, TraitItem,
-    Visibility,
+    Attribute, Block, Expr, FnArg, ImplItem, Item, Meta, PatIdent, ReceiverKind, Signature, Token,
+    TraitItem, Visibility,
 };
 
+use super::names::{WorkspaceNames, name};
 use super::{ItemHash, ItemId, SourceItem, SourcePath};
 
 /// One Rust file. A file that does not parse keeps its content digest, so an edit still shows.
@@ -69,18 +70,25 @@ pub enum Reach {
 /// Digests of the source positions that the code can observe.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Positions {
-    /// Where the code invokes `line!()` or `column!()`, or names `Location`.
+    /// Where the code invokes `line!()` or `column!()`, or names `Location`. For code that names a
+    /// `#[track_caller]` function of the workspace, where every token of the code is.
     pub explicit: Option<Vec<u8>>,
     /// Where every token is, if a macro that Ripple does not know could read a position.
     pub opaque: Option<Vec<u8>>,
 }
 
 impl RustSource {
-    // @mara implements ADR-ITEM-HASHES
+    /// Parse a file by itself. To compare positions, use [`Self::parse_in`].
     pub fn parse(path: SourcePath, bytes: &[u8]) -> Self {
+        Self::parse_in(path, bytes, &WorkspaceNames::default())
+    }
+
+    /// Parse a file of a workspace that gives these names a meaning.
+    // @mara implements ADR-ITEM-HASHES
+    pub fn parse_in(path: SourcePath, bytes: &[u8], names: &WorkspaceNames) -> Self {
         let items = std::str::from_utf8(bytes)
             .map_err(|error| error.to_string())
-            .and_then(|text| parse_items(&path, text).map_err(|error| error.to_string()));
+            .and_then(|text| parse_items(&path, text, names).map_err(|error| error.to_string()));
         Self {
             path,
             content: digest(Sha256::new_with_prefix(bytes)),
@@ -101,7 +109,7 @@ impl RustSource {
     }
 }
 
-fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
+fn parse_items(path: &SourcePath, text: &str, names: &WorkspaceNames) -> syn::Result<RustItems> {
     let mut file = syn::parse_file(text)?;
     // syn removes both prefixes before it assigns spans.
     let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
@@ -110,6 +118,7 @@ fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
 
     let mut extract = Extract {
         path,
+        names,
         offset,
         functions: Vec::new(),
         macro_definitions: 0,
@@ -121,11 +130,72 @@ fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
     };
     extract.items(&mut file.items, &root);
     let outside = Fingerprint::of(file.to_token_stream(), false);
+    let mut calls = OutsideCalls {
+        names,
+        positions: outside.positions,
+    };
+    calls.visit_file(&file);
     Ok(RustItems {
         functions: extract.functions,
         outside: outside.hash,
-        outside_positions: outside.positions,
+        outside_positions: calls.positions,
     })
+}
+
+/// Finds calls that can report their position outside every function, as in a constant. An import
+/// or a declaration only gives the name, and its position means nothing.
+struct OutsideCalls<'a> {
+    names: &'a WorkspaceNames,
+    positions: Positions,
+}
+
+impl<'ast> Visit<'ast> for OutsideCalls<'_> {
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        self.positions
+            .observe_calls(self.names, expression, |variables| {
+                variables.visit_expr(expression);
+            });
+    }
+}
+
+impl Positions {
+    /// Count where every token of this code is if it uses a function that reports its caller.
+    /// `visit` must show the same code to the visitor.
+    ///
+    /// The name alone does not tell what the function reports. A path can begin on an earlier
+    /// line, and `let f = here;` leaves the call to a later one. A function pointer reports the
+    /// definition, which names the function too.
+    // @mara implements REQ-UNCERTAIN-CHANGES
+    fn observe_calls(
+        &mut self,
+        names: &WorkspaceNames,
+        code: &impl ToTokens,
+        visit: impl FnOnce(&mut Variables),
+    ) {
+        if names.is_empty() {
+            return;
+        }
+        let mut variables = Variables::default();
+        visit(&mut variables);
+        let code = code.to_token_stream();
+        if names.reports_caller(code.clone(), &variables.0) {
+            let everywhere = Fingerprint::of(code, true).positions.opaque;
+            let hash = Sha256::new_with_prefix(self.explicit.take().unwrap_or_default())
+                .chain_update(everywhere.unwrap_or_default());
+            self.explicit = Some(hash.finalize().to_vec());
+        }
+    }
+}
+
+/// The names of the parameters and local variables in some code.
+#[derive(Default)]
+struct Variables(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for Variables {
+    fn visit_pat_ident(&mut self, variable: &'ast PatIdent) {
+        self.0.insert(name(&variable.ident));
+        visit::visit_pat_ident(self, variable);
+    }
 }
 
 /// The code around a function.
@@ -156,6 +226,7 @@ fn within(context: &ItemHash, tokens: TokenStream) -> ItemHash {
 /// Moves functions out of the syntax tree, leaving the code around them.
 struct Extract<'a> {
     path: &'a SourcePath,
+    names: &'a WorkspaceNames,
     offset: usize,
     functions: Vec<Function>,
     macro_definitions: usize,
@@ -280,7 +351,12 @@ impl Extract<'_> {
         }
 
         let span = byte_span(&tokens, self.offset);
-        let fingerprint = Fingerprint::of(tokens, in_macro);
+        let mut fingerprint = Fingerprint::of(tokens.clone(), in_macro);
+        let positions = &mut fingerprint.positions;
+        positions.observe_calls(self.names, &tokens, |variables| {
+            variables.visit_signature(signature);
+            variables.visit_block(block);
+        });
         let id = ItemId {
             source: self.path.clone(),
             qualified_name: format!("{}{}", scope.name, signature.ident),
@@ -634,7 +710,7 @@ fn is_keyword(ident: &Ident) -> bool {
     syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err()
 }
 
-fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
+pub(super) fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
     let punct = |token: Option<&TokenTree>, expected| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected);
     let mut before = before.iter().rev();
     let last = before.next();
