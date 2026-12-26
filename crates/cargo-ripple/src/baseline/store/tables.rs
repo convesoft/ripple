@@ -1,4 +1,4 @@
-//! The rows of format version 2. Any change to them needs a new
+//! The rows of format version 3. Any change to them needs a new
 //! [`FORMAT_VERSION`](crate::baseline::FORMAT_VERSION).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,7 +25,8 @@ use crate::nextest::{TestBinaryId, TestId};
 ///   neither for any other file.
 /// - `script`: a path that the build scripts of a package read. `unlisted` holds such a file if it is
 ///   no input, and each directory that a script names.
-/// - `compiled`: one package that compiles a file which is no Rust file, by its directory.
+/// - `compiled`: one package that compiles a file which is no Rust file, or compiles through a
+///   symbolic link, by its directory. `link` holds the target of each such link.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "
 CREATE TABLE snapshot (
@@ -51,6 +52,7 @@ CREATE TABLE unlisted (path BLOB PRIMARY KEY, content BLOB NOT NULL) STRICT, WIT
 CREATE TABLE compiled (
     path BLOB NOT NULL, package BLOB NOT NULL, PRIMARY KEY (path, package)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE link (path BLOB PRIMARY KEY, target BLOB NOT NULL) STRICT, WITHOUT ROWID;
 CREATE TABLE test (
     id INTEGER PRIMARY KEY, package TEXT NOT NULL, binary TEXT NOT NULL, name TEXT NOT NULL,
     coverage TEXT NOT NULL, origin TEXT
@@ -160,6 +162,11 @@ pub(super) fn write(
         }
     }
     drop(compiled);
+    let mut link = transaction.prepare("INSERT INTO link VALUES (?1, ?2)")?;
+    for (path, target) in &baseline.links {
+        link.execute(params![path_bytes(path.as_path()), path_bytes(target)])?;
+    }
+    drop(link);
     write_tests(&transaction, &baseline.tests)?;
     Ok(transaction.commit()?)
 }
@@ -335,6 +342,7 @@ pub(super) fn baseline(connection: &Connection) -> Result<Baseline> {
         inputs: inputs(connection)?,
         scripts: scripts(connection)?,
         compiled: compiled(connection)?,
+        links: links(connection)?,
         tests: tests(connection)?,
     })
 }
@@ -463,6 +471,17 @@ fn compiled(connection: &Connection) -> Result<BTreeMap<SourcePath, BTreeSet<Pat
         Ok(())
     })?;
     Ok(compiled)
+}
+
+fn links(connection: &Connection) -> Result<BTreeMap<SourcePath, PathBuf>> {
+    let mut links = BTreeMap::new();
+    each(connection, "SELECT path, target FROM link", |row| {
+        let target: Vec<u8> = row.get(1)?;
+        let target = OsStr::from_bytes(&target).into();
+        links.insert(source_path(row.get(0)?)?, target);
+        Ok(())
+    })?;
+    Ok(links)
 }
 
 /// A function without the path that its file supplies.

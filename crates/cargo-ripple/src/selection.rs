@@ -35,6 +35,8 @@ pub struct Comparison<'a> {
     ///
     /// [`Configuration::explained`]: crate::config::Configuration::explained
     pub explained: &'a BTreeSet<SourcePath>,
+    /// The changed paths that are a link in [`Baseline::links`] and lead elsewhere now.
+    pub relinked: &'a BTreeSet<SourcePath>,
     pub packages: &'a LocalPackages,
 }
 
@@ -79,6 +81,8 @@ pub struct PathEffect<'a> {
     /// Whether the change is uncertain only because build scripts read the path. The tests that ran
     /// code in it then need no other reason than what they recorded.
     pub only_scripts: bool,
+    /// Whether the path is a link that leads elsewhere now. Hits name only the file behind it.
+    pub relinked: bool,
 }
 
 impl PathEffect<'_> {
@@ -96,8 +100,8 @@ pub enum Effect<'a> {
     Tests,
     Packages {
         causes: BTreeSet<Cause>,
-        /// The package of the path, those that compile it if it is no Rust file, and the local
-        /// packages that depend on them.
+        /// The package of the path, those that compile it if it is no Rust file or a link, and the
+        /// local packages that depend on them.
         packages: BTreeSet<&'a PackageName>,
     },
     Unbounded {
@@ -110,7 +114,8 @@ pub enum Effect<'a> {
 pub enum Cause {
     /// A version of the file does not parse.
     Unparsed,
-    /// Code outside every function differs, or a compiled file that Ripple does not parse.
+    /// Code outside every function differs, or a compiled file that Ripple does not parse. Or a
+    /// link to a Rust file leads elsewhere.
     OutsideFunctions,
     /// Unchanged code can resolve a name to a new function.
     AddedFunction,
@@ -296,10 +301,16 @@ impl<'a> Effects<'a> {
             }
             let has_hits = covered.contains_key(path);
             // Without hits, a compiled file can be data, and a rule can explain it.
-            let explained = !has_hits && comparison.explained.contains(path);
+            let explained =
+                !has_hits && change.rust().is_none() && comparison.explained.contains(path);
+            let relinked = comparison.relinked.contains(path);
             let compiled = baseline.compiled.get(path).filter(|_| !explained);
             compiling.extend(compiled.into_iter().flatten().map(PathBuf::as_path));
             let bounded = match change.rust() {
+                Some(_) if relinked => {
+                    causes.insert(Cause::OutsideFunctions);
+                    Effect::Tests
+                }
                 Some(rust) if rust.is_empty() => Effect::Harmless,
                 Some(_) => Effect::Tests,
                 None if unlisted => Effect::Tests,
@@ -353,6 +364,7 @@ impl<'a> Effects<'a> {
                 covering,
                 programs,
                 only_scripts,
+                relinked,
             };
             (path, effect)
         });
@@ -476,6 +488,9 @@ fn reasons<'a>(
         };
         // Another package can compile the file or run a program built from it.
         let covers = !change.only_scripts && change.covering.contains(test);
+        let mut programs = hits.into_iter().flat_map(|hits| &hits.programs);
+        let covers = covers
+            || change.relinked && programs.any(|program| packages.contains(program.parts().1));
         if packages.contains(&test.binary.package) || covers {
             let causes = causes.iter();
             reasons.extend(causes.map(|cause| Reason::UncertainChange {

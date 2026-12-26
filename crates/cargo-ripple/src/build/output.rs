@@ -30,7 +30,7 @@ pub struct BuildOutput {
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
     /// Each file that this build compiled, and each symbolic link on the way to one, with the
-    /// canonical directories of the packages that compile it. Paths with the extension `rs` and
+    /// canonical directories of the packages that compile it. Rust files that are no link and
     /// generated files are absent. The parent directory of each path is canonical. The compiler
     /// lists the data of `include_str!` and `include_bytes!` in the same way as the source of
     /// `include!`.
@@ -280,8 +280,8 @@ impl BuildConfig {
                     continue;
                 }
                 let mut paths = follow(&named).0;
-                paths.insert(real);
-                paths.retain(|path| !is_rust(path) && !is_under(path, &output_dirs));
+                paths.extend((!is_rust(&real)).then_some(real));
+                paths.retain(|path| !is_under(path, &output_dirs));
                 for path in paths {
                     let packages = compiled_by.entry(path).or_default();
                     packages.insert(package.clone());

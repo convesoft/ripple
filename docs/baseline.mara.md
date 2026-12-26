@@ -157,7 +157,7 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | Path base | The Cargo workspace relative to the reported root. |
 | Context | The named inputs of the collection. |
 | Refresh point | The time, the Git revision when there is one, the digest and Rust items of every input, and the paths that each build script reads. |
-| Compiled files | For each input without the extension `rs` that the compiler read, and each symbolic link on the way to a compiled file, the directories of the packages that compiled it. |
+| Compiled files | For each input without the extension `rs` that the compiler read, and each symbolic link on the way to a compiled file, the directories of the packages that compiled it. For each link, also its target. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
 A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. A hit in the active toolchain's own standard library, such as one from `thread_local!`, names no file of the user. It counts against this unless the conditions below hold. Store each gap as a fixed code. Incomplete or missing coverage always names at least one gap, and the model cannot hold it without one. Otherwise a test could count as incomplete with no reason to report. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
@@ -168,7 +168,7 @@ Such a hit does not name the code behind it. Ignore it only if every check below
 | --- | --- | --- |
 | The path belongs to the toolchain | The compiler in the sysroot reports its commit. The path lies in the library directory of that commit, or in the sources installed in that sysroot, outside the root. | The compiler reports its own commit. |
 | No path was renamed | The compiler wrapper recorded the compilation of each local artifact of this build. No setting names a compiler or another wrapper, the compiler lies in a toolchain, and no argument can rename a path. | The compiler in the toolchain is a real one. |
-| The baseline holds each source | Every file that the compiler lists exists and is an input of the baseline. So is every symbolic link under the root on the way to it, unless its name has the extension `rs`. | Generated code follows from inputs that Ripple traces. |
+| The baseline holds each source | Every file that the compiler lists exists and is an input of the baseline. So is every symbolic link under the root on the way to it. | Generated code follows from inputs that Ripple traces. |
 | An edit selects the package | The package nearest above each source compiles it, or there is none and the full suite runs. No compiled file without the extension `rs` invokes a macro. | No path rule leaves out a test that such a file affects. |
 | A line shift shows | `thread_local!` counts as a macro that can observe its position. No local source gives the name of a trusted standard macro to another macro, by a definition, a rename, or `#[macro_use]` on another crate. | No other crate exports a macro under such a name that declares a thread-local variable. |
 | The test ran only its own package | The profiles of all attempts in this collection name only programs of the test's package. | The attempts show every program that the result depends on. |
@@ -201,7 +201,7 @@ The baseline lives at `target/ripple/baseline.sqlite` under the Cargo workspace 
 | Justifies | [REQ-BASELINE-IDENTITY](#01MAN08931BAS59BQG557JZEE8) |
 | Justifies | [REQ-PUBLISH-BASELINE](#01MAN0892KPWN3XDEGWBFGMW79) |
 
-The identity is a SHA-256 digest of the database format version, path base, context, comparison point, and every test's evidence, in one canonical order. The comparison point includes the stored items of each Rust file and the packages that compiled each other file, since they decide what a later comparison finds. It leaves out the time of the refresh and every local path. The model computes it. No caller can set it.
+The identity is a SHA-256 digest of the database format version, path base, context, comparison point, and every test's evidence, in one canonical order. The comparison point includes the stored items of each Rust file, the packages that compiled each other file, and the target of each link on the way to a compiled file, since they decide what a later comparison finds. It leaves out the time of the refresh and every local path. The model computes it. No caller can set it.
 
 The store writes the identity into the header, so `status` reads it without loading the coverage. Loading the whole value recomputes the identity and rejects a snapshot that does not match.
 

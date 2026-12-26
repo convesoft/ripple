@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,9 +22,7 @@ use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
-use crate::items::workspace::{
-    Input, Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted,
-};
+use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
@@ -558,10 +557,15 @@ fn replace(
     let compiled = output.compiled_by.iter().filter_map(|(source, packages)| {
         let path = below(source)?;
         let packages = packages.iter().map(|dir| relative(&snapshot.root, dir));
-        let is_input = matches!(snapshot.inputs.get(&path), Some(Input::Other(_)));
+        let is_input = snapshot.inputs.contains_key(&path);
         is_input.then(|| (path, packages.collect()))
     });
-    let compiled = compiled.collect();
+    let compiled: BTreeMap<_, _> = compiled.collect();
+    let links = compiled.keys().filter_map(|path| {
+        let target = fs::read_link(snapshot.root.join(path.as_path())).ok()?;
+        Some((path.clone(), target))
+    });
+    let links = links.collect();
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);
@@ -630,6 +634,7 @@ fn replace(
         inputs: snapshot.inputs,
         scripts,
         compiled,
+        links,
         tests,
     };
     // This runs Git, which an interruption stops, so it comes before the publication.

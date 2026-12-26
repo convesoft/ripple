@@ -197,6 +197,11 @@ pub(super) fn of(baseline: &Baseline) -> Identity {
         encoder.number(packages.len());
         packages.iter().for_each(|package| encoder.path(package));
     }
+    encoder.number(baseline.links.len());
+    for (path, target) in &baseline.links {
+        encoder.path(path.as_path());
+        encoder.path(target);
+    }
 
     encoder.number(baseline.tests.len());
     for (test, evidence) in &baseline.tests {

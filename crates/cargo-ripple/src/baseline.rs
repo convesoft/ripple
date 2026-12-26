@@ -28,7 +28,7 @@ use crate::nextest::TestId;
 use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 // @mara implements ADR-BASELINE-VALUE
 #[derive(Clone, Debug)]
@@ -48,6 +48,9 @@ pub struct Baseline {
     ///
     /// [`LocalPackages`]: crate::config::LocalPackages
     pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,
+    /// The target of each link in [`Self::compiled`], as the link names it. The input at such a
+    /// path holds the content of the file, which also differs after an edit to that file.
+    pub links: BTreeMap<SourcePath, PathBuf>,
     pub tests: BTreeMap<TestId, TestEvidence>,
 }
 
