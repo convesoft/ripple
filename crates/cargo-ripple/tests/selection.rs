@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
-    Baseline, Context, CurrentInputs, Gap, Gaps, Hits, Refresh, TestCoverage, TestEvidence,
+    Baseline, BuildScripts, Context, CurrentInputs, Gap, Gaps, Hits, Refresh, ScriptInputs,
+    TestCoverage, TestEvidence,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::collection::{AttemptCoverage, Coverage};
@@ -146,6 +147,7 @@ impl World {
                     revision: None,
                 },
                 inputs: before.inputs,
+                scripts: BuildScripts::default(),
                 compiled: BTreeMap::new(),
                 tests,
             },
@@ -510,6 +512,74 @@ fn an_edit_to_code_that_runs_at_compile_time_selects_the_package() {
 
 // @mara verifies ADR-CHANGE-EFFECTS
 #[test]
+fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
+    let named = |package: &str, path: &str| {
+        let script = ScriptInputs {
+            named: [path.into()].into(),
+            ..ScriptInputs::default()
+        };
+        (PathBuf::from(package), script)
+    };
+    // Tests with hits in the file keep their own reasons.
+    let mut world = World::edit(SOURCE, &SOURCE.replace("{ 1 }", "{ 3 }"));
+    world.baseline.scripts.packages = [named("crates/tool", "crates/core/src")].into();
+    let selection = world.select();
+    assert_eq!(effect(&selection, LIB), "packages tool: CompileTime");
+    let expected = [
+        "core reads: item read",
+        "tool idles: CompileTime",
+        "tool starts: CompileTime",
+    ];
+    assert_eq!(selected(&selection), expected);
+
+    // A rule decides for data, whether the script names it, includes it, or names nothing.
+    let table = "crates/core/table.txt";
+    let mut world = World::new(SOURCE, &[(table, Some("2"))]);
+    world.explained = paths(&[table]);
+    world.baseline.scripts.packages = [named("crates/tool", table)].into();
+    assert_eq!(effect(&world.select(), table), "tests");
+    let compiling = |path: &str| {
+        let script = ScriptInputs {
+            modules: [path.into()].into(),
+            ..ScriptInputs::default()
+        };
+        (PathBuf::from("crates/tool"), script)
+    };
+    world.baseline.scripts.packages = [compiling(table)].into();
+    assert_eq!(effect(&world.select(), table), "tests");
+    let script = ScriptInputs {
+        names_nothing: true,
+        ..ScriptInputs::default()
+    };
+    world.baseline.scripts.packages = [("crates/core".into(), script)].into();
+    assert_eq!(effect(&world.select(), table), "tests");
+    world.explained.clear();
+    let expected = "packages app core: CompileTime Unexplained";
+    assert_eq!(effect(&world.select(), table), expected);
+
+    // A rule does not decide for code that the script compiles.
+    let commented = format!("// Why.\n{SOURCE}");
+    for (after, expected) in [
+        (
+            &SOURCE.replace("{ 1 }", "{ 3 }"),
+            "packages tool: CompileTime",
+        ),
+        (&commented, "harmless"),
+    ] {
+        let mut edited = World::edit(SOURCE, after);
+        edited.baseline.scripts.packages = [compiling(LIB)].into();
+        edited.explained = paths(&[LIB]);
+        assert_eq!(effect(&edited.select(), LIB), expected);
+    }
+
+    // Nothing is known about the dependents of this package.
+    world.baseline.scripts.packages = [named("vendor/other", table)].into();
+    let expected = "unbounded: CompileTime Unexplained";
+    assert_eq!(effect(&world.select(), table), expected);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
 fn a_file_with_hits_outside_every_function_selects_the_tests_that_have_them() {
     let name = "crates/core/template.inc";
     let world = World::new(SOURCE, &[(name, Some("2"))]);
@@ -836,6 +906,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             revision: None,
         },
         inputs: before.inputs.clone(),
+        scripts: BuildScripts::default(),
         compiled: BTreeMap::new(),
         tests: tests.map(|test| (test.clone(), evidence.clone())).collect(),
     };

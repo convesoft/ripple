@@ -179,6 +179,18 @@ pub(super) fn of(baseline: &Baseline) -> Identity {
         }
     }
 
+    encoder.number(baseline.scripts.rows().count());
+    for (package, kind, path) in baseline.scripts.rows() {
+        encoder.path(package);
+        encoder.bytes(kind);
+        encoder.path(path);
+    }
+    encoder.number(baseline.scripts.unlisted.len());
+    for (path, content) in &baseline.scripts.unlisted {
+        encoder.path(path.as_path());
+        encoder.bytes(content.as_bytes());
+    }
+
     encoder.number(baseline.compiled.len());
     for (path, packages) in &baseline.compiled {
         encoder.path(path.as_path());

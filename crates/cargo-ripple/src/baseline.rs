@@ -6,6 +6,7 @@ pub(crate) mod current;
 pub(crate) mod fit;
 pub(crate) mod history;
 mod identity;
+mod scripts;
 mod settings;
 pub mod store;
 
@@ -17,6 +18,7 @@ pub use current::{ContextError, CurrentInputs};
 pub use fit::{Differences, FitError};
 pub use history::Relation;
 pub use identity::Identity;
+pub use scripts::{BuildScripts, ScriptInputs};
 
 use crate::build::ArtifactId;
 use crate::collection::{AttemptCoverage, Coverage};
@@ -38,6 +40,8 @@ pub struct Baseline {
     pub refresh: Refresh,
     /// Every input at the last successful refresh. Changes are found against these.
     pub inputs: BTreeMap<SourcePath, Input>,
+    /// What the build scripts read at the last successful refresh.
+    pub scripts: BuildScripts,
     /// Every input that the last refresh compiled and that Ripple does not parse as Rust, with the
     /// directories of the packages that compile it, as in [`LocalPackages`]. A symbolic link on the
     /// way to a compiled file counts as one.

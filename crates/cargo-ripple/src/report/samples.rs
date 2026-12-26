@@ -191,6 +191,7 @@ fn changes() -> Vec<Change> {
             effect,
             covering: BTreeSet::from([&test]),
             programs: programs.iter().collect(),
+            only_scripts: false,
         };
         Change::of((&&path, &(kind, effect)))
     };
@@ -412,7 +413,7 @@ impl Samples {
                 let problems = every!(Problem {
                     Problem::Inaccessible => Problem::Inaccessible,
                     Problem::NotABaseline => Problem::NotABaseline,
-                    Problem::OtherFormat { .. } => Problem::OtherFormat { format: 2 },
+                    Problem::OtherFormat { .. } => Problem::OtherFormat { format: 3 },
                     Problem::Damaged => Problem::Damaged,
                     Problem::Unsettled => Problem::Unsettled,
                 });

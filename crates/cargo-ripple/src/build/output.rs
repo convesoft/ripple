@@ -4,14 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use super::config::Package;
 use super::wrapper::{UNIT_EXTENSION, Unit, is_under};
 use super::{ArtifactId, BuildArtifact, BuildConfig};
+use crate::baseline::ScriptInputs;
+use crate::config::follow;
 use crate::items::rust::{can_invoke_macros, can_replace_standard_macros};
 use crate::nextest::{TestBinaryId, read_table};
 use crate::process;
@@ -37,6 +40,8 @@ pub struct BuildOutput {
     /// `sources` can still name a file outside the item root or one that no baseline holds. Also
     /// `false` if the build does not show it.
     pub traceable: bool,
+    /// What the build scripts of the local packages read, by the canonical directory of the package.
+    pub scripts: BTreeMap<PathBuf, ScriptInputs>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +70,13 @@ struct Profile {
     test: bool,
 }
 
+/// A build script that ran, now or in an earlier build that Cargo reuses.
+#[derive(Deserialize)]
+struct ScriptRun {
+    package_id: String,
+    out_dir: PathBuf,
+}
+
 /// What Cargo built from one target of a local package.
 struct LocalArtifact {
     /// The canonical path of the crate root.
@@ -72,6 +84,7 @@ struct LocalArtifact {
     /// The canonical directory.
     package: PathBuf,
     files: BTreeSet<FileId>,
+    build_script: bool,
 }
 
 /// A dependency file of a local package.
@@ -109,19 +122,14 @@ impl BuildConfig {
                 output.status
             )));
         }
-        self.output(read_artifacts(&output.stdout)?)
+        self.output(&output.stdout)
     }
 
-    fn output(&self, artifacts: Vec<Artifact>) -> io::Result<BuildOutput> {
+    fn output(&self, messages: &[u8]) -> io::Result<BuildOutput> {
         let mut local = Vec::new();
         let mut output = BuildOutput::default();
-        for artifact in artifacts {
-            let package = self.packages.get(&artifact.package_id).ok_or_else(|| {
-                io::Error::other(format!(
-                    "Cargo built {}, which its metadata does not list",
-                    artifact.package_id
-                ))
-            })?;
+        for artifact in read_messages::<Artifact>(messages, "compiler-artifact")? {
+            let package = self.package(&artifact.package_id)?;
             if self.plan.instruments(&package.dir) {
                 output.shared_libraries.extend(
                     artifact
@@ -138,6 +146,11 @@ impl BuildConfig {
                     target: artifact.target.src_path.canonicalize()?,
                     package: package.dir.canonicalize()?,
                     files: file_ids(&artifact.filenames),
+                    build_script: artifact
+                        .target
+                        .kind
+                        .iter()
+                        .any(|kind| kind == "custom-build"),
                 });
             }
             if let Some(path) = &artifact.executable {
@@ -147,12 +160,26 @@ impl BuildConfig {
                 });
             }
         }
+        for run in read_messages::<ScriptRun>(messages, "build-script-executed")? {
+            let package = self.package(&run.package_id)?;
+            if package.local {
+                let script = output.scripts.entry(package.dir.canonicalize()?);
+                script.or_default().add(&run.out_dir, &package.dir)?;
+            }
+        }
         self.add_sources(&local, &mut output)?;
         Ok(output)
     }
 
+    fn package(&self, id: &str) -> io::Result<&Package> {
+        let unknown = || format!("Cargo built {id}, which its metadata does not list");
+        let package = self.packages.get(id);
+        package.ok_or_else(|| io::Error::other(unknown()))
+    }
+
     /// Collect the inputs rustc recorded for the targets of these artifacts, including files from
-    /// `include!`. Also sets [`BuildOutput::compiled_by`] and [`BuildOutput::traceable`].
+    /// `include!`. Also sets [`BuildOutput::compiled_by`] and [`BuildOutput::traceable`], and adds
+    /// what the compiler read for the build scripts.
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
@@ -235,11 +262,24 @@ impl BuildConfig {
             package, inputs, ..
         } in records
         {
+            let is_script = artifacts.iter().any(|artifact| {
+                // The crate root comes first. A test can compile the same file as a module.
+                let root = inputs.first().map(|(root, _)| root);
+                artifact.build_script
+                    && artifact.package == package
+                    && root == Some(&artifact.target)
+            });
+            if is_script {
+                let read = output.scripts.entry(package.clone()).or_default();
+                let mut named = inputs.iter().map(|(_, named)| named.clone());
+                read.roots.extend(named.next());
+                read.modules.extend(named);
+            }
             for (real, named) in inputs {
                 if !sources.contains(&real) {
                     continue;
                 }
-                let mut paths = links_to(&named)?;
+                let mut paths = follow(&named).0;
                 paths.insert(real);
                 paths.retain(|path| !is_rust(path) && !is_under(path, &output_dirs));
                 for path in paths {
@@ -255,33 +295,32 @@ impl BuildConfig {
     }
 }
 
-/// Every symbolic link that leads from `path` to the existing file behind it, directories
-/// included. An edit to such a link changes no other path.
-// @mara implements ADR-CHANGE-EFFECTS
-fn links_to(path: &Path) -> io::Result<BTreeSet<PathBuf>> {
-    let mut links = BTreeSet::new();
-    let mut real = PathBuf::new();
-    let mut rest = path.to_owned();
-    while let Some(part) = rest.components().next() {
-        let mut after = rest.components();
-        after.next();
-        let after = after.as_path().to_owned();
-        if part == Component::ParentDir {
-            real.pop();
-            rest = after;
-            continue;
-        }
-        real.push(part);
-        rest = if real.is_symlink() {
-            let target = real.read_link()?;
-            links.insert(real.clone());
-            real.pop();
-            target.join(after)
-        } else {
-            after
-        };
+impl ScriptInputs {
+    /// Add what one run named. Cargo keeps the standard output of the script beside `out_dir`, in a
+    /// place that depends on its version.
+    // @mara implements ADR-CHANGE-EFFECTS
+    fn add(&mut self, out_dir: &Path, package: &Path) -> io::Result<()> {
+        let places = ["run/stdout", "output"].map(|name| out_dir.with_file_name(name));
+        let file = places.iter().find(|file| file.exists()).ok_or_else(|| {
+            io::Error::other(format!(
+                "Cargo kept no output of the build script that wrote to {}",
+                out_dir.display()
+            ))
+        })?;
+        let printed = std::fs::read(file)?;
+        // Cargo skips a line that is not UTF-8.
+        let lines = printed.split(|byte| *byte == b'\n');
+        let lines = lines.filter_map(|line| std::str::from_utf8(line).ok());
+        let mut named = lines.filter_map(|line| {
+            let line = line.trim().strip_prefix("cargo:")?;
+            let (key, path) = line.strip_prefix(':').unwrap_or(line).split_once('=')?;
+            (key == "rerun-if-changed").then(|| package.join(path))
+        });
+        let first = named.next();
+        self.names_nothing |= first.is_none();
+        self.named.extend(first.into_iter().chain(named));
+        Ok(())
     }
-    Ok(links)
 }
 
 /// Whether Ripple parses the file.
@@ -345,18 +384,18 @@ fn selects(source: &Path, package: &Path) -> bool {
     true
 }
 
-fn read_artifacts(messages: &[u8]) -> io::Result<Vec<Artifact>> {
-    let mut artifacts = Vec::new();
+fn read_messages<T: DeserializeOwned>(messages: &[u8], reason: &str) -> io::Result<Vec<T>> {
+    let mut found = Vec::new();
     for line in messages.split(|byte| *byte == b'\n') {
         // Procedural macros can print anything to the same stream, including other JSON.
-        let is_artifact = line.starts_with(b"{")
+        let matches = line.starts_with(b"{")
             && serde_json::from_slice::<Message>(line)
-                .is_ok_and(|message| message.reason == "compiler-artifact");
-        if is_artifact {
-            artifacts.push(serde_json::from_slice(line)?);
+                .is_ok_and(|message| message.reason == reason);
+        if matches {
+            found.push(serde_json::from_slice(line)?);
         }
     }
-    Ok(artifacts)
+    Ok(found)
 }
 
 fn artifact_id(artifact: &Artifact, package: &Package) -> ArtifactId {
@@ -429,11 +468,41 @@ impl Dependencies {
 
 #[cfg(test)]
 mod tests {
-    use super::read_artifacts;
+    use super::{Artifact, ScriptInputs, read_messages};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn an_invalid_artifact_is_an_error() {
-        assert!(read_artifacts(b"{}\n{\"reason\":\"build-finished\"}\n").is_ok());
-        assert!(read_artifacts(b"{\"reason\":\"compiler-artifact\"}\n").is_err());
+        let read = |messages| read_messages::<Artifact>(messages, "compiler-artifact");
+        assert!(read(b"{}\n{\"reason\":\"build-finished\"}\n").is_ok());
+        assert!(read(b"{\"reason\":\"compiler-artifact\"}\n").is_err());
+    }
+
+    // @mara verifies ADR-CHANGE-EFFECTS
+    #[test]
+    fn the_output_of_a_script_is_read_as_cargo_reads_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let out_dir = scratch.path().join("out");
+        let read = |place: &str, printed: &[u8]| {
+            let file = scratch.path().join(place);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, printed).unwrap();
+            let mut script = ScriptInputs::default();
+            script.add(&out_dir, Path::new("/ws/app")).unwrap();
+            std::fs::remove_file(file).unwrap();
+            script
+        };
+        let printed = b"  cargo:rerun-if-changed=a b.txt \n\xff\ncargo::rerun-if-changed=/x=y\n\
+                        rerun-if-changed=no\ncargo:rerun-if-changed-too=no\n";
+        for place in ["output", "run/stdout"] {
+            let script = read(place, printed);
+            let named = ["/ws/app/a b.txt", "/x=y"].map(PathBuf::from);
+            assert_eq!(script.named, named.into());
+            assert!(!script.names_nothing);
+        }
+        assert!(read("output", b"cargo::rerun-if-env-changed=KEY\n").names_nothing);
+
+        let missing = ScriptInputs::default().add(&out_dir, Path::new("/ws/app"));
+        assert!(missing.is_err());
     }
 }

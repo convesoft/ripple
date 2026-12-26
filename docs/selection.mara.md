@@ -176,7 +176,7 @@ A build script can read a fixture, a constant can be inlined, and a browser can 
 
 A selection takes two steps, and one function owns both. `select` prints its answer, `run` executes it, and `collect --diff` collects it.
 
-The first step needs no build. Compare the current inputs with those of the refresh point and give each changed path the widest effect that applies. An edit to only comments or formatting of a Rust file is always `harmless`, even if tests have hits in the file that name no function, because nothing compiled differs.
+The first step needs no build. Compare the current inputs with those of the refresh point and give each changed path the widest effect that applies. An edit to only comments or formatting of a Rust file is `harmless`, even if tests have hits in the file that name no function, because nothing compiled differs. The exception is a file that a build script can read as text.
 
 | Effect | When | Tests |
 | --- | --- | --- |
@@ -196,9 +196,30 @@ The compiler also reads files without the extension `rs`, through `include!`, `i
 - If the context read the file, such as a manifest that a test includes as text, a matching input does not make the change `harmless`, because the text differs. Only a rule can explain it.
 - If the compiler reached a file through a symbolic link whose name lacks the extension `rs`, the baseline records the same packages for the link and for the file. This holds for a link to a directory and for each link in a chain. Hits name only the file, so a rule can explain a change to the link.
 
-A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file of a package with a `proc-macro` target. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. Two limits remain. Ripple does not recognize a module that a build script includes from another file, or a local library that a build script or a procedural macro calls. A rule must name such files.
+A build script and a procedural macro run during compilation and leave no hit. So any change that is not `harmless` has the effect `packages` if it is in the source file of a build script or in a Rust file of a package with a `proc-macro` target. It is `unbounded` outside every local package. If the build script belongs to another package than the path, that package and its dependents count too. One limit remains. Ripple does not recognize a local library that a build script or a procedural macro calls. A rule must name its files.
 
-The context leaves out the `metadata` tables of a manifest, so a change to them is `harmless`. A build script that reads the `metadata` tables of a manifest needs a rule for that manifest. A rule adds its tests whatever the effect of the path is. A declared `runtime` file does not count as read by the context, because its digest leaves out the executable bit. If only that bit changes, no evidence explains the path.
+A build script also reads files, and generated code can follow from them. Cargo keeps what a script printed, and rustc lists the files that it read for the script. rustc does not tell a module from the text of `include_str!`. A collection reads both after its build and stores the paths for each package. As for the files above, records of other builds do not count, since an earlier build can have used other features. A change to such a path has the effect `packages` for the package of the script and its dependents, with the cause `compile-time`. This adds to whatever the path selects by itself. Tests that ran code in the file need no more than that. The effect is `unbounded` if Ripple does not know the package.
+
+| Input of the script | What counts |
+| --- | --- |
+| A path that the script names with `rerun-if-changed` | Any change, even to a comment. It also counts if the path appears, disappears, or becomes a file, a directory, or a link. A directory covers every file below it, and Ripple follows links to directories as Cargo does. This includes files of Git, such as `.git/HEAD`. |
+| The source file of the script itself | Any change that is not `harmless`. Most scripts name this file only to limit when Cargo runs them again, so naming it does not make its comments count. Naming a directory that holds it does. |
+| Any other file that rustc read for the script | Any change, even to a comment. |
+| A symbolic link on the way to one of these paths | Any change of its target. |
+| The package, if the script names no path | A change to a file that is no Rust file. Cargo also runs the script again after an edit to Rust code, but that would select the whole package each time. |
+
+A rule that matches a path decides for it here too, so the path no longer counts as an input of the script. A changed function or other code in a Rust file that rustc read for the script still counts, as it does for every other Rust file.
+
+A build script that embeds the Git revision often names files under `.git`, so every commit selects the tests of its package and of the dependents. If those tests do not depend on the revision, add a rule for `.git/**` with the filterset `none()`, or name the tests that check the revision instead.
+
+[ADR-COLLECTION-INPUTS](collection.mara.md#01MAPJPR6FAN3BGACPRKVES06T) describes the files that no listing holds. These limits remain:
+
+- A file that a script opens while it runs and does not name. If the script names no path, only a Rust file of its package and a file outside it are missed. A rule must name such files.
+- A comment in the source file of a script that reads its own source.
+- A link or file outside the reported root.
+- A variable from `rerun-if-env-changed`. `environment` must name it.
+
+The context leaves out the `metadata` tables of a manifest, so a change to them is `harmless`. A build script that reads the `metadata` tables of a manifest must name the manifest, or a rule must. A script that names no path covers the manifest of its own package. A rule adds its tests whatever the effect of the path is. A declared `runtime` file does not count as read by the context, because its digest leaves out the executable bit. If only that bit changes, no evidence explains the path.
 
 The second step needs the eligible tests, so Ripple builds and lists them only if no path is `unbounded`. Each eligible test gets every reason that applies. A test without a reason is left out.
 
@@ -216,6 +237,7 @@ Only eligible tests are judged, so the plan holds no test that the build lacks o
 The package of a path is the local package whose directory is nearest above it. This misses a Rust file that another package compiles through `#[path]` or `include!`. The tests that ran code in the file are selected with it, and the user declares the rest with a rule.
 
 - A selector that collects tests path by path spreads the reasons of one test over several passes. Nothing then shows that every eligible test was considered.
+- Running or wrapping a build script to see what it reads would change the build that is measured. Cargo already keeps what the script names.
 - Parsing an included file as Rust would be a guess, since it can hold an expression or a part of an item.
 - Treating an unexplained path as harmless loses the tests of a fixture that only a build script reads.
 - Widening to the package of the path alone, as nx-rust does today, misses a dependent crate that inlines the changed code.

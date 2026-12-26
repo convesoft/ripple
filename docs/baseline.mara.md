@@ -156,7 +156,7 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | --- | --- |
 | Path base | The Cargo workspace relative to the reported root. |
 | Context | The named inputs of the collection. |
-| Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
+| Refresh point | The time, the Git revision when there is one, the digest and Rust items of every input, and the paths that each build script reads. |
 | Compiled files | For each input without the extension `rs` that the compiler read, and each symbolic link on the way to a compiled file, the directories of the packages that compiled it. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
@@ -176,7 +176,7 @@ Such a hit does not name the code behind it. Ignore it only if every check below
 These cases stay unnoticed:
 
 - Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
-- A build script generates code from an input whose effect Ripple does not trace. `rpl-y45s6q` tracks this for every test.
+- A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit. `rpl-1zfnmr` and `rpl-5pmrm6` track this for every test.
 - An edit changes a constant in an included file without the extension `rs`, or a symbolic link then leads to another such file. No test has hits under the changed path, and a path rule matches it. The rule then decides which tests run.
 - A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.
 

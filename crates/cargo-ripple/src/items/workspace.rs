@@ -15,7 +15,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::ops::Bound;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,7 +71,7 @@ impl Outputs {
 
     /// Whether the path lies below one of the directories, and neither is a known source nor holds
     /// one. A link in place of a directory is an input itself.
-    fn contain(&self, path: &Path) -> bool {
+    pub fn contain(&self, path: &Path) -> bool {
         let inside = |directory: &PathBuf| path != directory && path.starts_with(directory);
         // Paths sort by component, so what lies below a path directly follows it.
         let bounds = (Bound::Included(path), Bound::Unbounded);
@@ -175,6 +175,38 @@ impl WorkspaceSnapshot {
         })
     }
 
+    /// Digest each file at or below these paths that is no input. A path is relative to the root,
+    /// and no link to a directory is followed. A file that cannot be read counts as absent, since
+    /// the build could not read it either. If a path itself is a directory, it gets a digest that
+    /// no file has.
+    // @mara implements ADR-COLLECTION-INPUTS
+    pub(crate) fn unlisted<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a Path>,
+        baseline: &BaselineFiles,
+        outputs: &Outputs,
+    ) -> BTreeMap<SourcePath, ItemHash> {
+        let (mut files, mut directories) = (BTreeSet::new(), Vec::new());
+        for path in paths {
+            let place = self.root.join(path);
+            if is_directory(&place) {
+                directories.extend(SourcePath::new(path));
+            }
+            files_below(place, outputs, &mut files);
+        }
+        let directories = directories.into_iter();
+        let directories = directories.map(|path| (path, Input::digest(b'd', &[])));
+        let files = files.into_iter().filter_map(|file| {
+            let path = SourcePath::new(file.strip_prefix(&self.root).ok()?)?;
+            if self.inputs.contains_key(&path) || baseline.contains(&file) {
+                return None;
+            }
+            let (kind, bytes) = Input::content(&file).ok()??;
+            Some((path, Input::digest(kind, &bytes)))
+        });
+        files.chain(directories).collect()
+    }
+
     /// List every input that differs in `after`, except those that `after` recognized as files of
     /// the baseline. For this, `after` must have been captured with `self` as `known`.
     // @mara implements REQ-WORKSPACE-CHANGES
@@ -259,6 +291,19 @@ fn git_listing(
 impl Input {
     /// `None` when no file or link exists at the path.
     fn read(file: &Path, path: &SourcePath) -> Result<Option<Self>, SnapshotError> {
+        let content = Self::content(file)?;
+        Ok(content.map(|(kind, bytes)| {
+            if kind != b'l' && file.extension() == Some(OsStr::new("rs")) {
+                Self::Rust(RustSource::parse(path.clone(), &bytes))
+            } else {
+                Self::Other(Self::digest(kind, &bytes))
+            }
+        }))
+    }
+
+    /// The bytes behind a path and their kind: `l` for the target of a link that leads to no
+    /// regular file, `x` for an executable file, and `f` for any other file.
+    fn content(file: &Path) -> Result<Option<(u8, Vec<u8>)>, SnapshotError> {
         let absent = |error: &io::Error| {
             matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
         };
@@ -272,7 +317,7 @@ impl Input {
             Ok(metadata) if metadata.is_file() => metadata,
             Ok(_) | Err(_) if link => {
                 let target = fs::read_link(file).map_err(io_error(file))?;
-                return Ok(Some(Self::other(b'l', target.as_os_str().as_bytes())));
+                return Ok(Some((b'l', target.into_os_string().into_vec())));
             }
             Ok(_) => return Ok(None),
             Err(error) if absent(&error) => return Ok(None),
@@ -283,18 +328,13 @@ impl Input {
             Err(error) if absent(&error) => return Ok(None),
             Err(error) => return Err(io_error(file)(error)),
         };
-        Ok(Some(if file.extension() == Some(OsStr::new("rs")) {
-            Self::Rust(RustSource::parse(path.clone(), &bytes))
-        } else if metadata.permissions().mode() & 0o111 != 0 {
-            Self::other(b'x', &bytes)
-        } else {
-            Self::other(b'f', &bytes)
-        }))
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        Ok(Some((if executable { b'x' } else { b'f' }, bytes)))
     }
 
-    fn other(kind: u8, bytes: &[u8]) -> Self {
+    fn digest(kind: u8, bytes: &[u8]) -> ItemHash {
         let hash = Sha256::new_with_prefix([kind]).chain_update(bytes);
-        Self::Other(ItemHash(hash.finalize().to_vec().into()))
+        ItemHash(hash.finalize().to_vec().into())
     }
 
     fn rust(&self) -> Option<&RustSource> {
@@ -306,7 +346,8 @@ impl Input {
 }
 
 impl InputChange {
-    fn between(before: Option<&Input>, after: Option<&Input>) -> Option<Self> {
+    /// `None` if both sides hold the same content.
+    pub(crate) fn between(before: Option<&Input>, after: Option<&Input>) -> Option<Self> {
         let same = match (before, after) {
             (Some(Input::Rust(before)), Some(Input::Rust(after))) => {
                 before.content == after.content
@@ -374,6 +415,35 @@ fn walk_directory(
         rules.pop();
     }
     Ok(())
+}
+
+/// Add the file at `path`, or every file and link below it if it is a directory. As in the listings,
+/// skip caches, outputs, and what Git keeps, but only below `path`. Skip what cannot be read.
+fn files_below(path: PathBuf, outputs: &Outputs, files: &mut BTreeSet<PathBuf>) {
+    if !is_directory(&path) {
+        files.insert(path);
+        return;
+    }
+    for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_name() != ".git" && !outputs.contain(&path) && !is_cache(&path) {
+            files_below(path, outputs, files);
+        }
+    }
+}
+
+/// A link to a directory is none.
+fn is_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Every link at or below `path` that leads to a directory.
+pub(crate) fn links_to_directories(path: &Path, outputs: &Outputs) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    files_below(path.into(), outputs, &mut files);
+    // A directory among them can only be the target of a link.
+    files.retain(|file| file.is_dir());
+    files
 }
 
 /// Every path below the root of a Git checkout whose content is not that of the current commit.

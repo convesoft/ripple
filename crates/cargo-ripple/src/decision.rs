@@ -10,7 +10,7 @@ use crate::baseline::store::{BaselineFiles, StoreError, load};
 use crate::baseline::{Baseline, Context, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
-use crate::items::workspace::{InputChange, PathBaseMismatch, WorkspaceSnapshot};
+use crate::items::workspace::{Input, InputChange, Outputs, PathBaseMismatch, WorkspaceSnapshot};
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
 
@@ -186,7 +186,24 @@ impl Compared {
         let (root, outputs) = (&fit.workspace.root, &fit.workspace.output_directories);
         let now = WorkspaceSnapshot::capture(root, Some(&before), Some(&own), outputs);
         let now = now.map_err(|error| Stop::Unknown(FitError::Checkout(error)))?;
-        let changes = before.changes_to(&now).map_err(Stop::Moved)?;
+        let mut changes = before.changes_to(&now).map_err(Stop::Moved)?;
+        // @mara implements ADR-COLLECTION-INPUTS
+        let known = &baseline.scripts.unlisted;
+        let unlisted = baseline
+            .scripts
+            .read_unlisted(&now, &own, &Outputs::of(outputs));
+        for path in known.keys().chain(unlisted.keys()) {
+            // The listing covers a file that has become an input.
+            if now.inputs.contains_key(path) || own.contains(&now.root.join(path.as_path())) {
+                continue;
+            }
+            let digest = |side: &BTreeMap<_, _>| side.get(path).cloned().map(Input::Other);
+            let change = InputChange::between(digest(known).as_ref(), digest(&unlisted).as_ref());
+            // A directory can stand in place of a file that was an input.
+            if let Some(change) = change {
+                changes.entry(path.clone()).or_insert(change);
+            }
+        }
         let explained = fit.workspace.configuration.explained(changes.keys());
         Ok(Ok(Self {
             fit,
