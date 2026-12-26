@@ -3,5 +3,5 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-pnpm exec mara project validate
-pnpm exec zban check
+pnpm mara project validate
+pnpm zban check

@@ -6,5 +6,5 @@
     "erasableSyntaxOnly": true,
     "rootDir": ".."
   },
-  "include": ["."]
+  "include": [".", "../vitest.config.ts"]
 }
