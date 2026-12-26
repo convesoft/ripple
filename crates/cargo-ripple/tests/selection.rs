@@ -900,7 +900,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
     let suite = nextest.discover().unwrap();
     let read = || {
         let workspace = Workspace::read(&nextest).unwrap();
-        let current = CurrentInputs::read(&nextest, &workspace, &root).unwrap();
+        let current = CurrentInputs::read(&nextest, &workspace, &root, &BTreeSet::new()).unwrap();
         (workspace, current)
     };
     let capture = |names: &[&str]| {
@@ -1024,7 +1024,7 @@ fn current_inputs(members: &str, add: impl Fn(&Project)) -> (Project, CurrentInp
     let nextest = request(&project);
     let workspace = Workspace::read(&nextest).unwrap();
     let root = project.base.join("ws");
-    let current = CurrentInputs::read(&nextest, &workspace, &root).unwrap();
+    let current = CurrentInputs::read(&nextest, &workspace, &root, &BTreeSet::new()).unwrap();
     (project, current)
 }
 
@@ -1104,7 +1104,7 @@ fn the_executable_bit_of_a_declared_file_counts() {
 
     let nextest = request(&project);
     let workspace = Workspace::read(&nextest).unwrap();
-    let context = Context::current(&nextest, &workspace, &root).unwrap();
+    let context = Context::current(&nextest, &workspace, &root, &BTreeSet::new()).unwrap();
     assert_eq!(context, current.context);
     let mut world = World::new(SOURCE, &[]);
     world.changes = before.changes_to(&after).unwrap();

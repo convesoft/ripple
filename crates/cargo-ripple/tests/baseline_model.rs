@@ -284,6 +284,7 @@ fn every_input_name_survives_its_text_form() {
         (InputName::Options, "options"),
         (InputName::CargoConfiguration, "cargo-configuration"),
         (InputName::Environment("TMPDIR".into()), "env:TMPDIR"),
+        (InputName::ScriptEnvironment("KEY".into()), "build-env:KEY"),
         (InputName::Runtime("souffle".into()), "runtime:souffle"),
         (InputName::Built("target/a.so".into()), "built:target/a.so"),
     ];
@@ -294,6 +295,7 @@ fn every_input_name_survives_its_text_form() {
     for unknown in [
         "",
         "env:",
+        "build-env:",
         "runtime:",
         "built:",
         "test-threads",

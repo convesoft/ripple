@@ -35,6 +35,9 @@ pub enum InputName {
     CargoConfiguration,
     /// A declared environment variable, shown as `env:<name>`.
     Environment(String),
+    /// A variable that a build script of a local package names with `rerun-if-env-changed`, shown as
+    /// `build-env:<name>`. The names come from the build that the baseline describes.
+    ScriptEnvironment(String),
     /// A declared file or program that tests read, shown as `runtime:<name>`.
     Runtime(String),
     /// A declared file that the workspace builds, shown as `built:<name>`. Only the declaration is
@@ -47,7 +50,7 @@ pub enum InputName {
 pub enum Value {
     /// Something a person can act on, such as a toolchain version.
     Text(String),
-    /// SHA-256 of file content or of a declared environment value, which can be a secret.
+    /// SHA-256 of file content or of the value of an environment variable, which can be a secret.
     Digest([u8; 32]),
 }
 
@@ -72,6 +75,27 @@ impl Context {
                 current: current.0.get(name).cloned(),
             })
             .collect()
+    }
+
+    /// The variables that the build scripts name.
+    pub(crate) fn script_variables(&self) -> BTreeSet<String> {
+        let names = self.0.keys().filter_map(|name| match name {
+            InputName::ScriptEnvironment(name) => Some(name.clone()),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    /// Take these inputs from `later` in place of the own ones. Only the build shows which variables
+    /// its scripts name. The variables of this process do not change, and a change to Cargo's
+    /// `[env]` table shows in [`InputName::CargoConfiguration`], so no other change is hidden.
+    // @mara implements ADR-CONTEXT-INPUTS
+    pub(crate) fn take_script_variables(&mut self, later: &Self) {
+        let is_script = |name: &InputName| matches!(name, InputName::ScriptEnvironment(_));
+        self.0.retain(|name, _| !is_script(name));
+        let named = later.0.iter().filter(|(name, _)| is_script(name));
+        self.0
+            .extend(named.map(|(name, value)| (name.clone(), value.clone())));
     }
 }
 
@@ -152,6 +176,7 @@ impl fmt::Display for InputName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Environment(name) => write!(f, "env:{name}"),
+            Self::ScriptEnvironment(name) => write!(f, "build-env:{name}"),
             Self::Runtime(name) => write!(f, "runtime:{name}"),
             Self::Built(name) => write!(f, "built:{name}"),
             fixed => {
@@ -173,6 +198,9 @@ impl FromStr for InputName {
         let declared = |name: &str| (!name.is_empty()).then(|| name.to_owned());
         if let Some(name) = text.strip_prefix("env:").and_then(declared) {
             return Ok(Self::Environment(name));
+        }
+        if let Some(name) = text.strip_prefix("build-env:").and_then(declared) {
+            return Ok(Self::ScriptEnvironment(name));
         }
         if let Some(name) = text.strip_prefix("runtime:").and_then(declared) {
             return Ok(Self::Runtime(name));

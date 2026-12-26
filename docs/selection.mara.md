@@ -235,7 +235,7 @@ A build script that embeds the Git revision often names files under `.git`, so e
 - A file that a script opens while it runs and does not name. If the script names no path, only a Rust file of its package and a file outside it are missed. A rule must name such files.
 - A comment in the source file of a script that reads its own source.
 - A link or file outside the reported root.
-- A variable from `rerun-if-env-changed`. `environment` must name it.
+- A variable that a script reads and does not name with `rerun-if-env-changed`. `environment` must name it. A change to one that it names makes the baseline incompatible, as [ADR-CONTEXT-INPUTS](baseline.mara.md#01MAP9TW7KW2SQDD2QYVPJX44R) describes.
 
 The context leaves out the `metadata` tables of a manifest, so a change to them is `harmless`. A build script that reads the `metadata` tables of a manifest must name the manifest, or a rule must. A script that names no path covers the manifest of its own package. A rule adds its tests whatever the effect of the path is. A declared `runtime` file does not count as read by the context, because its digest leaves out the executable bit. If only that bit changes, no evidence explains the path.
 

@@ -1,7 +1,7 @@
 //! Runs `cargo ripple status` on published baselines. Every run goes through a `cargo` and a
 //! `rustc` that refuse to build or list tests, and leaves the baseline's directory untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -139,7 +139,8 @@ impl Project {
         };
         let workspace = Workspace::read(&nextest).unwrap();
         let base = PathBase::of(&workspace.root).unwrap();
-        let mut context = Context::current(&nextest, &workspace, &base.root).unwrap();
+        let mut context =
+            Context::current(&nextest, &workspace, &base.root, &BTreeSet::new()).unwrap();
         let build = Value::digest_of(fs::read(RIPPLE).unwrap());
         let own = context.0.insert(InputName::CollectorBuild, build.clone());
         assert_ne!(own, Some(build));

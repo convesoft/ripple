@@ -94,10 +94,10 @@ esac
 PATH="$REAL_PATH" exec cargo "$@"
 "#;
 
-/// Names its process and waits if `BLOCK` is set.
+/// Names its process and waits if `BLOCK` is set. It does not name the variable for Cargo, or the
+/// baseline would not fit and Ripple would not build. Cargo runs it again after an edit in its package.
 const BUILD_SCRIPT: &str = "\
 fn main() {
-    println!(\"cargo::rerun-if-env-changed=BLOCK\");
     if std::env::var_os(\"BLOCK\").is_none() { return; }
     let scratch = std::path::PathBuf::from(std::env::var_os(\"SCRATCH\").unwrap());
     std::fs::write(scratch.join(\"staged\"), std::process::id().to_string()).unwrap();
