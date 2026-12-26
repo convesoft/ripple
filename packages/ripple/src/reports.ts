@@ -17,7 +17,6 @@ import {
   nullable,
   object,
   oneOf,
-  optional,
   record,
   type Shape,
   string,
@@ -144,6 +143,24 @@ const change = object(
 );
 export type Change = Infer<typeof change>;
 
+/** A file on which the build depends and that path rules with the filterset `none()` silence. */
+const silencedFile = object(
+  fields({
+    /** From the reported root. */
+    path: string,
+    /** The TOML path of each rule. */
+    rules: nonEmpty(string),
+  }),
+);
+export type SilencedFile = Infer<typeof silencedFile>;
+
+/** What the comparison with a baseline that fits found. */
+const compared = {
+  changes: list(change),
+  /** Rules keep what the build shows to depend on these files out of the selection. */
+  silenced: list(silencedFile),
+};
+
 const testReason = object(
   oneOf(
     fields({ reason: code("changed-item"), path: string, items: list(string) }),
@@ -163,7 +180,7 @@ const tests = fields({
   selection: code("tests"),
   baseline: string,
   identity: string,
-  changes: list(change),
+  ...compared,
   /** An empty list means that no eligible test is affected. */
   tests: list(selectedTest),
 });
@@ -186,7 +203,7 @@ const fullSuite = oneOf(
     cause: code("unbounded-change"),
     baseline: string,
     identity: string,
-    changes: list(change),
+    ...compared,
   }),
 );
 
@@ -195,9 +212,10 @@ const unselected = allOf(
   fields({ selection: absent, baseline: string }),
   oneOf(
     // No baseline was read.
-    fields({ identity: absent, changes: absent }),
-    /** `changes` is missing if the inputs were not compared. */
-    fields({ identity: string, changes: optional(list(change)) }),
+    fields({ identity: absent, changes: absent, silenced: absent }),
+    // The inputs were not compared.
+    fields({ identity: string, changes: absent, silenced: absent }),
+    fields({ identity: string, ...compared }),
   ),
 );
 
@@ -256,10 +274,13 @@ const collection = allOf(
     fields({
       /** The changed paths that made a refresh run the full suite. */
       fallback_paths: list(string),
+      /** Rules kept what the build shows to depend on these files out of the refresh. */
+      silenced: list(silencedFile),
       reasons: none,
     }),
     fields({
       fallback_paths: none,
+      silenced: none,
       /** Why the baseline does not fit, which made a refresh run the full suite. */
       reasons: nonEmpty(contextReason),
     }),

@@ -35,6 +35,9 @@ pub struct Selected {
     /// `None` unless the inputs were compared.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<Change>>,
+    /// Present with `changes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silenced: Option<Vec<Silenced>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,6 +107,18 @@ pub struct Change {
     pub covering_tests: usize,
     /// The programs that those tests ran.
     pub programs: Vec<Program>,
+}
+
+/// A changed file on which the build depends, but whose rules keep packages or the full suite out
+/// of the selection.
+// @mara implements REQ-INPUT-RULES
+// @mara implements ADR-SELECT-REPORT
+#[derive(Clone, Debug, Serialize)]
+pub struct Silenced {
+    /// From the reported root.
+    pub path: String,
+    /// The TOML path of each rule that matches the file. All have the filterset `none()`.
+    pub rules: Vec<String>,
 }
 
 impl Content for Selected {
@@ -211,6 +226,10 @@ pub(crate) fn describe(decision: Decision<'_>) -> (Selected, Option<Failure>) {
         identity: decision.identity.map(|identity| identity.to_string()),
         selection,
         changes: changes.map(|changes| changes.iter().map(Change::of).collect()),
+        silenced: changes.map(|changes| {
+            let effects = changes.iter().map(|(path, (_, effect))| (*path, effect));
+            Silenced::among(effects)
+        }),
     };
     (content, failure)
 }
@@ -346,6 +365,19 @@ impl Cause {
     }
 }
 
+impl Silenced {
+    pub(crate) fn among<'a>(
+        changes: impl Iterator<Item = (&'a SourcePath, &'a PathEffect<'a>)>,
+    ) -> Vec<Self> {
+        let silenced = changes.filter(|(_, effect)| !effect.silenced_by.is_empty());
+        let silenced = silenced.map(|(path, effect)| Self {
+            path: text(path),
+            rules: effect.silenced_by.to_vec(),
+        });
+        silenced.collect()
+    }
+}
+
 impl Change {
     // @mara implements ADR-SELECT-REPORT
     pub(crate) fn of(
@@ -391,6 +423,9 @@ impl fmt::Display for Selected {
             }
             f.write_str(")")?;
         }
+        for silenced in self.silenced.iter().flatten() {
+            write!(f, "\n{silenced}")?;
+        }
         match &self.selection {
             // The failure on standard error says why.
             None => Ok(()),
@@ -407,6 +442,12 @@ impl fmt::Display for Selected {
                 Ok(())
             }
         }
+    }
+}
+
+impl fmt::Display for Silenced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "silenced: {} ({})", self.path, self.rules.join(", "))
     }
 }
 
