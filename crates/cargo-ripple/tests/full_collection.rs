@@ -54,6 +54,7 @@ environment = ["DECLARED"]
 const TESTS: &str = r##"use std::os::unix::process::{CommandExt, parent_id};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn mode() -> String {
@@ -71,6 +72,16 @@ fn vanish() {
 
 fn kill(signal: &str, pid: u32) {
     assert!(Command::new("kill").args([signal, &pid.to_string()]).status().unwrap().success());
+}
+
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count(_: i32) {
+    INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
 /// Name this process in a file that appears in one step.
@@ -132,13 +143,23 @@ fn disturbed() {
             announce("survived");
         }
         "counted test" => {
-            // Nextest kills it during the pause if it gets the signal twice.
-            let script = r#"
-                trap 'echo INT >> "$SCRATCH/signals"; sleep 1; echo ended >> "$SCRATCH/signals"
-                      exit 1' INT
-                echo $$ > "$SCRATCH/staged"; mv "$SCRATCH/staged" "$SCRATCH/blocked"
-                for i in $(seq 200); do sleep 0.1; done; touch "$SCRATCH/survived""#;
-            panic!("{}", Command::new("sh").args(["-c", script]).exec());
+            // No shell here. Bash loses a SIGINT that arrives just after a command has ended.
+            const SIGINT: i32 = 2;
+            // SAFETY: The handler only changes an atomic number.
+            unsafe { signal(SIGINT, count) };
+            announce("blocked");
+            for _ in 0..2000 {
+                if INTERRUPTS.load(Ordering::SeqCst) > 0 {
+                    // Nextest kills it during the pause if it gets the signal twice.
+                    std::fs::write(scratch("signals"), "INT\n").unwrap();
+                    std::thread::sleep(Duration::from_secs(1));
+                    let signals = "INT\n".repeat(INTERRUPTS.load(Ordering::SeqCst));
+                    std::fs::write(scratch("signals"), signals + "ended\n").unwrap();
+                    panic!("interrupted");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            announce("survived");
         }
         other => panic!("{other}"),
     }
@@ -154,15 +175,26 @@ fn extra() {}
 "##;
 
 /// Disturbs a build. In one mode, only a child that ignores the signals is left to stop.
-const BUILD_SCRIPT: &str = r##"use std::process::Command;
+/// The child that blocks is no shell, since Bash can lose a SIGINT while it runs commands.
+const BUILD_SCRIPT: &str = r##"use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=MODE");
-    let announce = "echo $$ > \"$SCRATCH/staged\"; mv \"$SCRATCH/staged\" \"$SCRATCH/blocked\"";
     let script = match &*std::env::var("MODE").unwrap() {
-        "blocked build" => "",
-        "stubborn build" => "trap '' INT TERM;",
+        "blocked build" => "exec \"$0\"",
+        "stubborn build" => "trap '' INT TERM; exec \"$0\"",
+        "child" => {
+            let scratch = PathBuf::from(std::env::var_os("SCRATCH").unwrap());
+            std::fs::write(scratch.join("staged"), std::process::id().to_string()).unwrap();
+            std::fs::rename(scratch.join("staged"), scratch.join("blocked")).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            std::fs::write(scratch.join("survived"), "").unwrap();
+            return;
+        }
         "prompt" => {
+            let announce =
+                "echo $$ > \"$SCRATCH/staged\"; mv \"$SCRATCH/staged\" \"$SCRATCH/blocked\"";
             let read = "read -r answer < /dev/tty; echo \"$answer\" > \"$SCRATCH/answer\"";
             let script = format!("{announce}; {read}");
             assert!(Command::new("sh").args(["-c", &script]).status().unwrap().success());
@@ -184,11 +216,10 @@ fn main() {
         }
         _ => return,
     };
-    let script = format!(
-        "{script} {announce}
-         for i in $(seq 20); do sleep 1; done; touch \"$SCRATCH/survived\""
-    );
-    Command::new("sh").args(["-c", &script]).status().unwrap();
+    let program = std::env::current_exe().unwrap();
+    let mut child = Command::new("sh");
+    child.args(["-c", script]).arg(program).env("MODE", "child");
+    child.status().unwrap();
 }
 "##;
 
