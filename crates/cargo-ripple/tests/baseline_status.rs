@@ -11,8 +11,8 @@ use std::process::Command;
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::store::{DEFAULT_PATH, publish};
 use cargo_ripple::baseline::{
-    Baseline, Context, Gap, Gaps, Hits, InputName, Refresh, Revision, TestCoverage, TestEvidence,
-    Value,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, InputName, Refresh, Revision, TestCoverage,
+    TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::config::Workspace;
@@ -312,6 +312,7 @@ fn baseline(directory: &Path, context: Context, revision: Option<Revision>) -> B
             revision: revision.clone(),
         },
         inputs: snapshot.inputs,
+        scripts: BuildScripts::default(),
         tests: BTreeMap::from([
             (test_id("passes"), evidence(TestCoverage::Complete(hits))),
             (test_id("loses"), evidence(lost)),
@@ -357,7 +358,7 @@ fn a_missing_and_a_usable_baseline_are_successful_answers() {
             "baseline": file,
             "state": "usable",
             "identity": identity,
-            "format": 1,
+            "format": 2,
             "path_base": "",
             "current_revision": head.as_str(),
             "refresh": { "at": 1_700_000_000, "commit": commit },

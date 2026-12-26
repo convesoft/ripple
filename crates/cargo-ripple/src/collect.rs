@@ -12,7 +12,9 @@ use serde::{Serialize, Serializer};
 use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
-use crate::baseline::{Baseline, Context, ContextError, Refresh, TestCoverage, TestEvidence};
+use crate::baseline::{
+    Baseline, BuildScripts, Context, ContextError, Refresh, TestCoverage, TestEvidence,
+};
 use crate::build::{BuildConfig, BuildOptions};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
@@ -535,6 +537,9 @@ fn replace(
     };
     // Another collection can change the build directory once `_reserved` goes out of scope.
     let (mut output, _reserved) = built.expect("a listing builds the suite first");
+    // Only the build shows which files its scripts read. The run can change one that Git ignores.
+    // The next comparison then finds the change.
+    let scripts = BuildScripts::of(&output.scripts, &snapshot, &own, &outputs);
     // An edit to a source that Git ignores goes unnoticed.
     // @mara implements ADR-BASELINE-VALUE
     output.traceable &= output.sources.iter().all(|source| {
@@ -608,6 +613,7 @@ fn replace(
             revision,
         },
         inputs: snapshot.inputs,
+        scripts,
         tests,
     };
     // This runs Git, which an interruption stops, so it comes before the publication.

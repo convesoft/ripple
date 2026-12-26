@@ -6,6 +6,7 @@ mod current;
 pub(crate) mod fit;
 pub(crate) mod history;
 mod identity;
+mod scripts;
 mod settings;
 pub mod store;
 
@@ -17,6 +18,7 @@ pub use current::{ContextError, CurrentInputs};
 pub use fit::{Differences, FitError};
 pub use history::Relation;
 pub use identity::Identity;
+pub use scripts::{BuildScripts, ScriptInputs};
 
 use crate::build::ArtifactId;
 use crate::collection::{AttemptCoverage, Coverage};
@@ -26,7 +28,7 @@ use crate::nextest::TestId;
 use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 // @mara implements ADR-BASELINE-VALUE
 #[derive(Clone, Debug)]
@@ -38,6 +40,8 @@ pub struct Baseline {
     pub refresh: Refresh,
     /// Every input at the last successful refresh. Changes are found against these.
     pub inputs: BTreeMap<SourcePath, Input>,
+    /// What the build scripts read at the last successful refresh.
+    pub scripts: BuildScripts,
     pub tests: BTreeMap<TestId, TestEvidence>,
 }
 

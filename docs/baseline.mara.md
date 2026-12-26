@@ -156,7 +156,7 @@ The `baseline` module owns one value that holds everything a snapshot stores.
 | --- | --- |
 | Path base | The Cargo workspace relative to the reported root. |
 | Context | The named inputs of the collection. |
-| Refresh point | The time, the Git revision when there is one, and the digest and Rust items of every input. |
+| Refresh point | The time, the Git revision when there is one, the digest and Rust items of every input, and the paths that each build script reads. |
 | Tests | For each test, its coverage, the programs it ran, and the collection that supplied both. |
 
 A test's coverage is complete, incomplete with the hits that survived, or missing. Take the union of the hits of all attempts. Call the coverage complete only if every attempt recorded all its profiles and every hit names a compiled file under the root. A hit in the active toolchain's own standard library, such as one from `thread_local!`, names no file of the user. It counts against this unless the conditions below hold. Store each gap as a fixed code. Incomplete or missing coverage always names at least one gap, and the model cannot hold it without one. Otherwise a test could count as incomplete with no reason to report. A diagnostic that names a local file or a process stays in the output of the collection. Each test names its own collection revision, so a later refresh can keep old evidence beside new evidence. After a full collection every test names the refresh point.
@@ -175,7 +175,7 @@ Such a hit does not name the code behind it. Ignore it only if every check below
 These cases stay unnoticed:
 
 - Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
-- A build script generates code from an input whose effect Ripple does not trace. `rpl-y45s6q` tracks this for every test.
+- A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit. `rpl-1zfnmr` and `rpl-5pmrm6` track this for every test.
 - An edit changes a constant in an included file without the extension `rs`. `rpl-1daw9m` tracks this for every test.
 - A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.
 

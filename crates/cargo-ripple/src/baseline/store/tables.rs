@@ -1,4 +1,4 @@
-//! The rows of format version 1. Any change to them needs a new
+//! The rows of format version 2. Any change to them needs a new
 //! [`FORMAT_VERSION`](crate::baseline::FORMAT_VERSION).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -10,8 +10,8 @@ use rusqlite::{Connection, ErrorCode, Row, Transaction, params};
 
 use crate::PackageName;
 use crate::baseline::{
-    Baseline, Context, Gap, Gaps, Header, Hits, Identity, Refresh, Revision, TestCoverage,
-    TestEvidence, Value,
+    Baseline, BuildScripts, Context, Gap, Gaps, Header, Hits, Identity, Refresh, Revision,
+    TestCoverage, TestEvidence, Value,
 };
 use crate::build::ArtifactId;
 use crate::items::rust::{Function, Positions, Reach, RustItems, RustSource};
@@ -23,6 +23,8 @@ use crate::nextest::{TestBinaryId, TestId};
 ///
 /// - `input`: `outside` is set for Rust that parsed, `parse_error` for Rust that did not, and
 ///   neither for any other file.
+/// - `script`: a file or directory that the build scripts of a package read. `unlisted` holds such a
+///   file if it is no input.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "
 CREATE TABLE snapshot (
@@ -40,6 +42,11 @@ CREATE TABLE function (
     context BLOB NOT NULL, resolution BLOB NOT NULL,
     PRIMARY KEY (input, position)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE script (
+    package BLOB NOT NULL, kind TEXT NOT NULL, path BLOB NOT NULL,
+    PRIMARY KEY (package, kind, path)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE unlisted (path BLOB PRIMARY KEY, content BLOB NOT NULL) STRICT, WITHOUT ROWID;
 CREATE TABLE test (
     id INTEGER PRIMARY KEY, package TEXT NOT NULL, binary TEXT NOT NULL, name TEXT NOT NULL,
     coverage TEXT NOT NULL, origin TEXT
@@ -141,6 +148,7 @@ pub(super) fn write(
     }
     drop(context);
     write_inputs(&transaction, &baseline.inputs)?;
+    write_scripts(&transaction, &baseline.scripts)?;
     write_tests(&transaction, &baseline.tests)?;
     Ok(transaction.commit()?)
 }
@@ -189,6 +197,18 @@ fn write_inputs(transaction: &Transaction, inputs: &BTreeMap<SourcePath, Input>)
                 function.resolution.as_bytes(),
             ])?;
         }
+    }
+    Ok(())
+}
+
+fn write_scripts(transaction: &Transaction, scripts: &BuildScripts) -> Result<()> {
+    let mut insert = transaction.prepare("INSERT INTO script VALUES (?1, ?2, ?3)")?;
+    for (package, kind, path) in scripts.rows() {
+        insert.execute(params![path_bytes(package), kind, path_bytes(path)])?;
+    }
+    let mut insert = transaction.prepare("INSERT INTO unlisted VALUES (?1, ?2)")?;
+    for (path, content) in &scripts.unlisted {
+        insert.execute(params![path_bytes(path.as_path()), content.as_bytes()])?;
     }
     Ok(())
 }
@@ -302,6 +322,7 @@ pub(super) fn baseline(connection: &Connection) -> Result<Baseline> {
         context: context(connection)?,
         refresh,
         inputs: inputs(connection)?,
+        scripts: scripts(connection)?,
         tests: tests(connection)?,
     })
 }
@@ -399,6 +420,26 @@ fn inputs(connection: &Connection) -> Result<BTreeMap<SourcePath, Input>> {
         Ok(())
     })?;
     Ok(inputs)
+}
+
+fn scripts(connection: &Connection) -> Result<BuildScripts> {
+    let mut scripts = BuildScripts::default();
+    let path = |bytes: Vec<u8>| PathBuf::from(OsStr::from_bytes(&bytes));
+    each(
+        connection,
+        "SELECT package, kind, path FROM script",
+        |row| {
+            let kind: String = row.get(1)?;
+            let added = scripts.add_row(path(row.get(0)?), &kind, path(row.get(2)?));
+            added.ok_or_else(|| Fault::Damage(format!("{kind:?} is no kind of script input")))
+        },
+    )?;
+    each(connection, "SELECT path, content FROM unlisted", |row| {
+        let (path, content) = (source_path(row.get(0)?)?, hash(row.get(1)?)?);
+        scripts.unlisted.insert(path, content);
+        Ok(())
+    })?;
+    Ok(scripts)
 }
 
 /// A function without the path that its file supplies.

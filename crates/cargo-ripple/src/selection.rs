@@ -5,9 +5,10 @@
 //! eligible tests only when the answer needs one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use crate::PackageName;
-use crate::baseline::{Baseline, Gaps, TestCoverage};
+use crate::baseline::{Baseline, Gaps, ScriptInputs, TestCoverage};
 use crate::build::ArtifactId;
 use crate::config::{LocalPackages, RuleMatch};
 use crate::items::changes::{SourceChanges, Uncertainty};
@@ -75,6 +76,9 @@ pub struct PathEffect<'a> {
     pub covering: BTreeSet<&'a TestId>,
     /// Every program that those tests ran.
     pub programs: BTreeSet<&'a ArtifactId>,
+    /// Whether the change is uncertain only because build scripts read the path. The tests that ran
+    /// code in it then need no other reason than what they recorded.
+    pub only_scripts: bool,
 }
 
 impl PathEffect<'_> {
@@ -111,7 +115,8 @@ pub enum Cause {
     AddedFunction,
     /// What decides whether a call resolves to a function differs.
     Resolution,
-    /// Code that differs, or that moved and can observe it, can run during compilation.
+    /// Code that differs, or that moved and can observe it, can run during compilation. Or a build
+    /// script reads the file.
     CompileTime,
     /// An attribute macro receives such a function.
     AttributeMacro,
@@ -277,6 +282,9 @@ impl<'a> Effects<'a> {
 
         let paths = changes.iter().map(|(path, change)| {
             let mut causes = causes.remove(path).unwrap_or_default();
+            // An unlisted file only matters to the scripts that read it.
+            let unlisted =
+                !baseline.inputs.contains_key(path) && !comparison.current.contains_key(path);
             let mut compiling = BTreeSet::new();
             // Such code leaves no hit in any test. A build script need not be a Rust file.
             if !change.rust().is_some_and(SourceChanges::is_empty) {
@@ -288,7 +296,7 @@ impl<'a> Effects<'a> {
             let bounded = match change.rust() {
                 Some(rust) if rust.is_empty() => Effect::Harmless,
                 Some(_) => Effect::Tests,
-                None if covered.contains_key(path) => Effect::Tests,
+                None if unlisted || covered.contains_key(path) => Effect::Tests,
                 None if comparison.context_files.contains(path) => Effect::Harmless,
                 None => {
                     if !comparison.explained.contains(path) {
@@ -297,10 +305,19 @@ impl<'a> Effects<'a> {
                     Effect::Tests
                 }
             };
-            let effect = match comparison.packages.directory_of(path) {
+            let readers = readers(&comparison, path, change);
+            // Without another cause, the change reaches only the packages of these scripts.
+            let only_scripts = causes.is_empty() && !readers.is_empty();
+            let own = (!causes.is_empty()).then(|| comparison.packages.directory_of(path));
+            if !readers.is_empty() {
+                causes.insert(Cause::CompileTime);
+            }
+            let known = |directory: &&Path| comparison.packages.0.contains_key(*directory);
+            let effect = match own {
                 _ if causes.is_empty() => bounded,
-                Some(directory) => {
-                    compiling.insert(directory);
+                own if own != Some(None) && readers.iter().all(known) => {
+                    compiling.extend(own.flatten());
+                    compiling.extend(readers);
                     let packages = compiling.into_iter();
                     let packages = packages
                         .flat_map(|directory| comparison.packages.with_dependents(directory));
@@ -309,13 +326,14 @@ impl<'a> Effects<'a> {
                         packages: packages.collect(),
                     }
                 }
-                None => Effect::Unbounded { causes },
+                _ => Effect::Unbounded { causes },
             };
             let (covering, programs) = covered.remove(path).unwrap_or_default();
             let effect = PathEffect {
                 effect,
                 covering,
                 programs,
+                only_scripts,
             };
             (path, effect)
         });
@@ -324,6 +342,34 @@ impl<'a> Effects<'a> {
             differing,
         }
     }
+}
+
+/// The directories of the packages with a build script that reads this changed file.
+// @mara implements ADR-CHANGE-EFFECTS
+// @mara implements REQ-UNCERTAIN-CHANGES
+fn readers<'a>(
+    comparison: &Comparison<'a>,
+    path: &SourcePath,
+    change: &InputChange,
+) -> BTreeSet<&'a Path> {
+    let nearest = comparison.packages.directory_of(path);
+    let reads = |directory: &Path, script: &ScriptInputs| {
+        if script.modules.contains(path.as_path()) {
+            return !change.rust().is_some_and(SourceChanges::is_empty);
+        }
+        let mut named = script.named.iter();
+        named.any(|named| path.as_path().starts_with(named))
+            // Cargo also starts such a script again after an edit to a Rust file. That would select
+            // the whole package each time.
+            || script.names_nothing
+                && nearest == Some(directory)
+                && change.rust().is_none()
+                && !comparison.explained.contains(path)
+    };
+    let scripts = comparison.baseline.scripts.packages.iter();
+    let scripts = scripts.map(|(directory, script)| (directory.as_path(), script));
+    let reading = scripts.filter(|(directory, script)| reads(directory, script));
+    reading.map(|(directory, _)| directory).collect()
 }
 
 /// Every hash that each function has in these files.
@@ -405,7 +451,8 @@ fn reasons<'a>(
             continue;
         };
         // Another package can compile the file or run a program built from it.
-        if packages.contains(&test.binary.package) || change.covering.contains(test) {
+        let covers = !change.only_scripts && change.covering.contains(test);
+        if packages.contains(&test.binary.package) || covers {
             let causes = causes.iter();
             reasons.extend(causes.map(|cause| Reason::UncertainChange {
                 path,

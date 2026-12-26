@@ -15,8 +15,8 @@ use cargo_ripple::baseline::store::{
     BaselineFiles, DEFAULT_PATH, StoreError, load, publish, read_header,
 };
 use cargo_ripple::baseline::{
-    Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision, TestCoverage,
-    TestEvidence, Value,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision,
+    ScriptInputs, TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::items::rust::RustSource;
@@ -97,6 +97,15 @@ fn hits() -> Hits {
 }
 
 /// `digit` tells apart baselines collected at different revisions.
+fn script(named: &[&str], modules: &[&str], names_nothing: bool) -> ScriptInputs {
+    let paths = |texts: &[&str]| texts.iter().map(PathBuf::from).collect();
+    ScriptInputs {
+        named: paths(named),
+        modules: paths(modules),
+        names_nothing,
+    }
+}
+
 fn baseline(digit: char) -> Baseline {
     let revision = |length| Revision::new(&digit.to_string().repeat(length)).unwrap();
     let rust = |name: &str, text: &str| {
@@ -151,6 +160,13 @@ fn baseline(digit: char) -> Baseline {
             rust("src/empty.rs", ""),
             (path("Cargo.lock"), Input::Other(hash(7))),
         ]),
+        scripts: BuildScripts {
+            packages: BTreeMap::from([
+                (PathBuf::new(), script(&["", "data"], &["build.rs"], false)),
+                ("../outside".into(), script(&[], &[], true)),
+            ]),
+            unlisted: BTreeMap::from([(path("data/local.key"), hash(8))]),
+        },
         tests: tests
             .into_iter()
             .map(|(name, coverage, origin)| (test_id(name), TestEvidence { coverage, origin }))
@@ -251,13 +267,13 @@ fn a_file_of_another_format_is_neither_read_nor_replaced() {
     };
 
     // The check must come first. No table of the other version has to exist.
-    sql(&file, "PRAGMA user_version = 2; DROP TABLE snapshot;");
-    refuse(|error| matches!(error, StoreError::Version { found: 2, .. }));
+    sql(&file, "PRAGMA user_version = 3; DROP TABLE snapshot;");
+    refuse(|error| matches!(error, StoreError::Version { found: 3, .. }));
 
     fs::remove_file(&file).unwrap();
     sql(
         &file,
-        "PRAGMA user_version = 1; CREATE TABLE snapshot (identity);",
+        "PRAGMA user_version = 2; CREATE TABLE snapshot (identity);",
     );
     refuse(|error| matches!(error, StoreError::NotABaseline(_)));
 
@@ -278,6 +294,9 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         "DELETE FROM function WHERE position = 0",
         "UPDATE test SET coverage = 'complete' WHERE coverage = 'incomplete'",
         "UPDATE input SET path = x'2f657463'",
+        "UPDATE script SET kind = 'module' WHERE path = CAST('data' AS BLOB)",
+        "UPDATE script SET kind = 'other' WHERE kind = 'package'",
+        "DELETE FROM unlisted",
     ];
     for edit in edits {
         let _ = fs::remove_file(&file);

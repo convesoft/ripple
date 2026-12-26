@@ -659,7 +659,7 @@ fn replace_root(text: &str, root: &str) -> String {
 }
 
 /// `path` as seen from `root`. Both are canonical.
-fn relative(root: &Path, path: &Path) -> PathBuf {
+pub(super) fn relative(root: &Path, path: &Path) -> PathBuf {
     let shared = root.components().zip(path.components());
     let shared = shared.take_while(|(one, other)| one == other).count();
     let up = root.components().skip(shared).map(|_| Component::ParentDir);
@@ -669,13 +669,19 @@ fn relative(root: &Path, path: &Path) -> PathBuf {
 /// The names below `root` of a file: the one given and, for a symbolic link, the one it leads to.
 /// `root` is canonical.
 fn below(root: &Path, path: &Path) -> BTreeSet<SourcePath> {
+    let names = places(root, path).into_iter();
+    names.filter_map(SourcePath::new).collect()
+}
+
+/// The same for a file or directory that can be `root` itself, which is the empty path.
+pub(super) fn places(root: &Path, path: &Path) -> BTreeSet<PathBuf> {
     let given = match (path.parent(), path.file_name()) {
         (Some(directory), Some(name)) => real(directory).join(name),
         _ => real(path),
     };
     let names = [given, real(path)];
     let names = names.iter().filter_map(|path| path.strip_prefix(root).ok());
-    names.filter_map(SourcePath::new).collect()
+    names.map(Path::to_path_buf).collect()
 }
 
 /// The settings of nextest's JUnit report that change neither which tests exist or are eligible, nor

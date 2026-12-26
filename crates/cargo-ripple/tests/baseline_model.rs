@@ -3,14 +3,14 @@ use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
-    Baseline, Context, Gap, Gaps, Hits, Identity, InputName, Mismatch, Refresh, Revision,
-    TestCoverage, TestEvidence, Value,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Mismatch, Refresh,
+    Revision, TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
 use cargo_ripple::collection::{AttemptCoverage, Coverage};
 use cargo_ripple::items::rust::RustSource;
 use cargo_ripple::items::workspace::{Input, WorkspaceSnapshot};
-use cargo_ripple::items::{ItemId, SourcePath};
+use cargo_ripple::items::{ItemHash, ItemId, SourcePath};
 use cargo_ripple::nextest::{TestBinaryId, TestId};
 
 const SOURCE: &str = "pub fn read() -> u8 { 1 }\npub fn write() -> u8 { 2 }\n";
@@ -82,6 +82,7 @@ fn baseline(root: &str) -> Baseline {
             revision: Some(revision('a')),
         },
         inputs: snapshot.inputs,
+        scripts: BuildScripts::default(),
         tests: BTreeMap::from([(test_id("reads"), evidence)]),
     }
 }
@@ -134,6 +135,14 @@ fn each_kind_of_evidence_changes_the_identity() {
     change("no comparison revision", &|b| b.refresh.revision = None);
     change("input content", &|b| {
         b.inputs = snapshot("/project", "pub fn read() -> u8 { 3 }\n").inputs;
+    });
+    change("script input", &|b| {
+        let script = b.scripts.packages.entry("crates/io".into()).or_default();
+        script.named.insert("schema".into());
+    });
+    change("unlisted content", &|b| {
+        let content = ItemHash::new(*b"1").unwrap();
+        b.scripts.unlisted.insert(path("local.key"), content);
     });
     change("context value", &|b| {
         let value = Value::Text("rustc 1.91.0".into());
