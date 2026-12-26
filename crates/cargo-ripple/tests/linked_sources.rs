@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::{Value as Json, json};
 
@@ -21,24 +21,29 @@ const TESTS: &str = "#[test] fn calls_f() { assert!(a::f() > 0); }\n\
 impl Project {
     /// Commit everything and run a command that must succeed.
     fn ripple(&self, args: &[&str]) -> Json {
+        let output = self.output(args);
+        assert!(
+            output.status.success() || args == ["select"] && output.status.code() == Some(4),
+            "{output:?}"
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Commit everything and run a command.
+    fn output(&self, args: &[&str]) -> Output {
         let root = self.base.join("ws");
         write(&root, ".gitignore", "target/\n");
         git(&root, &["init", "-q"]);
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "--allow-empty", "-m", "change"]);
-        let output = Command::new(env!("CARGO_BIN_EXE_cargo-ripple"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-ripple"))
             .args(["ripple", args[0], "--json"])
             .args(&args[1..])
             .current_dir(root)
             .env_clear()
             .envs(&self.environment)
             .output()
-            .unwrap();
-        assert!(
-            output.status.success() || args == ["select"] && output.status.code() == Some(4),
-            "{output:?}"
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+            .unwrap()
     }
 
     fn collect(&self) {
@@ -125,15 +130,12 @@ fn a_link_that_leads_to_another_rust_file_selects_the_tests_that_ran_code_throug
     );
     project.write("ws/src/one.rs", "pub fn f() -> u8 { 1 }\n");
     project.link("one.rs", "src/a.rs");
-    let write_second = || project.write("ws/src/two.rs", "pub fn f() -> u8 { 1 + 0 }\n");
-    write_second();
+    project.write("ws/src/two.rs", "pub fn f() -> u8 { 1 + 0 }\n");
     project.collect();
     assert_eq!(project.selected(), set(&[]));
 
     project.link("two.rs", "src/a.rs");
     assert_eq!(project.selected(), set(&["calls_a"]));
-    // Cargo builds again only if a file is newer than the last build.
-    write_second();
     let report = project.ripple(&["collect", "--diff"]);
     assert_eq!(
         (&report["ran"], &report["retained"]),
@@ -212,6 +214,144 @@ fn no_rule_explains_a_link_to_a_rust_file() {
     project.link("two.rs", "crates/alpha/shared.rs");
     let every = set(&["alpha", "beta", "gamma", "delta", "runner"]);
     assert_eq!(project.selected(), every);
+}
+
+/// The names of the links do not show that Rust lies behind them, and both files are the same.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn no_rule_explains_a_link_without_the_extension_rs_that_leads_to_rust() {
+    let project = Project::new();
+    let library = "#[path = \"gen/inner.rs\"] mod inner;\n#[path = \"plain\"] mod plain;\n\
+                   mod part { include!(\"part\"); }\n\
+                   pub const NOTE: &str = include_str!(\"note\");\n\
+                   #[test] fn calls() { assert_eq!(inner::f() + plain::f() + part::f(), 3); }\n";
+    project.package("", "app", "", library);
+    let manifest = fs::read_to_string(project.base.join("ws/Cargo.toml")).unwrap();
+    let rule = "\n[package.metadata.ripple]\nversion = 1\n\n[[package.metadata.ripple.rule]]\n\
+                paths = [\"src/gen\", \"src/middle\", \"src/plain\", \"src/part\", \"src/note\"]\n\
+                filterset = \"none()\"\n";
+    project.write("ws/Cargo.toml", &(manifest + rule));
+    for variant in ["a", "b"] {
+        project.write(&format!("ws/variants/{variant}/inner.rs"), ONE);
+        project.write(&format!("ws/variants/{variant}/part.in"), ONE);
+        project.write(&format!("ws/variants/{variant}/note.txt"), "text\n");
+    }
+    project.link("middle", "src/gen");
+    project.link("../variants/a", "src/middle");
+    project.link("../variants/a/inner.rs", "src/plain");
+    project.link("../variants/a/part.in", "src/part");
+    project.link("../variants/a/note.txt", "src/note");
+    project.collect();
+
+    for (link, before, after) in [
+        ("src/gen", "middle", "../variants/b"),
+        ("src/middle", "../variants/a", "../variants/b"),
+        (
+            "src/plain",
+            "../variants/a/inner.rs",
+            "../variants/b/inner.rs",
+        ),
+        ("src/part", "../variants/a/part.in", "../variants/b/part.in"),
+    ] {
+        project.link(after, link);
+        assert_eq!(project.selected(), set(&["calls"]), "{link}");
+        project.link(before, link);
+    }
+    project.link("../variants/b/note.txt", "src/note");
+    assert_eq!(project.selected(), set(&[]));
+
+    project.link("../variants/b", "src/gen");
+    let report = project.ripple(&["collect", "--diff"]);
+    assert_eq!(report["ran"], json!(1));
+    // The refresh recorded the functions of the file that the link now leads to.
+    project.write("ws/variants/b/inner.rs", TWO);
+    assert_eq!(project.selected(), set(&["calls"]));
+}
+
+/// Cargo takes the binary for fresh, since no file is newer than it.
+// @mara verifies ADR-COLLECTION-INPUTS
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn a_collection_builds_again_after_a_link_leads_to_an_older_file() {
+    let project = Project::new();
+    let library = "mod a;\n#[test] fn calls_a() { assert_eq!(a::f(), 1); }\n";
+    project.package("", "app", "", library);
+    project.write("ws/src/one.rs", ONE);
+    project.write("ws/src/two.rs", TWO);
+    project.link("one.rs", "src/a.rs");
+    project.collect();
+    let file = project.base.join("ws/target/ripple/baseline.sqlite");
+    let before = fs::read(&file).unwrap();
+
+    project.link("two.rs", "src/a.rs");
+    let fails = |mode| {
+        let output = project.output(&["collect", mode]);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["failed"][0]["test"], json!("calls_a"), "{report}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+    };
+    fails("--diff");
+    fails("--full");
+
+    // The build directory now holds the binary of the other file, and the baseline fits again.
+    project.link("one.rs", "src/a.rs");
+    assert_eq!(project.ripple(&["collect", "--full"])["ran"], json!(1));
+    // Without a baseline, only the build directory shows what was built.
+    fs::remove_file(&file).unwrap();
+    project.link("two.rs", "src/a.rs");
+    let output = project.output(&["collect", "--full"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// The link itself is older than the last build, since only its directory got another name.
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_collection_builds_again_after_a_directory_of_links_is_replaced() {
+    let project = workspace();
+    let alpha = project.base.join("ws/crates/alpha");
+    fs::remove_file(alpha.join("shared.rs")).unwrap();
+    project.link("../one.rs", "crates/alpha/links/shared.rs");
+    project.link("../two.rs", "crates/alpha/others/shared.rs");
+    let shared = "#[path = \"../../alpha/links/shared.rs\"]\npub mod a;\n\
+                  #[test] fn gamma() { assert_eq!(a::f(), 1); }\n";
+    project.write("ws/crates/gamma/src/lib.rs", shared);
+    let beta = shared
+        .replace("gamma", "beta")
+        .replace("_eq!(a::f(), 1)", "!(a::f() > 0)");
+    project.write("ws/crates/beta/src/lib.rs", &beta);
+    project.collect();
+
+    fs::rename(alpha.join("links"), alpha.join("old")).unwrap();
+    fs::rename(alpha.join("others"), alpha.join("links")).unwrap();
+    let output = project.output(&["collect", "--diff"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+}
+
+/// Two equal checkouts agree although each names its own place.
+// @mara verifies ADR-EVIDENCE-IDENTITY
+#[test]
+fn an_absolute_link_into_the_checkout_does_not_store_its_place() {
+    let mut project = Project::new();
+    project.package("", "app", "", &format!("mod a;\n{TESTS}"));
+    project.write("ws/src/one.rs", ONE);
+    project.write("ws/src/two.rs", ONE);
+    let (root, other) = (project.base.join("ws"), project.base.join("other"));
+    let target = |name| root.join("src").join(name).display().to_string();
+    project.link(&target("one.rs"), "src/a.rs");
+    project.collect();
+    assert_eq!(project.selected(), set(&[]));
+    project.link(&target("two.rs"), "src/a.rs");
+    assert_eq!(project.selected(), set(&["calls_f", "calls_g"]));
+
+    // The same checkout elsewhere, where the link leads to the same file.
+    fs::create_dir(&other).unwrap();
+    fs::rename(&root, other.join("ws")).unwrap();
+    project.base = other;
+    let one = project.base.join("ws/src/one.rs").display().to_string();
+    project.link(&one, "src/a.rs");
+    assert_eq!(project.selected(), set(&[]));
 }
 
 /// Git ignores the link, so no comparison shows where it leads.

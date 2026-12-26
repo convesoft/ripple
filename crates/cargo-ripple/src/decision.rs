@@ -3,7 +3,6 @@
 //! here writes to the baseline or prints.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::baseline::fit::{Differences, Fit, FitError, Place};
@@ -208,12 +207,7 @@ impl Compared {
             }
         }
         // @mara implements ADR-CHANGE-EFFECTS
-        let links = baseline.links.iter();
-        let relinked = links.filter(|(link, target)| {
-            let now = fs::read_link(now.root.join(link.as_path()));
-            now.ok().as_ref() != Some(*target)
-        });
-        let relinked: BTreeSet<_> = relinked.map(|(link, _)| link.clone()).collect();
+        let relinked: BTreeSet<_> = baseline.relinked(&now.root).cloned().collect();
         for link in &relinked {
             // Both targets can have the same content.
             let is_rust = matches!(baseline.inputs.get(link), Some(Input::Rust(_)));

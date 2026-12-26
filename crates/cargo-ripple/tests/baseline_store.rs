@@ -15,7 +15,7 @@ use cargo_ripple::baseline::store::{
     BaselineFiles, DEFAULT_PATH, StoreError, load, publish, read_header,
 };
 use cargo_ripple::baseline::{
-    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Link, Refresh, Revision,
     ScriptInputs, TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
@@ -177,7 +177,10 @@ fn baseline(digit: char) -> Baseline {
         )]),
         links: BTreeMap::from([(
             path(OsStr::from_bytes(b"src/\xff.in")),
-            OsStr::from_bytes(b"../one/\xfe.in").into(),
+            Link {
+                target: OsStr::from_bytes(b"../one/\xfe.in").into(),
+                leads_to_rust: true,
+            },
         )]),
         tests: tests
             .into_iter()
@@ -306,6 +309,7 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         "DELETE FROM function WHERE position = 0",
         "DELETE FROM compiled WHERE package = x''",
         "UPDATE link SET target = x'61'",
+        "UPDATE link SET leads_to_rust = 0",
         "UPDATE test SET coverage = 'complete' WHERE coverage = 'incomplete'",
         "UPDATE input SET path = x'2f657463'",
         "UPDATE script SET kind = 'module' WHERE path = CAST('data' AS BLOB)",

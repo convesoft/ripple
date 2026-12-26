@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 pub use config::{BuildConfig, BuildOptions};
 pub use output::BuildOutput;
+pub(crate) use output::is_rust;
 
 use crate::PackageName;
 use crate::nextest::TestBinaryId;

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::PackageName;
-use crate::baseline::{Baseline, Gaps, ScriptInputs, TestCoverage};
+use crate::baseline::{Baseline, Gaps, Link, ScriptInputs, TestCoverage};
 use crate::build::ArtifactId;
 use crate::config::{LocalPackages, RuleMatch};
 use crate::items::changes::{SourceChanges, Uncertainty};
@@ -262,8 +262,10 @@ impl<'a> Effects<'a> {
             let Some(hits) = evidence.coverage.known() else {
                 continue;
             };
-            let sources = hits.items.keys().map(|id| &id.source).chain(&hits.files);
-            let sources: BTreeSet<_> = sources.filter(|path| changes.contains_key(path)).collect();
+            let sources: BTreeSet<_> = hits
+                .sources()
+                .filter(|path| changes.contains_key(path))
+                .collect();
             for path in sources {
                 let (tests, programs) = covered.entry(path).or_default();
                 tests.insert(test);
@@ -299,15 +301,19 @@ impl<'a> Effects<'a> {
                     causes.insert(Cause::CompileTime);
                 }
             }
+            let relinked = comparison.relinked.contains(path);
+            let to_rust = |link: &Link| link.leads_to_rust || change.rust().is_some();
+            let other_code = relinked && baseline.links.get(path).is_some_and(to_rust);
             let has_hits = covered.contains_key(path);
             // Without hits, a compiled file can be data, and a rule can explain it.
-            let explained =
-                !has_hits && change.rust().is_none() && comparison.explained.contains(path);
-            let relinked = comparison.relinked.contains(path);
+            let explained = !has_hits
+                && !other_code
+                && change.rust().is_none()
+                && comparison.explained.contains(path);
             let compiled = baseline.compiled.get(path).filter(|_| !explained);
             compiling.extend(compiled.into_iter().flatten().map(PathBuf::as_path));
             let bounded = match change.rust() {
-                Some(_) if relinked => {
+                _ if other_code => {
                     causes.insert(Cause::OutsideFunctions);
                     Effect::Tests
                 }

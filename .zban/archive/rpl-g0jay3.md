@@ -38,17 +38,18 @@ The baseline now records every symbolic link on the way to a Rust file with the 
 
 - The database format version is 3. A baseline of version 2 holds no link with the extension `rs`, so it would keep the miss. Ripple refuses it and asks for a new one.
 - A link that leads to another file with the same content counts too. Its tests recorded the old file.
-- No path rule explains a changed link that named a Rust file, as for any Rust file. A rule can still explain a link without the extension `rs` or a link to a directory, as in `rpl-1daw9m`.
+- No path rule explains a changed link that the compiler read Rust through. The table `link` stores this for each link, so it also holds for a link to a directory, one in the middle of a path, and one without the extension `rs`. Rust means a file with the extension `rs` or one with hits. A rule can still explain a link that leads only to data.
+- An absolute target below the root is stored as the relative link to the same place, so the identity does not depend on the place of the checkout. An absolute target outside the root is stored as it is.
 - As in `rpl-1daw9m`, no comparison notices a link that Git ignores or that lies outside the root. An ignored one now keeps the `thread_local!` gap.
 - If a changed link lies in no local package, the full suite runs.
 
-Proof: `cargo nextest run -p cargo-ripple --test linked_sources` passes with 7 cases. On `main`, 5 of them fail. The other 2 check that an edit to a linked file and a workspace without links still select by function. `pnpm run checks` passes with 365 nextest cases and 29 Node tests.
+Proof: `cargo nextest run -p cargo-ripple --test linked_sources` passes with 11 cases. On `main`, 5 of the first 7 fail. The other 2 check that an edit to a linked file and a workspace without links still select by function. The 4 cases that a review added fail at 3860d20. `pnpm run checks` passes with 369 nextest cases and 29 Node tests.
 
 Ruled out:
 
 - Finding a changed link by comparing contents. An edit to the target changes the content at the link as well, and two targets can have equal content.
 - Mapping the functions of the old target to those of the new one.
 
-A chain that passes through a link without the extension `rs` still selects the whole package after an edit to the file at its end, as on `main`. `rpl-sfw7sr` tracks that Cargo does not build again if the new target is older than the last build.
+A chain that passes through a link without the extension `rs` still selects the whole package after an edit to the file at its end, as on `main`. `rpl-sfw7sr` makes a collection build again if the new target is older than the last build. `rpl-zrnrcv` tracks links below or into an output directory.
 
 Mara items: ADR-CHANGE-EFFECTS, ADR-BASELINE-VALUE, ADR-EVIDENCE-IDENTITY, REQ-UNCERTAIN-CHANGES, REQ-ITEM-CHANGES.

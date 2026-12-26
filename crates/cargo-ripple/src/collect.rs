@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,9 +14,10 @@ use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
 use crate::baseline::{
-    Baseline, BuildScripts, Context, ContextError, Refresh, TestCoverage, TestEvidence,
+    Baseline, BuildScripts, Context, ContextError, Hits, Link, Refresh, TestCoverage, TestEvidence,
+    link_target,
 };
-use crate::build::{BuildConfig, BuildOptions};
+use crate::build::{BuildConfig, BuildOptions, is_rust};
 use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
@@ -474,9 +474,19 @@ fn replace(
             false => Ok(()),
         }
     };
+    // The build directory shows most of these itself, but not a link in a directory that was moved.
+    let relinked = previous.filter(|previous| previous.path_base == base.workspace);
+    let relinked = relinked.into_iter().flat_map(|previous| {
+        let links = previous.relinked(&base.root);
+        links.filter_map(|link| previous.compiled.get(link))
+    });
+    let relinked = relinked.flatten();
+    let relinked = relinked.filter_map(|package| base.root.join(package).canonicalize().ok());
+    let relinked = relinked.collect();
     let mut built = None;
     let mut list = || {
         let reserved = config.reserve().map_err(Stop::Setup)?;
+        config.discard_relinked(&relinked).map_err(Stop::Setup)?;
         let output = config.build(&parts.build).map_err(Stop::Build)?;
         let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();
@@ -561,11 +571,11 @@ fn replace(
         is_input.then(|| (path, packages.collect()))
     });
     let compiled: BTreeMap<_, _> = compiled.collect();
-    let links = compiled.keys().filter_map(|path| {
-        let target = fs::read_link(snapshot.root.join(path.as_path())).ok()?;
+    let targets = compiled.keys().filter_map(|path| {
+        let target = link_target(&snapshot.root, path)?;
         Some((path.clone(), target))
     });
-    let links = links.collect();
+    let targets: BTreeMap<_, _> = targets.collect();
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);
@@ -615,6 +625,22 @@ fn replace(
         let origin = revision.clone();
         tests.insert(test.clone(), TestEvidence { coverage, origin });
     }
+    let hits = tests
+        .values()
+        .filter_map(|evidence| evidence.coverage.known());
+    let hit: BTreeSet<_> = hits.flat_map(Hits::sources).collect();
+    let is_rust =
+        |file: &PathBuf| is_rust(file) || below(file).is_some_and(|path| hit.contains(&path));
+    let links = targets.into_iter().map(|(path, target)| {
+        let files = output.behind.get(&snapshot.root.join(path.as_path()));
+        let leads_to_rust = files.into_iter().flatten().any(is_rust);
+        let link = Link {
+            target,
+            leads_to_rust,
+        };
+        (path, link)
+    });
+    let links = links.collect();
     let unchanged = covers_the_same(previous.map(|previous| &previous.tests), &tests);
     let mut coverage = tests.values().map(|evidence| &evidence.coverage);
     // @mara implements REQ-COLLECTION-RESULTS

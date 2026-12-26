@@ -461,13 +461,19 @@ Ripple leaves out the target directory of the request as [REQ-WORKSPACE-CHANGES]
 Ripple cannot tell any other untracked file there from a build output, even if the compiler reads it. A build script can write a file there that the crate includes. Two limits follow:
 
 - Without Git, a source file inside the target directory is an input only if an earlier baseline lists it. A first collection with the target directory pointed at a directory of sources misses them. Keep sources out of the target directory or track them in Git.
-- If a link inside the target directory is retargeted, the change goes unnoticed.
+- If a link inside the target directory is retargeted, the change goes unnoticed. A source reached through a link below an output directory, or a link that leads into one, is not followed.
+
+Cargo reuses a binary if a symbolic link now leads to a file that is older than the last build. The hits would then belong to the old file. So before each build in its private directory, a collection deletes the outputs of every compilation there that read a file through a link, if that link changed after the compiler started. The change time of the link shows this. It also deletes those of each package that compiled through a link whose target differs from the one in the previous baseline. Cargo compiles what lacks an output, and then its dependents. The ordinary target directory stays untouched. Two limits follow:
+
+- If only a directory that holds a link was renamed, the link keeps its change time. Without a previous baseline, the collection then reuses the old binary.
+- If a link was replaced by an older regular file, only a previous baseline shows it too.
 
 Ripple marks the directory as a cache if it creates it, as Cargo does. A later request with another target directory then leaves it out too.
 
 - Reading the context before Cargo resolves the dependencies stores a missing lockfile. The next `status` then reports `incompatible`.
 - Leaving the lockfile out of the comparison would hide a change to a dependency.
 - Leaving out what a link leads to, or each link that leads to the baseline, can hide an edit to a file that the build reads.
+- `cargo clean -p` also makes Cargo build again, but it needs the profile and the target of the request, and deletes more than the affected compilations.
 - Adding the files in the target directory that the compiler read would turn generated files into inputs. In Git, a first collection would then stop because the checkout differs from its commit.
 
 ---
