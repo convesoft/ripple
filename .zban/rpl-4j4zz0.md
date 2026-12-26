@@ -68,6 +68,19 @@ Mara:
 - Add rules for paths outside the crates. Each of the last 80 commits touches one, and `.zban/` alone makes the full suite run. `filterset = "none()"` for `.zban/**`, `.github/**`, and `*.md` worked. Decide the tests for `docs/**`, `scripts/**`, and `packages/**`.
 - Declare Soufflé with `runtime = ["target/souffle-2.5/souffle"]` and the addon with `built = ["target/debug/libmara_node.so"]`. Ripple links both, so `coverage-artifacts.sh` can go. A rebuilt or missing addon leaves the baseline usable (rpl-09yf6x), and Mara's rule for `mara::hosts` selects its tests.
 - Build the addon before a collection. Otherwise the baseline describes tests that did not find it.
+- Add these two rules, since the other rules of Mara keep an edit to an included file from selecting the tests that compile it (rpl-snqvxm):
+
+  ```toml
+  [[workspace.metadata.ripple.rule]]
+  paths = ["crates/mara/src/*.md", "crates/mara/src/*.toml"]
+  filterset = "rdeps(=mara)"
+
+  [[workspace.metadata.ripple.rule]]
+  paths = ["crates/docs-checks/tests/fixtures/*.md"]
+  filterset = "package(=docs-checks)"
+  ```
+
+- Optional: add `crates/workspace-hack/Cargo.toml` and `crates/workspace-hack/.gitattributes` to the `none()` rule. A comment there then selects 6 tests instead of 1,007. A changed dependency still needs the full suite.
 - Do not track the addon in Git. A tracked file is an input wherever it lies.
 - Use the same `NEXTEST_PROFILE`, `TMPDIR`, and `CARGO_PROFILE_DEV_DEBUG` to collect and to select.
 - In `coverage.yml` and `refresh-coverage-baseline.sh`, read `outcome` and `result` in place of the messages and the summary. Cache one file, `target/ripple/baseline.sqlite`, and copy only that in `copy-coverage-baseline.sh`. Rewrite `check-coverage-selection.sh`.
@@ -157,3 +170,83 @@ The selections of the addon check overlapped pair 5, so pair 6 was added. The me
 - A real ARM64 machine, and Mara's default profile, which local work uses.
 - Mara's workflow files and nx-rust's plugin with Ripple in them.
 - The umask case and the signal cases of the fixture. The first evidence covers them at 2f94a2a.
+
+## Evidence of 2026-12-26, after #45 and #46
+
+Measured with stripped release builds of 43370f4 and c4a3343. `pack.mjs` packed the executables, and each ran from its unpacked tarball. The consumers were disposable copies of Mara at 10968159 on x86-64, one with its own baseline for each build. The environment was that of the last run: `NEXTEST_PROFILE=ci-affected`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`, `NEXTEST_TEST_THREADS=48` (30 for the full runs with an edit). The configuration was `runtime` for Soufflé, `built` for the addon, `environment = ["TMPDIR"]`, both rules of Mara, and a `none()` rule for `.zban/**`, `.github/**`, and `*.md`. Every command ended with `-- --workspace --locked`.
+
+Verdict: #45 and #46 change no selection of the five edits, and none of them omits a test. New edits to files that Mara compiles as text do omit failing tests, on both builds (rpl-snqvxm). Two more rules in Mara close that.
+
+| `cargo ripple` | c4a3343 | 43370f4 |
+| --- | --- | --- |
+| `collect --full --json`: tests passed | 1,007 | 1,007 |
+| Tests stored with a gap, all `lost-hits` | 6 | 6 |
+| Database format | 1 | 2 |
+| `select --json` on the unchanged tree | 6 | the same 6 |
+
+### The five edits
+
+"Failed" comes from `cargo nextest run --workspace --locked --no-fail-fast` with a JUnit report, for the host file with `-E 'binary_id(=mara::hosts)'`. "Selected" is `select --json`, with the tests that only a gap selects. Both builds name the same tests, so no total grew.
+
+| Edit | Failed | Selected at c4a3343 | Selected at 43370f4 | Omitted |
+| --- | --- | --- | --- | --- |
+| `schema_list` in `cli/read.rs` | 16 | 83 | 83 | 0 |
+| `item_line` in `cli/read.rs` | 248 | 266 | 266 | 0 |
+| `rename` in `mara-engine/src/relink.rs` | 31 | 52 | 52 | 0 |
+| `packages/mara-browser/output-limit.js` | 7 | 16 | 16 | 0 |
+| The code of `daemon-lost` in `cli/client.rs` | 8 | 31 | 31 | 0 |
+
+### `workspace-hack`
+
+Its `build.rs` is `fn main() {}` and names nothing. The baseline records it as a script that names no path, so any change to a file of the package that is not Rust selects the package and its dependents, which is all of Mara. It is the only build script that the baseline holds.
+
+| Edit, then `select --json` | c4a3343 | 43370f4 |
+| --- | --- | --- |
+| A comment added to `crates/workspace-hack/Cargo.toml` | 6 | 1,007, by `compile-time` |
+| A comment added to its `.gitattributes` | 1,007, by `unexplained` | 1,007, also by `compile-time` |
+| A new file `notes.txt` in it | 1,007, by `unexplained` | 1,007, also by `compile-time` |
+| A new file `README.md` in it, which `*.md` with `none()` matches | 6 | 6 |
+| One feature removed from its `Cargo.toml` | not measured | `no-safe-selection`, since `manifests` differs |
+| A comment added to `crates/mara/Cargo.toml` or to the root `Cargo.toml` | 6 | 6 |
+| One line added to `schema_list`, committed | not measured | 83 |
+
+Only the first row grew. It is no everyday edit: `cargo hakari` generates the file, one of the last 80 commits touches it, and a change to its dependencies needs the full suite anyway.
+
+### Files that a crate includes
+
+The table `compiled` holds 23 files. The package around each file is the only one that compiles it, so #45 adds no package here.
+
+- `docs-checks`: `config.toml`, `engineering.json`, `items.md`, and `schema.toml` in `tests/fixtures/`.
+- `mara-engine`: `tests/programs/trial/mara.dl`.
+- `mara`, in `src/cli/`: `code/catalog.toml`, `guide.md`, and `results/reporters.toml`.
+- `mara`, in `templates/`: `config.toml` and `schema.toml` of `empty`, `engineering`, and `lean`; the rules `knowledge.dl`, `readiness.dl`, and `risk-matrix.dl` of `engineering`; the rules `changes.dl`, `grounding.dl`, `invariants.dl`, and `results.dl` of `lean`.
+- `mara`, in `tests/fixtures/grammars/`: `rust/tree-sitter-rust.wasm` and `shell/tree-sitter-bash.wasm`.
+
+The last 80 commits edit `catalog.toml` three times and `changes.dl` twice, more than any other of these files.
+
+| Edit | Failed | Selected at c4a3343 | Selected at 43370f4 | Omitted | Selected with the new rules | Omitted then |
+| --- | --- | --- | --- | --- | --- | --- |
+| A comment in `lean/rules/changes.dl` | not run | 782 | 782 | not known | not run | not known |
+| A comment in `code/catalog.toml` | not run | 24 | 24 | not known | not run | not known |
+| `[languages.rust]` renamed in `code/catalog.toml` | 10 | not run | 24 | 10 | 782 | 0 |
+| The first heading of `guide.md` | 2 | 24 | 24 | 2 | 782 | 0 |
+| `results/reporters.toml` emptied | 17 | not run | 24 | 17 | 782 | 0 |
+| `items.md` of `docs-checks` emptied | 2 | 6 | 6 | 2 | 17 | 0 |
+
+An existing rule matches each of the last five and so replaces the widening to the package. rpl-snqvxm has a minimal reproduction, which both builds fail.
+
+With the new rules, `schema_list` still selects 83 tests and an edit to `docs/distribution.mara.md` still selects 6. In return, each edit to `catalog.toml`, `guide.md`, or `reporters.toml` selects 782 of 1,007 tests, as an edit to a template does already.
+
+### Refresh
+
+One commit added a line to `schema_list`. `collect --diff --json` ran 83 tests, retained 924, and removed 0, with 6 gaps. The unchanged tree then selected 6. A panic in `schema_get` selected 79, 74 without gaps, and `cli/read.rs` was the only changed file.
+
+### Cost
+
+Single runs with warm builds, one after the other: `collect --full` took 83.5 s and a plain `cargo nextest run --workspace --locked --no-fail-fast` took 95.6 s. The tests alone took 60.8 s and 95.3 s. These numbers are not comparable with each other or with the last run. Other processes used the machine, and the load average rose from 7 to 61 on 32 threads.
+
+### Not measured
+
+- ARM64, nx-rust, Mara's default profile, and Mara's workflow files.
+- A time for either command on a quiet machine.
+- A full run after an edit to a template or to the other included files.
