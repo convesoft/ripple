@@ -696,7 +696,7 @@ const OVERRIDE_JUNIT: [&str; 3] = [
 const SETUP_SCRIPT_JUNIT: [&str; 2] = ["store-success-output", "store-failure-output"];
 
 /// Drop what only decides when and how often a test runs or what the JUnit report holds, and every
-/// table that this leaves empty.
+/// table that this leaves empty. Keep the order of the setup scripts.
 fn drop_without_effect(config: &mut toml::Table) {
     let empty = |value: &toml::Value| value.as_table().is_some_and(toml::Table::is_empty);
     if let Some(toml::Value::Table(groups)) = config.get_mut("test-groups") {
@@ -708,9 +708,9 @@ fn drop_without_effect(config: &mut toml::Table) {
         groups.retain(|_, group| !empty(group));
     }
     let setup = config.get_mut("scripts").and_then(|it| it.get_mut("setup"));
-    drop_setup_script_junit(setup);
+    normalize_setup_scripts(setup);
     // Nextest still accepts the old name of the table.
-    drop_setup_script_junit(config.get_mut("script"));
+    normalize_setup_scripts(config.get_mut("script"));
     if let Some(toml::Value::Table(profiles)) = config.get_mut("profile") {
         for (_, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_table_mut() else {
@@ -744,14 +744,22 @@ fn drop_retries_and_threads(table: &mut toml::Table) {
     }
 }
 
-fn drop_setup_script_junit(scripts: Option<&mut toml::Value>) {
-    if let Some(toml::Value::Table(scripts)) = scripts {
-        for (_, script) in scripts.iter_mut() {
-            if let Some(script) = script.as_table_mut() {
-                drop_junit(script, &SETUP_SCRIPT_JUNIT);
-            }
+/// Drop the JUnit settings of the setup scripts, and list the scripts as `[name, script]` in the
+/// order of the file. Nextest starts them in that order, and a digest sorts the keys of a table.
+// @mara implements ADR-CONTEXT-INPUTS
+fn normalize_setup_scripts(scripts: Option<&mut toml::Value>) {
+    let Some(scripts) = scripts else { return };
+    let table = match scripts {
+        toml::Value::Table(table) if !table.is_empty() => table,
+        _ => return,
+    };
+    let listed = std::mem::take(table).into_iter().map(|(name, mut script)| {
+        if let Some(script) = script.as_table_mut() {
+            drop_junit(script, &SETUP_SCRIPT_JUNIT);
         }
-    }
+        toml::Value::Array(vec![name.into(), script])
+    });
+    *scripts = toml::Value::Array(listed.collect());
 }
 
 fn drop_junit(table: &mut toml::Table, names: &[&str]) {
@@ -811,7 +819,8 @@ fn file(path: &Path) -> Result<Value, ContextError> {
     }
 }
 
-/// Tables sort their keys, so comments, order, layout and line endings of a file do not count.
+/// `json!` sorts the keys of every table, so comments, order, layout and line endings of a file do
+/// not count.
 fn digest_of(value: impl serde::Serialize) -> Value {
     Value::digest_of(json!(value).to_string())
 }
