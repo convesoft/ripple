@@ -8,6 +8,8 @@ If a test finds a file by its place beside a built program, such as `target/tool
 
 Ripple compares a `runtime` file, so any change to it leads to the full suite. If your workspace builds the file from the code under test, as Mara builds its Node addon `target/debug/libmara_node.so`, declare it under `built` instead. Ripple then links the file but does not compare it, so a change that shows only in the file selects no test. Add a path rule that selects the tests of the file when its sources change, as Mara's rule selects the host tests for the sources of the addon. [ADR-BUILT-FILES](docs/collection.mara.md) shows both.
 
+If a crate compiles a file in, for example with `include_str!`, a path rule for the file adds its tests to those of the packages that compile it. Only rules with the filterset `none()` silence such a file, and `cargo ripple select` then lists it as `silenced`. In a path pattern `*` also matches `/`, so `*.md` covers every directory. [REQ-INPUT-RULES](docs/selection.mara.md) has the details.
+
 [`@convesoft/ripple`](packages/ripple/README.md) gives Node programs the same reports. It is not on npm yet.
 
 - [docs/index.mara.md](docs/index.mara.md) is the entry to the documentation, kept with [Mara](https://github.com/convesoft/mara).

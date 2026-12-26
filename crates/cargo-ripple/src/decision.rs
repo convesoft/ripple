@@ -160,6 +160,7 @@ pub(crate) struct Compared {
     now: WorkspaceSnapshot,
     changes: BTreeMap<SourcePath, InputChange>,
     explained: BTreeSet<SourcePath>,
+    silencing: BTreeMap<SourcePath, Vec<String>>,
     relinked: BTreeSet<SourcePath>,
 }
 
@@ -214,12 +215,15 @@ impl Compared {
             let same = InputChange::Modified(is_rust.then(SourceChanges::default));
             changes.entry(link.clone()).or_insert(same);
         }
-        let explained = fit.workspace.configuration.explained(changes.keys());
+        let configuration = &fit.workspace.configuration;
+        let explained = configuration.explained(changes.keys());
+        let silencing = configuration.silencing(changes.keys());
         Ok(Ok(Self {
             fit,
             now,
             changes,
             explained,
+            silencing,
             relinked,
         }))
     }
@@ -247,6 +251,7 @@ impl Compared {
             changes: &self.changes,
             context_files: &self.fit.inputs.files,
             explained: &self.explained,
+            silencing: &self.silencing,
             relinked: &self.relinked,
             packages: &self.fit.inputs.packages,
         };

@@ -169,7 +169,7 @@ Such a hit does not name the code behind it. Ignore it only if every check below
 | The path belongs to the toolchain | The compiler in the sysroot reports its commit. The path lies in the library directory of that commit, or in the sources installed in that sysroot, outside the root. | The compiler reports its own commit. |
 | No path was renamed | The compiler wrapper recorded the compilation of each local artifact of this build. No setting names a compiler or another wrapper, the compiler lies in a toolchain, and no argument can rename a path. | The compiler in the toolchain is a real one. |
 | The baseline holds each source | Every file that the compiler lists exists and is an input of the baseline. So is every symbolic link under the root on the way to it. | Generated code follows from inputs that Ripple traces. |
-| An edit selects the package | The package nearest above each source compiles it, or there is none and the full suite runs. No compiled file without the extension `rs` invokes a macro. | No path rule leaves out a test that such a file affects. |
+| An edit selects the package | The package nearest above each source compiles it, or there is none and the full suite runs. No compiled file without the extension `rs` invokes a macro. | No path rule with the filterset `none()` silences a file that affects a test. |
 | A line shift shows | `thread_local!` counts as a macro that can observe its position. No local source gives the name of a trusted standard macro to another macro, by a definition, a rename, or `#[macro_use]` on another crate. | No other crate exports a macro under such a name that declares a thread-local variable. |
 | The test ran only its own package | The profiles of all attempts in this collection name only programs of the test's package. | The attempts show every program that the result depends on. |
 
@@ -177,7 +177,7 @@ These cases stay unnoticed:
 
 - Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
 - A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit. `rpl-1zfnmr` and `rpl-5pmrm6` track this for every test.
-- An edit changes a constant in an included file without the extension `rs`, or a symbolic link then leads to another such file. No test has hits under the changed path, and a path rule matches it. The rule then decides which tests run.
+- An edit changes a constant in an included file without the extension `rs`, or a symbolic link then leads to another such file. No test has hits under the changed path, and every path rule that matches it has the filterset `none()`. The rules then silence the path, and `select` names it.
 - A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.
 
 Collection builds the value and the store publishes it whole. No operation updates a published snapshot. A reader takes either the header or the whole value. The header holds the format version, identity, path base, context, and refresh point. It also lists the retained collection revisions, the tests with gaps, and the observed programs, which is everything `status` reports. SQL stays inside the store.

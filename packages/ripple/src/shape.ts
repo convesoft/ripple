@@ -83,10 +83,6 @@ export function nullable<T>(shape: Shape<T>): Shape<T | null> {
   };
 }
 
-export function optional<T>(shape: Shape<T>): Shape<T> & Optional {
-  return { ...shape, optional: true };
-}
-
 /** A field that the object must not have. */
 export const absent: Shape<never> & Optional = {
   matches: () => false,

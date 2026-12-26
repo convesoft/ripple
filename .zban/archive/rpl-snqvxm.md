@@ -1,6 +1,6 @@
 ---
 title: Select the tests that compile a file when a path rule also matches it
-status: todo
+status: done
 type: bug
 priority: critical
 parent: rpl-9ybw0t
@@ -8,6 +8,7 @@ related:
   - rpl-ybj4e8
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-26T09:17:12Z
+closed_at: 2026-12-26T10:47:54Z
 ---
 
 A path rule adds tests for the paths it matches. It also "explains" a path that is not Rust and has no hits, so Ripple no longer widens an edit there to the packages that compile the file. A rule written to add a few tests therefore removes all others, and `select` leaves out tests that fail. It says nothing about them.
@@ -61,6 +62,26 @@ Let only a rule with the filterset `none()` explain a file that the baseline's t
 
 This changes an accepted decision and the selection that users see, so it needs approval.
 
-- [ ] Decide which rules may explain a compiled file.
-- [ ] Decide the same for a file without Rust code that no crate compiles, such as a fixture that a test reads when it runs.
-- [ ] Test the reproduction through the built binary.
+- [x] Decide which rules may explain a compiled file.
+- [x] Decide the same for a file without Rust code that no crate compiles, such as a fixture that a test reads when it runs.
+- [x] Test the reproduction through the built binary.
+
+## Summary of Changes
+
+A path rule now adds its tests to those of the packages that compile a file in. Only rules with the filterset `none()` silence such a file, and every matching rule must have it. The reports of `select`, `run`, and `collect` name each silenced file in the new list `silenced`, with entries `{path, rules}`. Human output has one line for each. The reports stay at version 1.
+
+- First box: the maintainer decided that only `none()` may silence a compiled file. Ripple compares the text without spaces and evaluates no filterset.
+- Second box: unchanged. For a file that no crate compiles, a matching rule still decides alone, whether the file lies in a package or not. REQ-INPUT-RULES records this boundary.
+- A compiled file outside every package, with a rule that names tests, selects the packages that compile it and the tests of the rule. Without a rule it still needs the full suite.
+
+Mara items: REQ-INPUT-RULES, ADR-CHANGE-EFFECTS, ADR-BASELINE-VALUE, ADR-SELECT-REPORT, ADR-COLLECT-REPORT, ADR-RUN-REPORT.
+
+Proof: `pnpm run checks` passed with 371 nextest cases and 29 Node tests. `a_rule_adds_its_tests_to_those_that_compile_the_file` holds the reproduction. Before the fix it selected only `hosts`. `only_rules_that_select_nothing_silence_a_compiled_file` holds rules shaped like those of Mara. Both run the built binary.
+
+Ruled out:
+
+- Evaluating a filterset to see whether it selects nothing. It needs a build, and a mistyped name would silence a file.
+- One `rule` for each silenced file. Several `none()` rules can match, and all of them must change before the file counts again.
+- Keeping the full suite for a compiled file outside every package once a rule names tests. The rule accounts for the programs that read the file when they run, and the build shows which packages compile it.
+
+The lead repeats the measurement in Mara afterwards. Nothing here ran in Mara. There, an included `.md` file that only the broad `*.md` rule matches, such as `items.md`, stays silenced until that rule names narrower paths.

@@ -78,6 +78,7 @@ struct World {
     changes: BTreeMap<SourcePath, InputChange>,
     context_files: BTreeSet<SourcePath>,
     explained: BTreeSet<SourcePath>,
+    silencing: BTreeMap<SourcePath, Vec<String>>,
     relinked: BTreeSet<SourcePath>,
     packages: LocalPackages,
     eligible: BTreeSet<TestId>,
@@ -157,6 +158,7 @@ impl World {
             changes,
             context_files: BTreeSet::new(),
             explained: BTreeSet::new(),
+            silencing: BTreeMap::new(),
             relinked: BTreeSet::new(),
             packages: LocalPackages(BTreeMap::from([
                 package("core", &[]),
@@ -178,6 +180,7 @@ impl World {
             changes: &self.changes,
             context_files: &self.context_files,
             explained: &self.explained,
+            silencing: &self.silencing,
             relinked: &self.relinked,
             packages: &self.packages,
         }
@@ -931,6 +934,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             changes: &changes,
             context_files: &current.files,
             explained: &configuration.explained(changes.keys()),
+            silencing: &configuration.silencing(changes.keys()),
             relinked: &BTreeSet::new(),
             packages: &current.packages,
         };
@@ -1108,7 +1112,17 @@ fn a_compiled_file_that_is_no_rust_file_reaches_the_packages_that_compile_it() {
         ]
     );
 
-    // A rule can explain data, and only hits show that a file is none.
+    // A rule accounts for the programs that read a file, but not for the packages that compile it.
     world.explained = edits.map(path).into();
+    let of_tool = "packages tool: OutsideFunctions";
+    assert_eq!(effects(&world), [of_core, of_core, of_tool, of_tool]);
+
+    // Only `none()` silences data, and only hits show that a file is none.
+    let rules = || vec!["rule[0]".to_owned()];
+    world.silencing = edits.map(|name| (path(name), rules())).into();
     assert_eq!(effects(&world), [of_core, "tests", "harmless", "tests"]);
+    let changes = select(world.comparison(), || Err::<Listing, _>(()));
+    let changes = changes.unwrap_err().changes;
+    let silenced = edits.map(|name| !changes[&path(name)].silenced_by.is_empty());
+    assert_eq!(silenced, [false, true, true, true]);
 }

@@ -13,13 +13,13 @@ use crate::baseline::{Differences, Gap, InputName, Mismatch, Relation, Value};
 use crate::build::ArtifactId;
 use crate::capabilities::{Capabilities, Formats};
 use crate::collect::{
-    Cause as Stopped, Collected, CollectionResult, Fallback, Loss, Stored, TestName,
+    Cause as Stopped, Collected, CollectionResult, Findings, Loss, Stored, TestName,
 };
 use crate::items::SourcePath;
 use crate::items::workspace::{InputChange, PathBaseMismatch};
 use crate::nextest::{TestBinaryId, TestId};
 use crate::run::{Ran, Results};
-use crate::select::{Change, FullSuite, Selected, SelectedTest, Selection, TestReason};
+use crate::select::{Change, FullSuite, Selected, SelectedTest, Selection, Silenced, TestReason};
 use crate::selection::{Cause, Effect, PathEffect};
 use crate::status::{
     Commit, Evidence, Input, Problem, Program, Reasons, RefreshPoint, State, Status, TestGaps,
@@ -193,6 +193,7 @@ fn changes() -> Vec<Change> {
             programs: programs.iter().collect(),
             only_scripts: false,
             relinked: false,
+            silenced_by: &[],
         };
         Change::of((&&path, &(kind, effect)))
     };
@@ -210,7 +211,15 @@ fn selected(selection: Option<Selection>, identity: bool, changed: bool) -> Sele
         identity: identity.then(|| "b".repeat(64)),
         selection,
         changes: changed.then(changes),
+        silenced: changed.then(silenced),
     }
+}
+
+fn silenced() -> Vec<Silenced> {
+    vec![Silenced {
+        path: text("app/src/guide.md"),
+        rules: vec![text("workspace.metadata.ripple.rule[1]")],
+    }]
 }
 
 fn tests() -> Selection {
@@ -285,17 +294,18 @@ fn failure(code: FailureCode) -> Failure {
     }
 }
 
-/// Why a refresh ran the full suite. At most one list holds something.
-fn fallbacks() -> [Fallback; 3] {
-    let paths = Fallback {
+/// What a refresh found: nothing, an unbounded change beside a silenced file, or another context.
+fn findings() -> [Findings; 3] {
+    let paths = Findings {
         paths: vec![text("shared.txt")],
-        ..Fallback::default()
+        silenced: silenced(),
+        ..Findings::default()
     };
-    let reasons = Fallback {
+    let reasons = Findings {
         reasons: reasons().as_slice().to_vec(),
-        ..Fallback::default()
+        ..Findings::default()
     };
-    [Fallback::default(), paths, reasons]
+    [Findings::default(), paths, reasons]
 }
 
 fn stored(evidence: Evidence) -> Box<Stored> {
@@ -505,10 +515,10 @@ impl Samples {
     }
 
     fn collect(&mut self, outcome: Outcome) {
-        for fallback in fallbacks() {
+        for findings in findings() {
             let collected = |result| Collected {
                 baseline: text("/ws/target/ripple/baseline.sqlite"),
-                fallback: fallback.clone(),
+                findings: findings.clone(),
                 result,
             };
             match outcome {

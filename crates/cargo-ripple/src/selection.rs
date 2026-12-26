@@ -35,6 +35,10 @@ pub struct Comparison<'a> {
     ///
     /// [`Configuration::explained`]: crate::config::Configuration::explained
     pub explained: &'a BTreeSet<SourcePath>,
+    /// Those that only rules with the filterset `none()` match, from [`Configuration::silencing`].
+    ///
+    /// [`Configuration::silencing`]: crate::config::Configuration::silencing
+    pub silencing: &'a BTreeMap<SourcePath, Vec<String>>,
     /// The changed paths that are a link in [`Baseline::links`] and lead elsewhere now.
     pub relinked: &'a BTreeSet<SourcePath>,
     pub packages: &'a LocalPackages,
@@ -83,6 +87,8 @@ pub struct PathEffect<'a> {
     pub only_scripts: bool,
     /// Whether the path is a link that leads elsewhere now. Hits name only the file behind it.
     pub relinked: bool,
+    /// The rules that keep the packages that compile the path out of the effect. Empty if none does.
+    pub silenced_by: &'a [String],
 }
 
 impl PathEffect<'_> {
@@ -305,12 +311,14 @@ impl<'a> Effects<'a> {
             let to_rust = |link: &Link| link.leads_to_rust || change.rust().is_some();
             let other_code = relinked && baseline.links.get(path).is_some_and(to_rust);
             let has_hits = covered.contains_key(path);
-            // Without hits, a compiled file can be data, and a rule can explain it.
-            let explained = !has_hits
-                && !other_code
-                && change.rust().is_none()
-                && comparison.explained.contains(path);
-            let compiled = baseline.compiled.get(path).filter(|_| !explained);
+            // Without hits, a compiled file can be data, and rules can account for it.
+            let is_data = !has_hits && !other_code && change.rust().is_none();
+            let explained = is_data && comparison.explained.contains(path);
+            let compiled = baseline.compiled.get(path);
+            let silencing = comparison.silencing.get(path);
+            let silencing = silencing.filter(|_| is_data && compiled.is_some());
+            let silenced_by = silencing.map_or(&[][..], Vec::as_slice);
+            let compiled = compiled.filter(|_| silenced_by.is_empty());
             compiling.extend(compiled.into_iter().flatten().map(PathBuf::as_path));
             let bounded = match change.rust() {
                 _ if other_code => {
@@ -330,13 +338,16 @@ impl<'a> Effects<'a> {
                 None => {
                     if !explained {
                         causes.insert(Cause::Unexplained);
+                    } else if compiled.is_some() {
+                        causes.insert(Cause::OutsideFunctions);
                     }
                     Effect::Tests
                 }
             };
             let directory = comparison.packages.directory_of(path);
-            // Hits show that the file is code, and the build shows which packages compile it.
-            let known = has_hits
+            // The build shows which packages compile the file. Hits show that it is code, and a rule
+            // names the tests that read it as data.
+            let known = (has_hits || explained)
                 && compiled.is_some()
                 && causes == BTreeSet::from([Cause::OutsideFunctions]);
             let readers = readers(&comparison, path, change);
@@ -371,6 +382,7 @@ impl<'a> Effects<'a> {
                 programs,
                 only_scripts,
                 relinked,
+                silenced_by,
             };
             (path, effect)
         });
