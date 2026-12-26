@@ -36,3 +36,16 @@ Ruled out:
 - Passing when the merge base is missing. A shallow checkout would then switch the comparison off unnoticed.
 
 An intended loss, such as a retired requirement, and a change of the Mara scan settings have no way past the check yet.
+
+## Review round 1
+
+An independent review found two faults in `scripts/check-verification.sh`. Both are fixed.
+
+- A lost link passed as a rename. Mara pairs every unclear old link with each new link that it could be, and does not count them. The script now counts both sides for each contract and relation, and fails with the rows when there are fewer new links than old ones. Equal or greater counts are still only printed. None of the last 45 commits on `main` would have failed this.
+- A signal during the creation of the base worktree could leave its registration or its files. INT and TERM now have traps of their own, so Bash waits for the running command before it cleans up. The cleanup also removes a worktree that Git still holds locked.
+
+Proof, in scratch clones: two linked tests renamed with one of their markers removed, and five links reduced to one, both fail and name the rows. One renamed linked test passes. Ten signals during a slowed worktree creation left `git worktree list` and the scratch directory unchanged, where the earlier script left something behind in four of them.
+
+Ruled out: `git worktree prune`, because it would also drop the registrations of other worktrees whose directories are missing.
+
+The count covers a whole contract and relation. A link lost in one file still passes when another file of the same contract gained one more than it lost.

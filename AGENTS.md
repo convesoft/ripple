@@ -33,7 +33,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
-- Run `git fetch origin` and `pnpm run checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run.
+- Run `git fetch origin` and `pnpm run checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run. A change that removes a check on purpose is blocked and needs the maintainer.
 
 ## Work & intent tracking
 

@@ -19,14 +19,24 @@ if [[ -z $usable ]]; then
   export TMPDIR="$HOME/.tmp"
   mkdir -p -m 700 "$TMPDIR"
 fi
-scratch=$(mktemp -d "$TMPDIR/agent.XXXXXXXX")
+scratch=
 cleanup() {
-  if [[ -e $scratch/base ]]; then
-    git worktree remove --force "$scratch/base" || true
+  trap '' INT TERM
+  [[ -n $scratch ]] || return 0
+  # Git also lists a worktree whose creation failed halfway. The second --force removes a locked one.
+  if git worktree list --porcelain | grep -Fx "worktree $scratch/base" >/dev/null; then
+    git worktree remove --force --force "$scratch/base" ||
+      echo "warning: run \`git worktree remove --force --force $scratch/base\`" >&2
   fi
   rm -rf "$scratch"
 }
 trap cleanup EXIT
+# With a trap of its own, a signal waits until the running command has ended. Without one, Bash would
+# clean up at once, while Git may still be writing the worktree.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Git lists worktrees by their physical path.
+scratch=$(mktemp -d "$(realpath "$TMPDIR")/agent.XXXXXXXX")
 
 candidate=$(git rev-parse HEAD)
 if [[ -n $(git status --porcelain) ]]; then
@@ -46,6 +56,17 @@ const show = (title, found) => {
   for (const row of found) console.log(`  ${row.filter((value) => value !== "").join(" | ")}`);
 };
 
+// Mara pairs each unclear old link with every new link that it could be, and does not count them.
+// Returns the rows of each contract and relation with fewer new links than old ones, because some
+// old link is then lost whichever the others became.
+function shortOfLinks(unclear) {
+  // Columns: contract 0, relation 7, old declaration, path and line 8 to 10, new ones 11 to 13.
+  const groups = Map.groupBy(unclear, (row) => JSON.stringify([row[0], row[7]]));
+  const links = (group, from) =>
+    new Set(group.map((row) => JSON.stringify(row.slice(from, from + 3)))).size;
+  return [...groups.values()].filter((group) => links(group, 11) < links(group, 8)).flat();
+}
+
 if (judgement === "execution") {
   // Columns: path, line, suite, declaration, occurrences, contracts, case, state, missing.
   const bad = rows.filter((row) => row[0] === "" || row[7] !== "pass");
@@ -61,10 +82,16 @@ if (judgement === "execution") {
   const column = judgement === "test-changes" ? 0 : 2;
   const having = (...outcomes) => rows.filter((row) => outcomes.includes(row[column]));
   // Editing an accepted decision gives `review`, and renaming a test gives `ambiguous`.
-  show(`${judgement}, to review`, having("review", "ambiguous"));
+  const short = shortOfLinks(rows.filter((row) => row[column + 1] === "link-unclear"));
+  show(
+    `${judgement}, to review`,
+    having("review", "ambiguous").filter((row) => !short.includes(row)),
+  );
+  show(`error: ${judgement}, fewer new links than old links that they could replace`, short);
   const known = ["complete", "review", "ambiguous"];
-  const bad = rows.filter((row) => !known.includes(row[column]));
-  show(`error: ${judgement}, checks lost or not comparable`, bad);
+  const lost = rows.filter((row) => !known.includes(row[column]));
+  show(`error: ${judgement}, checks lost or not comparable`, lost);
+  const bad = [...short, ...lost];
   const complete = having("complete").length === 1;
   if (!complete) console.log(`error: ${judgement} did not complete the comparison`);
   process.exitCode = bad.length > 0 || !complete ? 1 : 0;
