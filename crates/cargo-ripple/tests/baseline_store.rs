@@ -15,7 +15,7 @@ use cargo_ripple::baseline::store::{
     BaselineFiles, DEFAULT_PATH, StoreError, load, publish, read_header,
 };
 use cargo_ripple::baseline::{
-    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Refresh, Revision,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Link, Refresh, Revision,
     ScriptInputs, TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
@@ -175,6 +175,13 @@ fn baseline(digit: char) -> Baseline {
             path(OsStr::from_bytes(b"src/\xff.in")),
             ["".into(), "../one".into()].into(),
         )]),
+        links: BTreeMap::from([(
+            path(OsStr::from_bytes(b"src/\xff.in")),
+            Link {
+                target: OsStr::from_bytes(b"../one/\xfe.in").into(),
+                leads_to_rust: true,
+            },
+        )]),
         tests: tests
             .into_iter()
             .map(|(name, coverage, origin)| (test_id(name), TestEvidence { coverage, origin }))
@@ -281,7 +288,7 @@ fn a_file_of_another_format_is_neither_read_nor_replaced() {
     fs::remove_file(&file).unwrap();
     sql(
         &file,
-        "PRAGMA user_version = 2; CREATE TABLE snapshot (identity);",
+        "PRAGMA user_version = 3; CREATE TABLE snapshot (identity);",
     );
     refuse(|error| matches!(error, StoreError::NotABaseline(_)));
 
@@ -301,6 +308,8 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         "DELETE FROM item_hit WHERE test = 0",
         "DELETE FROM function WHERE position = 0",
         "DELETE FROM compiled WHERE package = x''",
+        "UPDATE link SET target = x'61'",
+        "UPDATE link SET leads_to_rust = 0",
         "UPDATE test SET coverage = 'complete' WHERE coverage = 'incomplete'",
         "UPDATE input SET path = x'2f657463'",
         "UPDATE script SET kind = 'module' WHERE path = CAST('data' AS BLOB)",
@@ -990,7 +999,7 @@ fn a_baseline_with_changes_beside_it_is_refused() {
     let (_directory, file) = directory();
     let original = large('a');
     let identity = publish(&file, &original, None).unwrap();
-    let wal = "PRAGMA journal_mode = WAL; PRAGMA user_version = 3;";
+    let wal = "PRAGMA journal_mode = WAL; PRAGMA user_version = 4;";
     // The small cache makes SQLite change the file before the transaction ends.
     let journal = "PRAGMA cache_size = 1; BEGIN; DELETE FROM input;";
     for (sql, suffix) in [(wal, "-wal"), (journal, "-journal")] {

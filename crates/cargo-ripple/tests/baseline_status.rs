@@ -314,6 +314,7 @@ fn baseline(directory: &Path, context: Context, revision: Option<Revision>) -> B
         inputs: snapshot.inputs,
         scripts: BuildScripts::default(),
         compiled: BTreeMap::new(),
+        links: BTreeMap::new(),
         tests: BTreeMap::from([
             (test_id("passes"), evidence(TestCoverage::Complete(hits))),
             (test_id("loses"), evidence(lost)),
@@ -359,7 +360,7 @@ fn a_missing_and_a_usable_baseline_are_successful_answers() {
             "baseline": file,
             "state": "usable",
             "identity": identity,
-            "format": 2,
+            "format": 3,
             "path_base": "",
             "current_revision": head.as_str(),
             "refresh": { "at": 1_700_000_000, "commit": commit },

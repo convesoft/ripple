@@ -78,6 +78,7 @@ struct World {
     changes: BTreeMap<SourcePath, InputChange>,
     context_files: BTreeSet<SourcePath>,
     explained: BTreeSet<SourcePath>,
+    relinked: BTreeSet<SourcePath>,
     packages: LocalPackages,
     eligible: BTreeSet<TestId>,
     rules: Vec<RuleMatch>,
@@ -149,12 +150,14 @@ impl World {
                 inputs: before.inputs,
                 scripts: BuildScripts::default(),
                 compiled: BTreeMap::new(),
+                links: BTreeMap::new(),
                 tests,
             },
             after,
             changes,
             context_files: BTreeSet::new(),
             explained: BTreeSet::new(),
+            relinked: BTreeSet::new(),
             packages: LocalPackages(BTreeMap::from([
                 package("core", &[]),
                 package("app", &["crates/core"]),
@@ -175,6 +178,7 @@ impl World {
             changes: &self.changes,
             context_files: &self.context_files,
             explained: &self.explained,
+            relinked: &self.relinked,
             packages: &self.packages,
         }
     }
@@ -908,6 +912,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
         inputs: before.inputs.clone(),
         scripts: BuildScripts::default(),
         compiled: BTreeMap::new(),
+        links: BTreeMap::new(),
         tests: tests.map(|test| (test.clone(), evidence.clone())).collect(),
     };
 
@@ -926,6 +931,7 @@ fn cargo_and_nextest_supply_the_packages_the_context_files_and_the_rules() {
             changes: &changes,
             context_files: &current.files,
             explained: &configuration.explained(changes.keys()),
+            relinked: &BTreeSet::new(),
             packages: &current.packages,
         };
         let list = || {

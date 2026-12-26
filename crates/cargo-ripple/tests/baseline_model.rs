@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
-    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Mismatch, Refresh,
+    Baseline, BuildScripts, Context, Gap, Gaps, Hits, Identity, InputName, Link, Mismatch, Refresh,
     Revision, TestCoverage, TestEvidence, Value,
 };
 use cargo_ripple::build::ArtifactId;
@@ -84,6 +84,7 @@ fn baseline(root: &str) -> Baseline {
         inputs: snapshot.inputs,
         scripts: BuildScripts::default(),
         compiled: BTreeMap::new(),
+        links: BTreeMap::new(),
         tests: BTreeMap::from([(test_id("reads"), evidence)]),
     }
 }
@@ -133,6 +134,17 @@ fn each_kind_of_evidence_changes_the_identity() {
     let compiled = |package: &str| BTreeMap::from([(path("src/io.in"), [package.into()].into())]);
     change("compiled file", &|b| b.compiled = compiled("one"));
     change("compiling package", &|b| b.compiled = compiled("two"));
+    let links = |target: &str, leads_to_rust| {
+        let target = target.into();
+        let link = Link {
+            target,
+            leads_to_rust,
+        };
+        BTreeMap::from([(path("src/io.in"), link)])
+    };
+    change("link", &|b| b.links = links("one", false));
+    change("target of a link", &|b| b.links = links("two", false));
+    change("link to Rust", &|b| b.links = links("two", true));
     change("comparison revision", &|b| {
         b.refresh.revision = Some(revision('b'));
     });

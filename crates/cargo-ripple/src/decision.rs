@@ -10,6 +10,7 @@ use crate::baseline::store::{BaselineFiles, StoreError, load};
 use crate::baseline::{Baseline, Context, Identity};
 use crate::config::{Configuration, RuleError, RuleMatch};
 use crate::items::SourcePath;
+use crate::items::changes::SourceChanges;
 use crate::items::workspace::{Input, InputChange, Outputs, PathBaseMismatch, WorkspaceSnapshot};
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::selection::{self, Comparison, Listing, PathEffect, Reasons, Unlisted, select};
@@ -159,6 +160,7 @@ pub(crate) struct Compared {
     now: WorkspaceSnapshot,
     changes: BTreeMap<SourcePath, InputChange>,
     explained: BTreeSet<SourcePath>,
+    relinked: BTreeSet<SourcePath>,
 }
 
 impl Compared {
@@ -204,12 +206,21 @@ impl Compared {
                 changes.entry(path.clone()).or_insert(change);
             }
         }
+        // @mara implements ADR-CHANGE-EFFECTS
+        let relinked: BTreeSet<_> = baseline.relinked(&now.root).cloned().collect();
+        for link in &relinked {
+            // Both targets can have the same content.
+            let is_rust = matches!(baseline.inputs.get(link), Some(Input::Rust(_)));
+            let same = InputChange::Modified(is_rust.then(SourceChanges::default));
+            changes.entry(link.clone()).or_insert(same);
+        }
         let explained = fit.workspace.configuration.explained(changes.keys());
         Ok(Ok(Self {
             fit,
             now,
             changes,
             explained,
+            relinked,
         }))
     }
 
@@ -236,6 +247,7 @@ impl Compared {
             changes: &self.changes,
             context_files: &self.fit.inputs.files,
             explained: &self.explained,
+            relinked: &self.relinked,
             packages: &self.fit.inputs.packages,
         };
         let list = || {

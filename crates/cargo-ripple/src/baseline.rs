@@ -11,6 +11,7 @@ mod settings;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use context::{Context, InputName, Mismatch, UnknownInput, Value};
@@ -28,7 +29,7 @@ use crate::nextest::TestId;
 use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 // @mara implements ADR-BASELINE-VALUE
 #[derive(Clone, Debug)]
@@ -48,7 +49,33 @@ pub struct Baseline {
     ///
     /// [`LocalPackages`]: crate::config::LocalPackages
     pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,
+    /// Each link in [`Self::compiled`]. The input at such a path holds the content of the file,
+    /// which also differs after an edit to that file.
+    pub links: BTreeMap<SourcePath, Link>,
     pub tests: BTreeMap<TestId, TestEvidence>,
+}
+
+/// A symbolic link on the way to a compiled file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Link {
+    /// As [`link_target`] returns it.
+    pub target: PathBuf,
+    /// Whether the compiler read Rust through the link: a file with the extension `rs`, or one in
+    /// which a test has hits.
+    pub leads_to_rust: bool,
+}
+
+/// The text of the link at `path` below the canonical `root`. An absolute path below `root` is given
+/// as the relative one that leads to the same place, so it does not depend on the checkout. `None`
+/// if there is no link.
+// @mara implements ADR-EVIDENCE-IDENTITY
+pub(crate) fn link_target(root: &Path, path: &SourcePath) -> Option<PathBuf> {
+    let link = root.join(path.as_path());
+    let target = fs::read_link(&link).ok()?;
+    Some(match target.strip_prefix(root) {
+        Ok(below) => current::relative(link.parent()?, root).join(below),
+        Err(_) => target,
+    })
 }
 
 /// The last successful refresh.
@@ -162,6 +189,13 @@ pub struct Hits {
     pub files: BTreeSet<SourcePath>,
 }
 
+impl Hits {
+    /// Every file with a hit.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &SourcePath> {
+        self.items.keys().map(|id| &id.source).chain(&self.files)
+    }
+}
+
 impl Gap {
     /// The stable code in the database and the reports.
     pub(crate) fn code(self) -> &'static str {
@@ -176,6 +210,15 @@ impl Gap {
 }
 
 impl Baseline {
+    /// The links that lead elsewhere now, or that are gone, below the canonical `root`.
+    // @mara implements ADR-CHANGE-EFFECTS
+    pub(crate) fn relinked(&self, root: &Path) -> impl Iterator<Item = &SourcePath> {
+        let links = self.links.iter();
+        let changed = links
+            .filter(move |(path, link)| link_target(root, path).as_ref() != Some(&link.target));
+        changed.map(|(path, _)| path)
+    }
+
     /// The same evidence gives the same identity on every machine.
     // @mara implements ADR-EVIDENCE-IDENTITY
     pub fn identity(&self) -> Identity {

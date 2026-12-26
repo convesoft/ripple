@@ -288,12 +288,8 @@ fn a_link_to_an_included_file_selects_the_packages_that_compile_through_it() {
     // The compiler names `linked` alone.
     project.link("middle", "alpha/linked");
     project.link("sets/v1", "alpha/middle");
-    // Cargo builds again only if a file is newer than the last build.
-    let write_second = || {
-        project.write("ws/alpha/two.in", &second);
-        project.write("ws/alpha/sets/v2/defs.in", &second);
-    };
-    write_second();
+    project.write("ws/alpha/two.in", &second);
+    project.write("ws/alpha/sets/v2/defs.in", &second);
     project.collect();
 
     let every = set(&["alpha", "calls", "reads"]);
@@ -309,7 +305,6 @@ fn a_link_to_an_included_file_selects_the_packages_that_compile_through_it() {
     }
     assert_eq!(project.selected(), set(&[]));
 
-    write_second();
     project.link("two.in", "alpha/defs.in");
     project.link("two.in", "alpha/alias.in");
     let report = project.ripple(&["collect", "--diff"]);

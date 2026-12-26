@@ -30,11 +30,13 @@ pub struct BuildOutput {
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
     /// Each file that this build compiled, and each symbolic link on the way to one, with the
-    /// canonical directories of the packages that compile it. Paths with the extension `rs` and
+    /// canonical directories of the packages that compile it. Rust files that are no link and
     /// generated files are absent. The parent directory of each path is canonical. The compiler
     /// lists the data of `include_str!` and `include_bytes!` in the same way as the source of
     /// `include!`.
     pub compiled_by: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// The compiled files behind each symbolic link in [`Self::compiled_by`].
+    pub behind: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Whether every compiler named each local source by its own path, and an edit to any of them
     /// selects the package that compiles it. Generated files are exempt from the second part.
     /// `sources` can still name a file outside the item root or one that no baseline holds. Also
@@ -123,6 +125,48 @@ impl BuildConfig {
             )));
         }
         self.output(&output.stdout)
+    }
+
+    /// Delete the outputs of every compilation that read a file through a symbolic link that can
+    /// lead elsewhere now, and all those of `packages`, which are canonical directories. Cargo
+    /// compares only the times of the files that links lead to, so it would reuse a binary if the
+    /// new file is older. It compiles again what lacks an output. Call this while the build
+    /// directory is reserved.
+    // @mara implements ADR-COLLECTION-INPUTS
+    pub(crate) fn discard_relinked(&self, packages: &BTreeSet<PathBuf>) -> io::Result<()> {
+        for file in dependency_files(&self.root)? {
+            let Some((package, _)) = unit(&file)? else {
+                continue;
+            };
+            // The wrapper writes the unit right before the compiler starts.
+            let started = file.with_extension(UNIT_EXTENSION).metadata()?;
+            let started = (started.mtime(), started.mtime_nsec());
+            let changed = |link: PathBuf| {
+                let found = link.symlink_metadata();
+                found.is_ok_and(|link| (link.ctime(), link.ctime_nsec()) >= started)
+            };
+            let record = Dependencies::parse(&std::fs::read(&file)?);
+            let inputs = record.inputs.iter();
+            let mut links =
+                inputs.flat_map(|input| follow(&self.plan.workspace_root.join(input)).0);
+            if !packages.contains(&package) && !links.any(changed) {
+                continue;
+            }
+            for output in &record.outputs {
+                // Without this record, a deletion that stops halfway would leave no trace.
+                let Some(name) = output
+                    .file_name()
+                    .filter(|name| Some(*name) != file.file_name())
+                else {
+                    continue;
+                };
+                match std::fs::remove_file(file.with_file_name(name)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     fn output(&self, messages: &[u8]) -> io::Result<BuildOutput> {
@@ -258,6 +302,7 @@ impl BuildConfig {
             record.current || unseen.iter().any(describes)
         });
         let mut compiled_by = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut behind = BTreeMap::<_, BTreeSet<_>>::new();
         for Record {
             package, inputs, ..
         } in records
@@ -280,8 +325,12 @@ impl BuildConfig {
                     continue;
                 }
                 let mut paths = follow(&named).0;
-                paths.insert(real);
-                paths.retain(|path| !is_rust(path) && !is_under(path, &output_dirs));
+                for link in &paths {
+                    let files = behind.entry(link.clone()).or_default();
+                    files.insert(real.clone());
+                }
+                paths.extend((!is_rust(&real)).then_some(real));
+                paths.retain(|path| !is_under(path, &output_dirs));
                 for path in paths {
                     let packages = compiled_by.entry(path).or_default();
                     packages.insert(package.clone());
@@ -290,6 +339,7 @@ impl BuildConfig {
         }
         output.sources = sources;
         output.compiled_by = compiled_by;
+        output.behind = behind;
         output.traceable = traceable;
         Ok(())
     }
@@ -324,7 +374,7 @@ impl ScriptInputs {
 }
 
 /// Whether Ripple parses the file.
-fn is_rust(source: &Path) -> bool {
+pub(crate) fn is_rust(source: &Path) -> bool {
     source.extension() == Some(OsStr::new("rs"))
 }
 

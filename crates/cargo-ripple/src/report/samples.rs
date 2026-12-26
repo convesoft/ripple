@@ -192,6 +192,7 @@ fn changes() -> Vec<Change> {
             covering: BTreeSet::from([&test]),
             programs: programs.iter().collect(),
             only_scripts: false,
+            relinked: false,
         };
         Change::of((&&path, &(kind, effect)))
     };
