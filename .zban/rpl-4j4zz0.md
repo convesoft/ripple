@@ -95,12 +95,19 @@ nx-rust:
 
 Packages: an executable built on this machine needs glibc 2.39, and Mara's runners have 2.35 (Ubuntu 22.04). The Debian 12 build for ARM64 needs 2.34. rpl-j87jm5 chooses the version.
 
-## Handoff (2026-12-25T22:21:38Z)
+## Handoff (2026-12-26T10:51:58Z)
 
-- Measured on 82e5380, on branch `test/mara-repeat`. See the section "after #38, #39 and #41".
-- Next: rpl-09yf6x. It needs a decision of the maintainer and blocks the rollout in Mara. Afterwards repeat an edit with a rebuilt addon.
-- Open, box 1: Mara's nightly collection and pull request flow on a real ARM64 machine, and a collection under Mara's default profile.
-- Rejected: leaving the addon out of `runtime`, since the host tests then fail in a collection. Building the addon again does not restore the baseline, since two builds of one commit differ.
+- Paused by the maintainer on 2026-12-26. Lead branch `feat/run-diff-collection` at d3a22b8, equal to `origin/main`, tree clean before this note. CI on `main` passed at d3a22b8.
+- Goal: Ripple replaces cargo-affected in Mara and nx-rust. `run` executes exactly what `select` names, and `collect --diff` refreshes only the affected coverage.
+- Merged since the first evidence: PR 38 (JUnit settings leave the context), 39 (thread_local gaps), 41 (links for declared runtime files), 43 and 44 (key `built`), 45 (included files without `.rs`), 46 (build script inputs), 47 (relinked Rust files, format version 3), 42 and 48 (evidence). PR 40 (`--build-dir`) was closed as superseded by 41.
+- Open: PR 49 (`rpl-snqvxm`, critical), head 4fa1b9d, CI not confirmed, not reviewed, not merged, auto-merge off. Contract decided by the maintainer: for a file a crate compiled in, a rule that names tests adds to the compiling packages; only `none()` on every matching rule silences it; reports gain `silenced`.
+- First action on resume: start a fresh read-only review of PR 49 (Codex `gpt-6.3-astra`, high, `thermo-nuclear-review`). The earlier review was cancelled for the pause and returned nothing. Ask it to test two worker choices: a compiled file outside every package with a naming rule selects the compiling packages plus the named tests, not the full suite (PR 45's review made the full suite the answer without hits); and a build script that names a compiled file loses its package when a naming rule matches (PR 46 lets a rule decide for script-named files).
+- Then: fix findings, merge PR 49, repeat the four Mara edits of `rpl-snqvxm` on a disposable copy of Mara at 10968159 with the recorded configuration. Mara must narrow its `*.md` rule with `none()`, which silences `crates/docs-checks/tests/fixtures/items.md`.
+- Lead rulings to keep: deliberate disguise of user code as the standard library is a documented limit; `rpl-0y4z4e` is normal priority and does not block the release; links below or into an output directory are a documented limit (`rpl-zrnrcv`); `run` after a relink behaves like plain Cargo.
+- Maintainer decisions to keep: Ripple links declared files itself, no `--build-dir`; `built` files are linked and not compared; rules add for compiled files; report and database formats keep changing in place before the first release (database now version 3, reports version 1).
+- Not proven: nx-rust inside Nx, real ARM64, Mara's default profile and CI workflows, collection cost on an idle machine.
+- The maintainer's own work: `rpl-j87jm5` (glibc floor 2.39 against 2.35 on Mara's runners, licences, publishing).
+- No PR is watched and no schedule exists. Do not run anything inside the Mara or nx-rust checkouts.
 
 ## Evidence of 2026-12-25, after #38, #39 and #41
 
