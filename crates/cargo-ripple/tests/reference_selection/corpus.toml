@@ -152,7 +152,6 @@ known-miss = { issue = "rpl-1zfnmr", tests = ["parsed reads"] }
 name = "variable that a build script names"
 workspace = "compile"
 environment = { REFERENCE_KEY = "2" }
-known-miss = { issue = "rpl-5pmrm6", tests = ["configured reads"] }
 
 [[edit]]
 name = "build script"

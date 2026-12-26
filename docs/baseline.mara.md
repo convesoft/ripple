@@ -43,7 +43,7 @@ Resolve stored paths, path rules, and changed paths against the same reported ro
 | Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
-Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
+Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, the variables that local build scripts name for Cargo, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
 
 For example, Mara declares `TMPDIR` and the Soufflé executable as inputs. A change to the number of test threads or retries alone preserves compatibility unless the caller declares it as an input.
 
@@ -224,11 +224,11 @@ A writer names the identity it started from, or states that there was no baselin
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
 
-The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own. So does a file declared under `built`, with the text value `declared`, because Ripple does not compare the file itself.
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own. So does a file declared under `built`, with the text value `declared`, because Ripple does not compare the file itself. A variable that a build script of a local package names with `rerun-if-env-changed` has the name `build-env:<name>`, apart from a declared `env:<name>`.
 
 Store a value as text only if Ripple knows the option or setting by name and knows that it holds no secret. These are the tool versions, host, target, packages, features, and the names of the Cargo and nextest profiles. So are the compiler, wrapper, and linker settings, which name one program each, and the known sources of compiler flags, which must hold no secret. Everything else is a digest:
 
-- The content of a file, and every declared environment value.
+- The content of a file, and the value of every variable that is declared or that a build script names.
 - The value of an option that Ripple does not know, with the word after it, and every `--config` argument.
 - The command of a runner, every setting of a Cargo profile, and every other Cargo setting or variable.
 
@@ -242,9 +242,19 @@ The context covers the build request, the tool versions, the configuration of Ca
 
 - For a wrapper, linker, or runner, record which program the setting names and the directory a relative path starts from, but not the content. A compiler wrapper at an absolute path outside the reported root counts by its file name alone. A compiler cache has another place on each machine, and its full path would keep a copied baseline from being reused. Two programs of one name outside the root therefore look equal. A path that reaches the root through a link is inside it. A wrapper that a `--config` argument sets counts as given, like every such argument. The same holds for a script of nextest. Inside the reported root, a change to the program is a change to the workspace, which [REQ-INPUT-RULES](selection.mara.md#01MAN06ZC0V1V70D1DP820SEM9) and [REQ-UNCERTAIN-CHANGES](selection.mara.md#01MAN06ZC8GHAHRNZH1DWM83SG) handle. Outside the root, the user declares the program under `runtime`.
 - The configuration of a nextest setup script is an input. A value that the script computes when it runs is not.
-- The user declares any other variable that a test or a build script reads under `environment`.
+- The user declares any other variable that a test or a build script reads under `environment`. This includes one that a build script reads without naming it, and one that only the script of a registry or Git dependency names.
 
 Only `cargo -Zunstable-options config get` shows the merged configuration, and Cargo can change that command. If it fails or its answer is not a table, the inputs are unknown. `status` then reports an `error`, never `usable`.
+
+Only a build shows which variables the build scripts name. A collection takes the names from the output that Cargo keeps of each script, also of one that did not run again. Every other command compares the variables that the baseline names. A changed value makes the baseline incompatible instead of selecting the package of the script. No path changed, and the script can then read a file that the baseline does not know.
+
+Such a value is the one that Cargo compares to decide whether the script runs again:
+
+- An entry of Cargo's `[env]` table with `force` wins over the variable of the process, and that wins over any other entry. If another source gives the same value, nothing changed.
+- What Cargo sets for the script alone does not count, such as `TARGET`. Neither does what Ripple changes for its own build, such as `LLVM_PROFILE_FILE`.
+- An unset variable has the text value `unset`, so it differs from an empty one.
+- Cargo takes a value that is not UTF-8 for an unset variable. Ripple tells the two apart, because the script can.
+- Cargo and rustup set some variables for a subcommand, such as `CARGO` and `RUSTUP_TOOLCHAIN`. If a script names one, `cargo ripple` and a direct start of `cargo-ripple` can see two values. The baseline then does not fit, which only costs time.
 
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 

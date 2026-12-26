@@ -181,10 +181,13 @@ fn start() {
 #[test] fn writes() { start(); assert!(app::write() > 0); }
 `;
 
-/** With `BLOCK_BUILD`, the build waits long enough for the caller to cancel it. */
+/**
+ * With `BLOCK_BUILD`, the build waits long enough for the caller to cancel it. The script does not
+ * name the variable for Cargo, or the baseline would not fit and Ripple would not build. Cargo runs
+ * the script again after an edit in its package.
+ */
 const BUILD_SCRIPT = `\
 fn main() {
-    println!("cargo::rerun-if-env-changed=BLOCK_BUILD");
     if let Some(file) = std::env::var_os("BLOCK_BUILD") {
         std::fs::write(file, std::process::id().to_string()).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(60));

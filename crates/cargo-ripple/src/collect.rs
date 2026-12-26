@@ -465,7 +465,10 @@ fn replace(
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
         snapshot.map_err(Stop::Checkout)
     };
-    let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);
+    let current = |script_variables: &BTreeSet<String>| {
+        let context = Context::current(nextest, workspace, &base.root, script_variables);
+        context.map_err(Stop::Context)
+    };
     // Call this once the inputs are read. An edit since the first look would otherwise count as
     // part of the commit.
     let require_unmoved = || {
@@ -515,7 +518,7 @@ fn replace(
     // The context holds the package, target, and feature options, and the manifests and the lockfile
     // that give them their meaning. Only an equal one proves that this request builds the same.
     let mut same_build = false;
-    let (snapshot, context) = match basis.map(|basis| (basis, compare(basis))) {
+    let (snapshot, mut context) = match basis.map(|basis| (basis, compare(basis))) {
         Some((basis, compared)) => match compared? {
             Ok(compared) => {
                 same_build = true;
@@ -542,7 +545,7 @@ fn replace(
         None => {
             let snapshot = capture(None)?;
             require_unmoved()?;
-            (snapshot, current()?)
+            (snapshot, current(&BTreeSet::new())?)
         }
     };
     let suite = match suite {
@@ -597,7 +600,11 @@ fn replace(
 
     // The hits describe the files that the build and the tests read.
     // @mara implements ADR-COLLECTION-INPUTS
-    let (after, now) = (capture(Some(&snapshot))?, current()?);
+    let (after, now) = (
+        capture(Some(&snapshot))?,
+        current(&output.script_variables)?,
+    );
+    context.take_script_variables(&now);
     let differences = context.differences(&now);
     let paths = match snapshot.changes_to(&after) {
         Ok(changes) => changes.keys().map(|path| path.as_path().into()).collect(),

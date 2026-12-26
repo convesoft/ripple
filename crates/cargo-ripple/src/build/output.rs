@@ -44,6 +44,8 @@ pub struct BuildOutput {
     pub traceable: bool,
     /// What the build scripts of the local packages read, by the canonical directory of the package.
     pub scripts: BTreeMap<PathBuf, ScriptInputs>,
+    /// The environment variables that these scripts name with `rerun-if-env-changed`.
+    pub script_variables: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -208,7 +210,8 @@ impl BuildConfig {
             let package = self.package(&run.package_id)?;
             if package.local {
                 let script = output.scripts.entry(package.dir.canonicalize()?);
-                script.or_default().add(&run.out_dir, &package.dir)?;
+                let variables = script.or_default().add(&run.out_dir, &package.dir)?;
+                output.script_variables.extend(variables);
             }
         }
         self.add_sources(&local, &mut output)?;
@@ -346,10 +349,11 @@ impl BuildConfig {
 }
 
 impl ScriptInputs {
-    /// Add what one run named. Cargo keeps the standard output of the script beside `out_dir`, in a
-    /// place that depends on its version.
+    /// Add the paths that one run named, and return the environment variables. Cargo keeps the
+    /// standard output of the script beside `out_dir`, in a place that depends on its version.
     // @mara implements ADR-CHANGE-EFFECTS
-    fn add(&mut self, out_dir: &Path, package: &Path) -> io::Result<()> {
+    // @mara implements ADR-CONTEXT-INPUTS
+    fn add(&mut self, out_dir: &Path, package: &Path) -> io::Result<BTreeSet<String>> {
         let places = ["run/stdout", "output"].map(|name| out_dir.with_file_name(name));
         let file = places.iter().find(|file| file.exists()).ok_or_else(|| {
             io::Error::other(format!(
@@ -361,15 +365,27 @@ impl ScriptInputs {
         // Cargo skips a line that is not UTF-8.
         let lines = printed.split(|byte| *byte == b'\n');
         let lines = lines.filter_map(|line| std::str::from_utf8(line).ok());
-        let mut named = lines.filter_map(|line| {
+        let directives = lines.filter_map(|line| {
             let line = line.trim().strip_prefix("cargo:")?;
-            let (key, path) = line.strip_prefix(':').unwrap_or(line).split_once('=')?;
-            (key == "rerun-if-changed").then(|| package.join(path))
+            line.strip_prefix(':').unwrap_or(line).split_once('=')
         });
-        let first = named.next();
-        self.names_nothing |= first.is_none();
-        self.named.extend(first.into_iter().chain(named));
-        Ok(())
+        let mut names_nothing = true;
+        let mut variables = BTreeSet::new();
+        for (key, value) in directives {
+            match key {
+                "rerun-if-changed" => {
+                    names_nothing = false;
+                    self.named.insert(package.join(value));
+                }
+                // No variable has an empty name.
+                "rerun-if-env-changed" if !value.is_empty() => {
+                    variables.insert(value.to_owned());
+                }
+                _ => {}
+            }
+        }
+        self.names_nothing |= names_nothing;
+        Ok(variables)
     }
 }
 
@@ -538,19 +554,23 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, printed).unwrap();
             let mut script = ScriptInputs::default();
-            script.add(&out_dir, Path::new("/ws/app")).unwrap();
+            let variables = script.add(&out_dir, Path::new("/ws/app")).unwrap();
             std::fs::remove_file(file).unwrap();
-            script
+            (script, variables)
         };
         let printed = b"  cargo:rerun-if-changed=a b.txt \n\xff\ncargo::rerun-if-changed=/x=y\n\
-                        rerun-if-changed=no\ncargo:rerun-if-changed-too=no\n";
+                        rerun-if-changed=no\ncargo:rerun-if-changed-too=no\n\
+                        cargo:rerun-if-env-changed=A \ncargo::rerun-if-env-changed=B\n\
+                        cargo::rerun-if-env-changed=\nrerun-if-env-changed=no\n";
         for place in ["output", "run/stdout"] {
-            let script = read(place, printed);
+            let (script, variables) = read(place, printed);
             let named = ["/ws/app/a b.txt", "/x=y"].map(PathBuf::from);
             assert_eq!(script.named, named.into());
             assert!(!script.names_nothing);
+            assert_eq!(variables, ["A", "B"].map(String::from).into());
         }
-        assert!(read("output", b"cargo::rerun-if-env-changed=KEY\n").names_nothing);
+        let (script, _) = read("output", b"cargo::rerun-if-env-changed=KEY\n");
+        assert!(script.names_nothing);
 
         let missing = ScriptInputs::default().add(&out_dir, Path::new("/ws/app"));
         assert!(missing.is_err());
