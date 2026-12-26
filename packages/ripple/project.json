@@ -18,11 +18,11 @@
       "dependsOn": ["build"],
       "inputs": [
         "default",
-        { "externalDependencies": ["typescript", "@types/node"] }
+        { "externalDependencies": ["typescript", "@types/node", "vitest"] }
       ]
     },
     "test": {
-      "command": "mkdir -p target/node-test && node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=target/node-test/ripple.xml 'packages/ripple/tests/**/*.test.ts'",
+      "command": "rm -f target/node-test/ripple.json && vitest run --config packages/ripple/vitest.config.ts --includeTaskLocation --reporter=default --reporter=json --outputFile.json=target/node-test/ripple.json",
       "cache": false,
       "parallelism": false,
       "dependsOn": ["build", { "projects": ["cargo-ripple"], "target": "build" }]

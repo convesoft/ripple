@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { after, before, test } from "node:test";
+import { afterAll, beforeAll, test } from "vitest";
 
 import type { ProcessError, Result } from "../src/index.ts";
 import {
@@ -50,13 +50,13 @@ let installed: Consumer;
 /** Prints `$OUT` and exits with `$STATUS`. */
 let printer: Ripple;
 
-before(() => {
+beforeAll(() => {
   scratch = scratchDirectory();
   installed = installPacked(scratch, "api");
   printer = script('cat "$OUT"; exit "$STATUS"');
 });
 
-after(() => remove(scratch));
+afterAll(() => remove(scratch));
 
 function script(text: string): Ripple {
   return installed.withScript(mkdtempSync(path.join(scratch, "script-")), text).load();
