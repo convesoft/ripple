@@ -21,13 +21,14 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 | Name | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
 | `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
-| `test` | `pnpm run test`. The Node tests also need Git, npm, `strip`, and `tar`. | 90 s with a warm build, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
+| `test` | `pnpm run test`. Vitest runs the Node tests, which also need Git, npm, `strip`, and `tar`. | 90 s with a warm build, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and JSON from Vitest at `target/node-test/ripple.json` |
 | `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 3 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
 
 ## Verification
 
-- Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the JUnit report to confirm which cases ran.
+- Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the test reports to confirm which cases ran.
+- To see the results in Mara, convert both reports of a full `pnpm run test` with `pnpm mara results read` and join the two lists. [Test results](node_modules/@convesoft/mara/docs/results.mara.md) gives the options. With `--input candidate=<sha> --input test_case=@<file> --complete test_case`, run the views `test-execution` and `test-results`, the query `unmatched-cases`, and the gate `tests-passed --id <ID>`.
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
