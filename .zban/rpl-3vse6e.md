@@ -7,7 +7,7 @@ discovered_from: rpl-snqvxm
 created_at: 2026-12-26T12:51:01Z
 ---
 
-A file that a crate reads with `include_str!` or `include_bytes!` selects every test of every package that compiles it. That is safe and coarse.
+A file without the extension rs that a crate reads with `include_str!` or `include_bytes!` selects every test of every package that compiles it, unless a `none()` rule silences the file. That is safe and coarse. A Rust file read this way is another case and can omit tests (rpl-xa88h9).
 
 Measured on a copy of Mara at 10968159 with Ripple d9bb3fd: an edit to `catalog.toml`, `guide.md` or `reporters.toml` selects 782 of 1,007 tests. A full run fails 10, 2 and 17 of them. Before the fix of rpl-snqvxm a path rule cut these to 24 and omitted the failing ones, so the rule was no valid shortcut.
 
