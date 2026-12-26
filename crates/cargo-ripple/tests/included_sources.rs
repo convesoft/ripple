@@ -943,3 +943,94 @@ fn a_function_that_a_procedural_macro_of_another_package_compiles_selects_its_us
     assert!(selected.contains("user"), "{selected:?}");
     assert!(!selected.contains("other"), "{selected:?}");
 }
+
+/// Git tracks files and a link in the target directory. `read` compiles them beside a file that its
+/// build script generates there.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_tracked_file_in_the_target_directory_selects_every_package_that_compiles_it() {
+    let project = Project::new();
+    let workspace = "[workspace]\nmembers = [\"hold\", \"read\", \"other\"]\nresolver = \"3\"\n";
+    project.write("ws/Cargo.toml", workspace);
+    let config = "[build]\ntarget-dir = \"hold/target\"\n";
+    project.write("ws/.cargo/config.toml", config);
+    let read = "mod included { include!(\"../../hold/target/manual.rs\"); }\n\
+                #[path = \"../../hold/target/pathed.rs\"]\nmod pathed;\n\
+                mod fragment { include!(\"../../alias/defs.in\"); }\n\
+                mod linked { include!(\"../../hold/target/link.in\"); }\n\
+                mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")); }\n\
+                #[test] fn included() { assert_eq!(included::X, 1); }\n\
+                #[test] fn pathed() { assert_eq!(pathed::X, 1); }\n\
+                #[test] fn fragment() { assert_eq!(fragment::N, 1); }\n\
+                #[test] fn linked() { assert_eq!(linked::N, 1); }\n\
+                #[test] fn calls() { assert_eq!(fragment::one() + pathed::one(), 2); }\n\
+                #[test] fn generated() { assert_eq!(generated::G, 1); }\n";
+    for (package, library) in [
+        ("hold", "#[test] fn hold() {}\n"),
+        ("read", read),
+        ("other", "#[test] fn other() {}\n"),
+    ] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest(package, ""));
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    let script = "fn main() {\n\
+                      println!(\"cargo:rerun-if-changed=build.rs\");\n\
+                      let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+                      std::fs::write(out + \"/made.rs\", \"pub const G: u8 = 1;\").unwrap();\n\
+                  }\n";
+    project.write("ws/read/build.rs", script);
+    project.write("ws/hold/target/manual.rs", "pub const X: u8 = 1;\n");
+    let pathed = "pub const X: u8 = 1;\npub fn one() -> u8 { 1 }\n";
+    project.write("ws/hold/target/pathed.rs", pathed);
+    project.write("ws/hold/target/defs.in", DEFS);
+    project.write("ws/hold/one.in", DEFS);
+    project.write("ws/hold/two.in", DEFS);
+    project.link("../one.in", "hold/target/link.in");
+    project.link("hold/target", "alias");
+    project.commit();
+    let tracked = ["manual.rs", "pathed.rs", "defs.in", "link.in"];
+    let tracked = tracked.map(|name| format!("hold/target/{name}"));
+    let mut add = vec!["add", "--force"];
+    add.extend(tracked.iter().map(String::as_str));
+    git(&project.base.join("ws"), &add);
+    project.collect();
+    assert_eq!(project.selected(), set(&[]));
+
+    let of_read = [
+        "calls",
+        "fragment",
+        "generated",
+        "included",
+        "linked",
+        "pathed",
+    ];
+    let every = set(&[&of_read[..], &["hold"]].concat());
+    for (path, before, after, failing) in [
+        (
+            "hold/target/manual.rs",
+            "X: u8 = 1",
+            "X: u8 = 2",
+            "included",
+        ),
+        ("hold/target/pathed.rs", "X: u8 = 1", "X: u8 = 2", "pathed"),
+        ("hold/target/defs.in", "N: u8 = 1", "N: u8 = 2", "fragment"),
+        ("hold/one.in", "N: u8 = 1", "N: u8 = 2", "linked"),
+    ] {
+        project.edit(path, before, after);
+        assert_eq!(project.failing(), [failing.to_owned()].into(), "{path}");
+        assert_eq!(project.selected(), every, "{path}");
+        project.edit(path, after, before);
+    }
+    let selected = project.selected_after("hold/target/pathed.rs", "{ 1 }", "{ 2 }");
+    assert_eq!(selected, set(&["calls"]));
+    project.link("../two.in", "hold/target/link.in");
+    assert_eq!(project.selected(), every);
+
+    // A refresh keeps the record, and what the script generated never becomes an input.
+    project.ripple(&["collect", "--diff"]);
+    assert_eq!(project.selected(), set(&[]));
+    let path = "hold/target/manual.rs";
+    let selected = project.selected_after(path, "X: u8 = 1", "X: u8 = 2");
+    assert_eq!(selected, every);
+}
