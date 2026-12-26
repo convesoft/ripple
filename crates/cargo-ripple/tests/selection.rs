@@ -1184,6 +1184,24 @@ fn cargo_names_the_libraries_that_run_at_compile_time() {
 
 // @mara verifies ADR-CHANGE-EFFECTS
 #[test]
+fn a_build_dependency_counts_only_for_a_package_with_a_build_script() {
+    let patch = "[patch.crates-io]\nfound = { path = \"vendor/found\" }\n";
+    let (_project, current) = current_inputs(&format!("{MEMBERS}{patch}"), |project| {
+        let library = "a = { path = \"../a\" }";
+        let both = format!("[dependencies]\n{library}\n[build-dependencies]\n{library}\n");
+        let without = manifest("b", &both).replace("edition", "build = false\nedition");
+        project.write("ws/b/Cargo.toml", &without);
+        // Its build script reaches `a` through `b`.
+        let through = "[build-dependencies]\nb = { path = \"../../b\" }\n";
+        project.write("ws/vendor/found/Cargo.toml", &manifest("found", through));
+        project.write("ws/vendor/found/src/lib.rs", "");
+        project.write("ws/vendor/found/build.rs", "fn main() {}\n");
+    });
+    assert_eq!(callers(&current, "a"), "vendor/found");
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
 fn cargo_names_the_code_that_runs_at_compile_time() {
     let (_project, current) = current_inputs(MEMBERS, |project| {
         let library = manifest("a", "[lib]\nproc-macro = true\npath = \"macros.rs\"");

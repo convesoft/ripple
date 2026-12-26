@@ -20,7 +20,7 @@ pub struct LocalPackage {
     pub dependencies: BTreeSet<PathBuf>,
     /// Those of `dependencies` that it names as normal dependencies.
     pub normal: BTreeSet<PathBuf>,
-    /// Those of `dependencies` that it names as build dependencies.
+    /// Those of `dependencies` that it names as build dependencies, if it has a build script.
     pub build: BTreeSet<PathBuf>,
     /// Whether Cargo uses it in place of another package, through `paths`, `[patch]`, or
     /// `[replace]`.

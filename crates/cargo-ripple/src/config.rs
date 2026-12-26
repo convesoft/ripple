@@ -54,7 +54,7 @@ struct Member {
     dependencies: BTreeSet<PathBuf>,
     /// Those that are normal dependencies.
     normal: BTreeSet<PathBuf>,
-    /// Those that are build dependencies.
+    /// Those that are build dependencies. Empty without a build script, which alone can call them.
     build: BTreeSet<PathBuf>,
     proc_macro: bool,
     /// The source files of its build scripts and procedural macros.
@@ -266,11 +266,16 @@ impl Metadata {
                 .targets
                 .iter()
                 .filter(|target| is(target, "custom-build") || is(target, "proc-macro"));
+            let has_script = package
+                .targets
+                .iter()
+                .any(|target| is(target, "custom-build"));
+            let build = paths(|found| found.kind.as_deref() == Some("build"));
             let member = Member {
                 name: PackageName(package.name.clone()),
                 dependencies: paths(|_| true).collect(),
                 normal: paths(|found| found.kind.is_none()).collect(),
-                build: paths(|found| found.kind.as_deref() == Some("build")).collect(),
+                build: build.filter(|_| has_script).collect(),
                 proc_macro: package
                     .targets
                     .iter()

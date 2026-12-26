@@ -218,7 +218,7 @@ A build script and a procedural macro run during compilation and leave no hit. S
 
 Both can also call functions of a local library. A Rust file of a local package counts as such code if a build dependency of a local package, or a package with a `proc-macro` target, reaches the package of the file through normal dependencies. Any change to it that is not `harmless` has the effect `packages`, with the cause `compile-time`, for the package with the build dependency or the procedural macro, and for its dependents. Every other test that uses the library still needs a hit in what changed, unless the change has another cause. Four points follow:
 
-- `cargo metadata` names the kind of each dependency. Ripple counts optional dependencies and those of other targets without asking whether the build uses them. Development dependencies do not count, because only tests use them.
+- `cargo metadata` names the kind of each dependency. Ripple counts optional dependencies and those of other targets without asking whether the build uses them. Development dependencies do not count, because only tests use them. A build dependency counts only if its package has a build script, because nothing else can call it.
 - A package that enters through `paths`, `[patch]`, or `[replace]` always counts, since a remote build script or procedural macro can call it. An edit to a function in it, or in a library that it uses, selects every local package.
 - Ripple judges by package. A file that only the tests of such a library compile counts too.
 - No rule silences these files, not even one with the filterset `none()`.
