@@ -353,18 +353,23 @@ fn readers<'a>(
     change: &InputChange,
 ) -> BTreeSet<&'a Path> {
     let nearest = comparison.packages.directory_of(path);
+    let explained = comparison.explained.contains(path);
+    let code_differs = !change.rust().is_some_and(SourceChanges::is_empty);
+    let file = path.as_path();
     let reads = |directory: &Path, script: &ScriptInputs| {
-        if script.modules.contains(path.as_path()) {
-            return !change.rust().is_some_and(SourceChanges::is_empty);
+        let (root, module) = (script.roots.contains(file), script.modules.contains(file));
+        if explained {
+            // A rule accounts for data, never for code.
+            return (root || module) && code_differs && file.extension() == Some("rs".as_ref());
         }
         let mut named = script.named.iter();
-        named.any(|named| path.as_path().starts_with(named))
+        root && code_differs
+            // Such a file can be the text of `include_str!`.
+            || module
+            || named.any(|named| file.starts_with(named))
             // Cargo also starts such a script again after an edit to a Rust file. That would select
             // the whole package each time.
-            || script.names_nothing
-                && nearest == Some(directory)
-                && change.rust().is_none()
-                && !comparison.explained.contains(path)
+            || script.names_nothing && nearest == Some(directory) && change.rust().is_none()
     };
     let scripts = comparison.baseline.scripts.packages.iter();
     let scripts = scripts.map(|(directory, script)| (directory.as_path(), script));

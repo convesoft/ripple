@@ -96,16 +96,17 @@ fn hits() -> Hits {
     }
 }
 
-/// `digit` tells apart baselines collected at different revisions.
-fn script(named: &[&str], modules: &[&str], names_nothing: bool) -> ScriptInputs {
+fn script(named: &[&str], roots: &[&str], modules: &[&str], names_nothing: bool) -> ScriptInputs {
     let paths = |texts: &[&str]| texts.iter().map(PathBuf::from).collect();
     ScriptInputs {
         named: paths(named),
+        roots: paths(roots),
         modules: paths(modules),
         names_nothing,
     }
 }
 
+/// `digit` tells apart baselines collected at different revisions.
 fn baseline(digit: char) -> Baseline {
     let revision = |length| Revision::new(&digit.to_string().repeat(length)).unwrap();
     let rust = |name: &str, text: &str| {
@@ -162,8 +163,11 @@ fn baseline(digit: char) -> Baseline {
         ]),
         scripts: BuildScripts {
             packages: BTreeMap::from([
-                (PathBuf::new(), script(&["", "data"], &["build.rs"], false)),
-                ("../outside".into(), script(&[], &[], true)),
+                (
+                    PathBuf::new(),
+                    script(&["", "data"], &["build.rs"], &["schema.rs"], false),
+                ),
+                ("../outside".into(), script(&[], &[], &[], true)),
             ]),
             unlisted: BTreeMap::from([(path("data/local.key"), hash(8))]),
         },
@@ -295,6 +299,7 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         "UPDATE test SET coverage = 'complete' WHERE coverage = 'incomplete'",
         "UPDATE input SET path = x'2f657463'",
         "UPDATE script SET kind = 'module' WHERE path = CAST('data' AS BLOB)",
+        "UPDATE script SET kind = 'module' WHERE kind = 'root'",
         "UPDATE script SET kind = 'other' WHERE kind = 'package'",
         "DELETE FROM unlisted",
     ];

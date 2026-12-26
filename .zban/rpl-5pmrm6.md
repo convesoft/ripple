@@ -31,3 +31,18 @@ include!(concat!(env!("OUT_DIR"), "/made.rs"));
 
 - [ ] Decide whether a changed value makes the baseline incompatible or selects the package of the script.
 - [ ] Test it through the built binary.
+
+## A variable that names the file to read
+
+A review found a second form, reproduced in the same single crate. The script names both the variable and the file that it chooses, and Git ignores `*.hidden`:
+
+```rust
+println!("cargo::rerun-if-env-changed=INPUT_NAME");
+let name = std::env::var("INPUT_NAME").unwrap();
+println!("cargo::rerun-if-changed={name}");
+let value = std::fs::read_to_string(&name).unwrap();
+```
+
+`a.hidden` holds `1` and `b.hidden` holds `2`. `INPUT_NAME=a.hidden cargo ripple collect --full` stores a baseline. `INPUT_NAME=b.hidden cargo ripple select` then selects 0 tests, and `INPUT_NAME=b.hidden cargo nextest run` fails `reads`. The baseline knows only `a.hidden`, which did not change, so tracing files cannot close this gap.
+
+- [ ] Test this form too.

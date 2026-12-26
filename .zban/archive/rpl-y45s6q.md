@@ -58,6 +58,16 @@ The database format is now version 2, because it has the new tables `script` and
 
 Proof: `cargo nextest run -p cargo-ripple --test build_scripts`. All 9 tests failed on c4a3343 and pass now. `pnpm run checks` passed with 342 Rust tests and 29 Node tests.
 
+A review of 2583b51 found four more cases that left out a failing test, and one that selected too much. Each has a test in `tests/build_scripts.rs` that failed on 2583b51 and passes now:
+
+| Case | Now |
+| --- | --- |
+| A comment in a Rust file that the script reads with `include_str!` | Any change counts, except in the source file of the script itself. rustc lists text and modules alike. |
+| Records of an earlier build with other features | Only the record of the program from this build counts. |
+| A retargeted link on the way to an input | Every link on the way is an input too. |
+| A named path that appears, disappears, or becomes a directory | The baseline stores that a named directory exists. |
+| A commit, if a script names files under `.git` | A path rule decides for the files that a script names. |
+
 Implements ADR-CHANGE-EFFECTS, REQ-UNCERTAIN-CHANGES, ADR-COLLECTION-INPUTS, and ADR-BASELINE-VALUE.
 
 Ruled out:
@@ -65,6 +75,8 @@ Ruled out:
 - Running or wrapping build scripts. Cargo already keeps what they name.
 - Storing ignored files among the inputs. They would stay inputs after the script stops naming them, and a test that writes one would stop the collection.
 - Selecting the package for each Rust edit if the script names no path. Every edit in such a package would select all of it. `rpl-1zfnmr` tracks this limit.
+- Leaving out comments in a module of the script. Nothing tells a module from the text of `include_str!`.
+- Letting a rule decide for code that the script compiles. No rule does that for other Rust code.
 - Giving the new reason to every test with hits in the file. An edit to one function would then select all tests that ran code in the file.
 
 `rpl-5pmrm6` tracks variables from `rerun-if-env-changed`.

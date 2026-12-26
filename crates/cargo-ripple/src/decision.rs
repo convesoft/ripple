@@ -199,7 +199,10 @@ impl Compared {
             }
             let digest = |side: &BTreeMap<_, _>| side.get(path).cloned().map(Input::Other);
             let change = InputChange::between(digest(known).as_ref(), digest(&unlisted).as_ref());
-            changes.extend(change.map(|change| (path.clone(), change)));
+            // A directory can stand in place of a file that was an input.
+            if let Some(change) = change {
+                changes.entry(path.clone()).or_insert(change);
+            }
         }
         let explained = fit.workspace.configuration.explained(changes.keys());
         Ok(Ok(Self {

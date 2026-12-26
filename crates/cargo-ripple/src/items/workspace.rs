@@ -177,7 +177,8 @@ impl WorkspaceSnapshot {
 
     /// Digest each file at or below these paths that is no input. A path is relative to the root,
     /// and no link to a directory is followed. A file that cannot be read counts as absent, since
-    /// the build could not read it either.
+    /// the build could not read it either. If a path itself is a directory, it gets a digest that
+    /// no file has.
     // @mara implements ADR-COLLECTION-INPUTS
     pub(crate) fn unlisted<'a>(
         &self,
@@ -185,10 +186,16 @@ impl WorkspaceSnapshot {
         baseline: &BaselineFiles,
         outputs: &Outputs,
     ) -> BTreeMap<SourcePath, ItemHash> {
-        let mut files = BTreeSet::new();
+        let (mut files, mut directories) = (BTreeSet::new(), Vec::new());
         for path in paths {
-            files_below(self.root.join(path), outputs, &mut files);
+            let place = self.root.join(path);
+            if is_directory(&place) {
+                directories.extend(SourcePath::new(path));
+            }
+            files_below(place, outputs, &mut files);
         }
+        let directories = directories.into_iter();
+        let directories = directories.map(|path| (path, Input::digest(b'd', &[])));
         let files = files.into_iter().filter_map(|file| {
             let path = SourcePath::new(file.strip_prefix(&self.root).ok()?)?;
             if self.inputs.contains_key(&path) || baseline.contains(&file) {
@@ -197,7 +204,7 @@ impl WorkspaceSnapshot {
             let (kind, bytes) = Input::content(&file).ok()??;
             Some((path, Input::digest(kind, &bytes)))
         });
-        files.collect()
+        files.chain(directories).collect()
     }
 
     /// List every input that differs in `after`, except those that `after` recognized as files of
@@ -413,7 +420,7 @@ fn walk_directory(
 /// Add the file at `path`, or every file and link below it if it is a directory. As in the listings,
 /// skip caches, outputs, and what Git keeps, but only below `path`. Skip what cannot be read.
 fn files_below(path: PathBuf, outputs: &Outputs, files: &mut BTreeSet<PathBuf>) {
-    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+    if !is_directory(&path) {
         files.insert(path);
         return;
     }
@@ -423,6 +430,11 @@ fn files_below(path: PathBuf, outputs: &Outputs, files: &mut BTreeSet<PathBuf>) 
             files_below(path, outputs, files);
         }
     }
+}
+
+/// A link to a directory is none.
+fn is_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Every link at or below `path` that leads to a directory.

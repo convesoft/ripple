@@ -23,8 +23,8 @@ use crate::nextest::{TestBinaryId, TestId};
 ///
 /// - `input`: `outside` is set for Rust that parsed, `parse_error` for Rust that did not, and
 ///   neither for any other file.
-/// - `script`: a file or directory that the build scripts of a package read. `unlisted` holds such a
-///   file if it is no input.
+/// - `script`: a path that the build scripts of a package read. `unlisted` holds such a file if it is
+///   no input, and each directory that a script names.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "
 CREATE TABLE snapshot (

@@ -531,13 +531,21 @@ fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
     ];
     assert_eq!(selected(&selection), expected);
 
-    // A rule does not bound what the script names, and it does bound a script that names nothing.
+    // A rule decides for data, whether the script names it, includes it, or names nothing.
     let table = "crates/core/table.txt";
     let mut world = World::new(SOURCE, &[(table, Some("2"))]);
     world.explained = paths(&[table]);
     world.baseline.scripts.packages = [named("crates/tool", table)].into();
-    let expected = "packages tool: CompileTime";
-    assert_eq!(effect(&world.select(), table), expected);
+    assert_eq!(effect(&world.select(), table), "tests");
+    let compiling = |path: &str| {
+        let script = ScriptInputs {
+            modules: [path.into()].into(),
+            ..ScriptInputs::default()
+        };
+        (PathBuf::from("crates/tool"), script)
+    };
+    world.baseline.scripts.packages = [compiling(table)].into();
+    assert_eq!(effect(&world.select(), table), "tests");
     let script = ScriptInputs {
         names_nothing: true,
         ..ScriptInputs::default()
@@ -547,6 +555,21 @@ fn a_file_that_a_build_script_reads_selects_the_package_of_the_script() {
     world.explained.clear();
     let expected = "packages app core: CompileTime Unexplained";
     assert_eq!(effect(&world.select(), table), expected);
+
+    // A rule does not decide for code that the script compiles.
+    let commented = format!("// Why.\n{SOURCE}");
+    for (after, expected) in [
+        (
+            &SOURCE.replace("{ 1 }", "{ 3 }"),
+            "packages tool: CompileTime",
+        ),
+        (&commented, "harmless"),
+    ] {
+        let mut edited = World::edit(SOURCE, after);
+        edited.baseline.scripts.packages = [compiling(LIB)].into();
+        edited.explained = paths(&[LIB]);
+        assert_eq!(effect(&edited.select(), LIB), expected);
+    }
 
     // Nothing is known about the dependents of this package.
     world.baseline.scripts.packages = [named("vendor/other", table)].into();

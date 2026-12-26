@@ -160,7 +160,7 @@ impl BuildConfig {
     }
 
     /// Collect the inputs rustc recorded for the targets of these artifacts, including files from
-    /// `include!`. Also decide [`BuildOutput::traceable`] and add the modules of build scripts.
+    /// `include!`. Also decide [`BuildOutput::traceable`] and add what the build scripts compiled.
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
@@ -175,6 +175,9 @@ impl BuildConfig {
         let mut traceable = true;
         // The artifacts whose own compilation the wrapper saw, by index.
         let mut seen = BTreeSet::new();
+        // Each build script with a record of its crate root, whether the record names the program
+        // of this build, and what the compiler read.
+        let mut compiled_scripts: Vec<(&LocalArtifact, bool, Vec<PathBuf>)> = Vec::new();
         for file in dependency_files(&self.root)? {
             // rustc runs in the workspace root and gets absolute paths for other packages.
             // An older build in this directory can name a file that is gone.
@@ -193,14 +196,14 @@ impl BuildConfig {
             let paths: Vec<_> = paths.collect();
             let root = paths.first().and_then(|root| root.canonicalize().ok());
             let scripts = artifacts.iter().filter(|artifact| artifact.build_script);
+            let outputs = file_ids(&record.outputs);
             for script in scripts.filter(|script| Some(&script.target) == root.as_ref()) {
-                let read = output.scripts.entry(script.package.clone()).or_default();
-                read.modules.extend(paths.iter().cloned());
+                let own = !script.files.is_disjoint(&outputs);
+                compiled_scripts.push((script, own, paths.clone()));
             }
             // Cargo writes such files too, without a unit.
             if let Some((package, renames_paths)) = unit(&file)? {
                 traceable &= !renames_paths;
-                let outputs = file_ids(&record.outputs);
                 for (index, artifact) in artifacts.iter().enumerate() {
                     if artifact.package == package && !artifact.files.is_disjoint(&outputs) {
                         seen.insert(index);
@@ -216,6 +219,18 @@ impl BuildConfig {
                 }
             }
             sources.extend(inputs);
+        }
+        for (script, own, paths) in &compiled_scripts {
+            // An earlier build can have compiled the script with other features. Without links to a
+            // file, Cargo copies the program, and nothing tells the records apart.
+            let known =
+                |(other, own, _): &(&LocalArtifact, bool, _)| *own && std::ptr::eq(*other, *script);
+            if *own || !compiled_scripts.iter().any(known) {
+                let read = output.scripts.entry(script.package.clone()).or_default();
+                let mut paths = paths.iter().cloned();
+                read.roots.extend(paths.next());
+                read.modules.extend(paths);
+            }
         }
         if let Some(target) = targets.iter().find(|target| !sources.contains(**target)) {
             return Err(io::Error::other(format!(

@@ -35,9 +35,17 @@ pub fn rest() -> u8 { 1 }
 /// The tests that see what the script generated.
 const READERS: [&str; 2] = ["app reads", "user uses"];
 
-/// Commit a workspace in which `script` is the build script of `app`, and collect a baseline.
-/// Ignore `ignored` and write `files` as they are.
+/// Commit the workspace from [`prepared`] and collect a baseline.
 fn collected(script: &str, ignored: &str, files: &[(&str, &str)]) -> Project {
+    let project = prepared(script, ignored, files);
+    project.commit();
+    project.collect("--full");
+    project
+}
+
+/// A workspace in which `script` is the build script of `app`. Ignore `ignored` and write `files`
+/// as they are, also over a file of the workspace.
+fn prepared(script: &str, ignored: &str, files: &[(&str, &str)]) -> Project {
     let project = Project::new();
     let root = project.root();
     write(
@@ -74,8 +82,6 @@ fn collected(script: &str, ignored: &str, files: &[(&str, &str)]) -> Project {
         write(&root, path, text);
     }
     git(&root, &["init", "-q"]);
-    project.commit();
-    project.collect("--full");
     project
 }
 
@@ -190,9 +196,10 @@ fn a_module_of_the_script_selects_the_package_of_the_script() {
     let helper = "pub fn value() -> u8 { 1 }\n";
     let project = collected(script, "", &[("one/helper.rs", helper)]);
 
-    project.write_input("one/helper.rs", &format!("// Why.\n{helper}"));
-    assert!(project.selected().is_empty());
     project.write_input("one/helper.rs", &helper.replace('1', "2"));
+    assert_eq!(project.selected(), APP);
+    // The compiler lists a module like the text of `include_str!`.
+    project.write_input("one/helper.rs", &format!("// Why.\n{helper}"));
     assert_eq!(project.selected(), APP);
 
     // Naming the script itself does not turn its comments into an input.
@@ -361,4 +368,176 @@ fn a_file_outside_every_package_selects_the_package_of_the_script() {
     let project = collected(&script, "", &[("shared/value.rs", value)]);
     project.write_input("shared/value.rs", &value.replace('1', "20"));
     assert_eq!(project.selected(), APP);
+}
+
+/// A script that generates the number in the first comment of an included Rust file.
+fn including(path: &str, named: &str) -> String {
+    format!(
+        "fn main() {{\n\
+             println!(\"cargo::rerun-if-changed={named}\");\n\
+             let comment = include_str!(\"{path}\").lines().next().unwrap();\n\
+             generate(comment.trim_start_matches(\"// \"));\n\
+         }}\n"
+    )
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_comment_in_a_rust_file_that_the_script_includes_as_text_selects_its_package() {
+    let input = "// 1\nfn value() -> u8 { 1 }\n";
+    for named in ["../one/src/input.rs", "build.rs"] {
+        let script = including("../one/src/input.rs", named);
+        let project = collected(&script, "", &[("one/src/input.rs", input)]);
+        assert!(project.selected().is_empty());
+
+        project.write_input("one/src/input.rs", &input.replace("// 1", "// 2"));
+        assert_eq!(project.selected(), APP, "{named}");
+        project.commit();
+        assert_eq!(project.collect("--diff")["ran"], 3, "{named}");
+        assert!(project.selected().is_empty());
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_script_that_names_its_directory_reads_its_own_comments() {
+    let script = format!("// 1\n{}", including("build.rs", "."));
+    let project = collected(&script, "", &[]);
+    let source = fs::read_to_string(project.root().join("app/build.rs")).unwrap();
+    project.write_input("app/build.rs", &source.replacen("// 1", "// 2", 1));
+    assert_eq!(project.selected(), APP);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+#[test]
+fn a_build_with_other_features_does_not_describe_the_current_script() {
+    let script = "#[cfg(feature = \"a\")]\n#[path = \"../one/data.rs\"]\nmod data;\n\
+                  #[cfg(feature = \"a\")]\n#[path = \"../one/only.rs\"]\nmod only;\n\
+                  fn main() {\n\
+                      println!(\"cargo::rerun-if-changed=../one/data.rs\");\n\
+                      let data = std::fs::read_to_string(\"../one/data.rs\").unwrap();\n\
+                      generate(data.lines().next().unwrap().trim_start_matches(\"// \"));\n\
+                  }\n";
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                    [features]\na = []\n";
+    let data = "// 1\npub fn value() -> u8 { 1 }\n";
+    let files = [
+        ("app/Cargo.toml", manifest),
+        ("one/data.rs", data),
+        ("one/only.rs", data),
+    ];
+    let project = prepared(script, "", &files);
+    project.commit();
+    let output = project.run(&["collect", "--full", "--", "--features=app/a"]);
+    assert!(output.status.success(), "{output:?}");
+    project.collect("--full");
+
+    project.write_input("one/data.rs", &data.replace("// 1", "// 2"));
+    assert_eq!(project.selected(), APP);
+    project.write_input("one/data.rs", data);
+    // Only the script of the earlier build compiled this file.
+    project.write_input("one/only.rs", &data.replace("{ 1 }", "{ 2 }"));
+    assert!(project.selected().is_empty());
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_retargeted_link_on_the_way_to_an_input_selects_the_package_of_the_script() {
+    for ignored in ["", "link"] {
+        let script = reading("../one/link/value", "../one/link/value");
+        let files = [
+            ("one/a/value", "1"),
+            ("one/b/value", "2"),
+            ("one/a/other", "1"),
+        ];
+        let project = prepared(&script, ignored, &files);
+        let link = project.root().join("one/link");
+        // The first link leads to the directory through a second one.
+        symlink("a", project.root().join("one/current")).unwrap();
+        symlink("current", &link).unwrap();
+        project.commit();
+        project.collect("--full");
+        assert!(project.selected().is_empty());
+
+        // The script does not read the whole directory.
+        project.write_input("one/a/other", "2");
+        assert!(!project.selects_readers());
+        project.write_input("one/a/other", "1");
+
+        let retarget = |link: &str, target: &str| {
+            let link = project.root().join(link);
+            fs::remove_file(&link).unwrap();
+            symlink(target, link).unwrap();
+        };
+        retarget("one/current", "b");
+        assert!(project.selects_readers(), "{ignored}");
+        retarget("one/current", "a");
+        retarget("one/link", "b");
+        assert!(project.selects_readers(), "{ignored}");
+
+        // A refresh follows the new link.
+        project.commit();
+        project.collect("--diff");
+        assert!(project.selected().is_empty());
+        project.write_input("one/b/value", "3");
+        assert!(project.selects_readers(), "{ignored}");
+    }
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies ADR-COLLECTION-INPUTS
+#[test]
+fn a_named_path_that_appears_or_changes_its_kind_selects_the_package_of_the_script() {
+    let script = "fn main() {\n\
+                      println!(\"cargo::rerun-if-changed=../one/flip.hidden\");\n\
+                      let path = std::path::Path::new(\"../one/flip.hidden\");\n\
+                      generate(if path.is_dir() { \"2\" } else { \"1\" });\n\
+                  }\n";
+    let project = collected(script, "*.hidden", &[]);
+    let path = project.root().join("one/flip.hidden");
+    assert!(project.selected().is_empty());
+
+    fs::create_dir(&path).unwrap();
+    assert_eq!(project.selected(), APP);
+    assert_eq!(project.collect("--diff")["ran"], 3);
+    assert!(project.selected().is_empty());
+
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(project.selected(), APP);
+    fs::write(&path, "").unwrap();
+    assert_eq!(project.selected(), APP);
+    fs::remove_file(&path).unwrap();
+    symlink("src", &path).unwrap();
+    assert_eq!(project.selected(), APP);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-INPUT-RULES
+#[test]
+fn a_rule_decides_for_the_files_of_git_that_a_script_names() {
+    let script = "fn main() {\n\
+                      println!(\"cargo::rerun-if-changed=../.git/refs/heads\");\n\
+                      generate(\"1\");\n\
+                  }\n";
+    let with_rule = |filterset: &str| {
+        let manifest = format!(
+            "[workspace]\nmembers = [\"app\", \"one\", \"user\"]\nresolver = \"3\"\n\n\
+             [workspace.metadata.ripple]\nversion = 1\n\n\
+             [[workspace.metadata.ripple.rule]]\npaths = [\".git/**\"]\n\
+             filterset = \"{filterset}\"\n"
+        );
+        collected(script, "", &[("Cargo.toml", &manifest)])
+    };
+    let projects = [
+        (collected(script, "", &[]), APP.to_vec()),
+        (with_rule("none()"), vec![]),
+        (with_rule("test(=reads)"), vec!["app reads"]),
+    ];
+    for (project, expected) in projects {
+        assert!(project.selected().is_empty());
+        project.commit();
+        assert_eq!(project.selected(), expected);
+    }
 }
