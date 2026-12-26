@@ -39,7 +39,8 @@ pub struct Baseline {
     /// Every input at the last successful refresh. Changes are found against these.
     pub inputs: BTreeMap<SourcePath, Input>,
     /// Every input that the last refresh compiled and that Ripple does not parse as Rust, with the
-    /// directories of the packages that compile it, as in [`LocalPackages`].
+    /// directories of the packages that compile it, as in [`LocalPackages`]. A symbolic link on the
+    /// way to a compiled file counts as one.
     ///
     /// [`LocalPackages`]: crate::config::LocalPackages
     pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,

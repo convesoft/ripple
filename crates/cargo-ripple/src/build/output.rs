@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use serde::Deserialize;
@@ -26,9 +26,11 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
-    /// Each file of `sources` without the extension `rs`, with the canonical directories of the
-    /// packages that compile it. The compiler lists the data of `include_str!` and
-    /// `include_bytes!` in the same way as the source of `include!`.
+    /// Each file that this build compiled, and each symbolic link on the way to one, with the
+    /// canonical directories of the packages that compile it. Paths with the extension `rs` and
+    /// generated files are absent. The parent directory of each path is canonical. The compiler
+    /// lists the data of `include_str!` and `include_bytes!` in the same way as the source of
+    /// `include!`.
     pub compiled_by: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Whether every compiler named each local source by its own path, and an edit to any of them
     /// selects the package that compiles it. Generated files are exempt from the second part.
@@ -70,6 +72,17 @@ struct LocalArtifact {
     /// The canonical directory.
     package: PathBuf,
     files: BTreeSet<FileId>,
+}
+
+/// A dependency file of a local package.
+struct Record {
+    /// The canonical directory.
+    package: PathBuf,
+    /// The canonical path of each input that exists, with the path that the compiler named. Two
+    /// names can lead to one file.
+    inputs: Vec<(PathBuf, PathBuf)>,
+    /// Whether it describes an artifact of this build.
+    current: bool,
 }
 
 /// The device and inode. Cargo links some outputs of rustc to a second path.
@@ -152,7 +165,7 @@ impl BuildConfig {
             .collect::<io::Result<_>>()?;
         let own = self.root.canonicalize()?;
         let mut sources = BTreeSet::new();
-        let mut compiled_by = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut records = Vec::new();
         let mut traceable = true;
         // The artifacts whose own compilation the wrapper saw, by index.
         let mut seen = BTreeSet::new();
@@ -160,37 +173,40 @@ impl BuildConfig {
             // rustc runs in the workspace root and gets absolute paths for other packages.
             // An older build in this directory can name a file that is gone.
             let record = Dependencies::parse(&std::fs::read(&file)?);
-            let inputs: Vec<PathBuf> = record
-                .inputs
-                .iter()
-                .filter_map(|input| self.plan.workspace_root.join(input).canonicalize().ok())
+            let named = record.inputs.iter();
+            let named = named.map(|input| self.plan.workspace_root.join(input));
+            let inputs: Vec<_> = named
+                .filter_map(|path| Some((path.canonicalize().ok()?, path)))
                 .collect();
-            if !inputs.iter().any(|input| targets.contains(input)) {
+            if !inputs.iter().any(|(input, _)| targets.contains(input)) {
                 continue;
             }
+            sources.extend(inputs.iter().map(|(input, _)| input.clone()));
             // Cargo writes such files too, without a unit.
             if let Some((package, renames_paths)) = unit(&file)? {
                 traceable &= !renames_paths;
                 let outputs = file_ids(&record.outputs);
+                let mut current = false;
                 for (index, artifact) in artifacts.iter().enumerate() {
                     if artifact.package == package && !artifact.files.is_disjoint(&outputs) {
                         seen.insert(index);
                         // A source without a known path could be anywhere.
                         traceable &= inputs.len() == record.inputs.len();
+                        current = true;
                     }
                 }
-                for input in &inputs {
+                for (input, _) in &inputs {
                     // What a build script generated follows from its own inputs. No edit to another
                     // file in an output directory is sure to be noticed.
                     traceable &= input.starts_with(&own)
                         || !is_under(input, &output_dirs) && selects(input, &package);
-                    if !is_rust(input) {
-                        let packages = compiled_by.entry(input.clone()).or_default();
-                        packages.insert(package.clone());
-                    }
                 }
+                records.push(Record {
+                    package,
+                    inputs,
+                    current,
+                });
             }
-            sources.extend(inputs);
         }
         if let Some(target) = targets.iter().find(|target| !sources.contains(**target)) {
             return Err(io::Error::other(format!(
@@ -202,12 +218,70 @@ impl BuildConfig {
             && seen.len() == artifacts.len()
             && !sources.iter().any(|source| replaces_macros(source));
         sources.retain(|source| !is_under(source, &output_dirs));
-        compiled_by.retain(|source, _| sources.contains(source));
+        // Without a link to its artifact, any record of the target can be the one of this build.
+        let unseen = artifacts.iter().enumerate();
+        let unseen = unseen.filter(|(index, _)| !seen.contains(index));
+        let unseen: Vec<_> = unseen.map(|(_, artifact)| artifact).collect();
+        records.retain(|record| {
+            let describes = |artifact: &&LocalArtifact| {
+                let mut inputs = record.inputs.iter();
+                artifact.package == record.package
+                    && inputs.any(|(input, _)| *input == artifact.target)
+            };
+            record.current || unseen.iter().any(describes)
+        });
+        let mut compiled_by = BTreeMap::<_, BTreeSet<_>>::new();
+        for Record {
+            package, inputs, ..
+        } in records
+        {
+            for (real, named) in inputs {
+                if !sources.contains(&real) {
+                    continue;
+                }
+                let mut paths = links_to(&named)?;
+                paths.insert(real);
+                paths.retain(|path| !is_rust(path) && !is_under(path, &output_dirs));
+                for path in paths {
+                    let packages = compiled_by.entry(path).or_default();
+                    packages.insert(package.clone());
+                }
+            }
+        }
         output.sources = sources;
         output.compiled_by = compiled_by;
         output.traceable = traceable;
         Ok(())
     }
+}
+
+/// Every symbolic link that leads from `path` to the existing file behind it, directories
+/// included. An edit to such a link changes no other path.
+// @mara implements ADR-CHANGE-EFFECTS
+fn links_to(path: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let mut links = BTreeSet::new();
+    let mut real = PathBuf::new();
+    let mut rest = path.to_owned();
+    while let Some(part) = rest.components().next() {
+        let mut after = rest.components();
+        after.next();
+        let after = after.as_path().to_owned();
+        if part == Component::ParentDir {
+            real.pop();
+            rest = after;
+            continue;
+        }
+        real.push(part);
+        rest = if real.is_symlink() {
+            let target = real.read_link()?;
+            links.insert(real.clone());
+            real.pop();
+            target.join(after)
+        } else {
+            after
+        };
+    }
+    Ok(links)
 }
 
 /// Whether Ripple parses the file.

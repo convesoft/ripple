@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::process::Command;
 
 use serde_json::{Value as Json, json};
@@ -29,9 +30,8 @@ impl Project {
     fn ripple(&self, args: &[&str]) -> Json {
         self.commit();
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-ripple"))
-            .arg("ripple")
-            .args(args)
-            .arg("--json")
+            .args(["ripple", args[0], "--json"])
+            .args(&args[1..])
             .current_dir(self.base.join("ws"))
             .env_clear()
             .envs(&self.environment)
@@ -54,6 +54,13 @@ impl Project {
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!(text.matches(before).count(), 1, "{before}");
         fs::write(&file, text.replace(before, after)).unwrap();
+    }
+
+    /// Make `path` a symbolic link, in place of an earlier one.
+    fn link(&self, target: &str, path: &str) {
+        let link = self.base.join("ws").join(path);
+        drop(fs::remove_file(&link));
+        symlink(target, link).unwrap();
     }
 
     /// The names of the selected tests, or `None` for the full suite.
@@ -244,4 +251,133 @@ fn a_refresh_keeps_which_packages_compile_a_file() {
     assert_eq!(selected, set(&["beta", "gamma"]));
     let selected = project.selected_after(DEFS_IN_ALPHA, "N: u8 = 2", "N: u8 = 3");
     assert_eq!(selected, set(&["alpha", "beta", "calls", "gamma"]));
+}
+
+/// Two packages without a dependency between them. Each has a test with its name.
+fn separate(alpha: &str, beta: &str) -> Project {
+    let project = Project::new();
+    project.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n",
+    );
+    project.write("ws/alpha/Cargo.toml", &manifest("alpha", ""));
+    project.write("ws/alpha/src/lib.rs", alpha);
+    project.write("ws/beta/Cargo.toml", &manifest("beta", ""));
+    project.write("ws/beta/src/lib.rs", beta);
+    project
+}
+
+/// Every link here belongs to `alpha`, and only `beta` compiles a file through one.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_link_to_an_included_file_selects_the_packages_that_compile_through_it() {
+    let project = separate(
+        "#[test] fn alpha() {}\n",
+        "mod file { include!(\"../../alpha/defs.in\"); }\n\
+         mod again { include!(\"../../alpha/alias.in\"); }\n\
+         mod directory { include!(\"../../alpha/linked/defs.in\"); }\n\
+         #[test] fn reads() { assert!(file::N + again::N + directory::N > 0); }\n\
+         #[test] fn calls() { assert_eq!(file::one() + again::one() + directory::one(), 3); }\n",
+    );
+    let second = DEFS.replace("N: u8 = 1", "N: u8 = 2");
+    project.write("ws/alpha/one.in", DEFS);
+    project.write("ws/alpha/sets/v1/defs.in", DEFS);
+    project.link("one.in", "alpha/defs.in");
+    project.link("one.in", "alpha/alias.in");
+    // The compiler names `linked` alone.
+    project.link("middle", "alpha/linked");
+    project.link("sets/v1", "alpha/middle");
+    // Cargo builds again only if a file is newer than the last build.
+    let write_second = || {
+        project.write("ws/alpha/two.in", &second);
+        project.write("ws/alpha/sets/v2/defs.in", &second);
+    };
+    write_second();
+    project.collect();
+
+    let every = set(&["alpha", "calls", "reads"]);
+    for (link, before, after) in [
+        ("alpha/defs.in", "one.in", "two.in"),
+        ("alpha/alias.in", "one.in", "two.in"),
+        ("alpha/linked", "middle", "sets/v2"),
+        ("alpha/middle", "sets/v1", "sets/v2"),
+    ] {
+        project.link(after, link);
+        assert_eq!(project.selected(), every, "{link}");
+        project.link(before, link);
+    }
+    assert_eq!(project.selected(), set(&[]));
+
+    write_second();
+    project.link("two.in", "alpha/defs.in");
+    project.link("two.in", "alpha/alias.in");
+    let report = project.ripple(&["collect", "--diff"]);
+    assert_eq!(
+        (&report["ran"], &report["retained"]),
+        (&json!(3), &json!(0))
+    );
+    assert_eq!(project.selected(), set(&[]));
+    let after = |path| project.selected_after(path, "N: u8", "M: u8 = 3;\npub const N: u8");
+    assert_eq!(after("alpha/two.in"), every);
+    assert_eq!(after("alpha/one.in"), set(&["alpha"]));
+}
+
+/// Git ignores the link, so no comparison shows where it leads.
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn an_ignored_link_to_an_included_file_keeps_the_gap_of_a_thread_local_variable() {
+    let project = package(
+        "thread_local! { static KEY: u8 = const { N }; }\n\
+         #[test] fn reads() { KEY.with(|key| assert_eq!(*key, 1)); }\n",
+    );
+    project.write("ws/src/.gitignore", "defs.in\n");
+    let defs = project.base.join("ws/src/defs.in");
+    fs::rename(&defs, defs.with_file_name("one.in")).unwrap();
+    project.link("one.in", "src/defs.in");
+    let report = project.ripple(&["collect", "--full"]);
+    assert_eq!(report["gaps"].as_array().unwrap().len(), 1, "{report}");
+
+    project.write("ws/src/.gitignore", "");
+    project.collect();
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn an_included_file_outside_every_package_without_hits_selects_the_full_suite() {
+    let project = separate(
+        "pub const MANIFEST: &str = include_str!(\"../../Cargo.toml\");\n\
+         #[test] fn alpha() { assert!(!MANIFEST.is_empty()); }\n",
+        "#[test] fn beta() { assert!(std::fs::read(\"../Cargo.toml\").is_ok()); }\n",
+    );
+    project.collect();
+    let selected = project.selected_after("Cargo.toml", "[workspace]", "# Why.\n[workspace]");
+    assert_eq!(selected, None);
+}
+
+/// The records of the first build stay in the build directory.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies ADR-BASELINE-VALUE
+#[test]
+fn a_build_with_other_features_adds_no_package_to_an_included_file() {
+    let project = separate(
+        "include!(\"../defs.in\");\n#[test] fn alpha() { assert_eq!(one(), N); }\n",
+        "#[cfg(feature = \"a\")]\ninclude!(\"../../alpha/defs.in\");\n#[test] fn beta() {}\n",
+    );
+    project.write("ws/alpha/defs.in", DEFS);
+    let features = manifest("beta", "") + "\n[features]\na = []\n";
+    project.write("ws/beta/Cargo.toml", &features);
+    let edit = || project.selected_after("alpha/defs.in", "N: u8 = 1", "N: u8 = 1 + 0");
+
+    project.ripple(&["collect", "--full", "--", "--features", "a"]);
+    project.collect();
+    assert_eq!(edit(), set(&["alpha"]));
+    project.edit(
+        "beta/src/lib.rs",
+        "fn beta() {}",
+        "fn beta() { assert!(true); }",
+    );
+    project.ripple(&["collect", "--diff"]);
+    assert_eq!(edit(), set(&["alpha"]));
 }

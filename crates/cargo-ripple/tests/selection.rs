@@ -1026,7 +1026,7 @@ fn a_compiled_file_that_is_no_rust_file_reaches_the_packages_that_compile_it() {
         [
             of_core,
             "packages app core tool: Unexplained",
-            "packages tool: OutsideFunctions",
+            "unbounded: OutsideFunctions",
             "unbounded: Unexplained",
         ]
     );

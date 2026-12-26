@@ -310,8 +310,10 @@ impl<'a> Effects<'a> {
                 }
             };
             let directory = comparison.packages.directory_of(path);
-            // The build shows which packages compile such a file.
-            let known = compiled.is_some() && causes == BTreeSet::from([Cause::OutsideFunctions]);
+            // Hits show that the file is code, and the build shows which packages compile it.
+            let known = has_hits
+                && compiled.is_some()
+                && causes == BTreeSet::from([Cause::OutsideFunctions]);
             let effect = match directory {
                 _ if causes.is_empty() => bounded,
                 None if !known => Effect::Unbounded { causes },

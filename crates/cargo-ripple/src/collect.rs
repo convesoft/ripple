@@ -538,16 +538,20 @@ fn replace(
     };
     // Another collection can change the build directory once `_reserved` goes out of scope.
     let (mut output, _reserved) = built.expect("a listing builds the suite first");
-    // An edit to a source that Git ignores goes unnoticed.
+    // An edit to a source that Git ignores goes unnoticed, as does one to a link that leads there.
     // @mara implements ADR-BASELINE-VALUE
-    output.traceable &= output.sources.iter().all(|source| {
-        let path = source.strip_prefix(&snapshot.root).ok();
-        path.and_then(SourcePath::new)
-            .is_some_and(|path| snapshot.inputs.contains_key(&path))
-    });
+    let below = |path: &Path| SourcePath::new(path.strip_prefix(&snapshot.root).ok()?);
+    let is_input = |path: SourcePath| snapshot.inputs.contains_key(&path);
+    output.traceable &= output
+        .sources
+        .iter()
+        .all(|source| below(source).is_some_and(is_input));
+    // A link above the root leads to the whole checkout.
+    let mut links = output.compiled_by.keys().filter_map(|path| below(path));
+    output.traceable &= links.all(is_input);
     // @mara implements ADR-CHANGE-EFFECTS
     let compiled = output.compiled_by.iter().filter_map(|(source, packages)| {
-        let path = SourcePath::new(source.strip_prefix(&snapshot.root).ok()?)?;
+        let path = below(source)?;
         let packages = packages.iter().map(|dir| relative(&snapshot.root, dir));
         let is_input = matches!(snapshot.inputs.get(&path), Some(Input::Other(_)));
         is_input.then(|| (path, packages.collect()))
