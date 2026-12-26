@@ -1,0 +1,4 @@
+# `reference_selection` prints a table with the outcome of each edit. Show it although the test passes.
+[[profile.default.overrides]]
+filter = "binary(reference_selection)"
+success-output = "immediate"
