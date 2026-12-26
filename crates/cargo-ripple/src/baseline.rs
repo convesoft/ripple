@@ -2,7 +2,7 @@
 //! publishes whole.
 
 mod context;
-mod current;
+pub(crate) mod current;
 pub(crate) mod fit;
 pub(crate) mod history;
 mod identity;
@@ -42,6 +42,12 @@ pub struct Baseline {
     pub inputs: BTreeMap<SourcePath, Input>,
     /// What the build scripts read at the last successful refresh.
     pub scripts: BuildScripts,
+    /// Every input that the last refresh compiled and that Ripple does not parse as Rust, with the
+    /// directories of the packages that compile it, as in [`LocalPackages`]. A symbolic link on the
+    /// way to a compiled file counts as one.
+    ///
+    /// [`LocalPackages`]: crate::config::LocalPackages
+    pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,
     pub tests: BTreeMap<TestId, TestEvidence>,
 }
 

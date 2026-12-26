@@ -25,6 +25,7 @@ use crate::nextest::{TestBinaryId, TestId};
 ///   neither for any other file.
 /// - `script`: a path that the build scripts of a package read. `unlisted` holds such a file if it is
 ///   no input, and each directory that a script names.
+/// - `compiled`: one package that compiles a file which is no Rust file, by its directory.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "
 CREATE TABLE snapshot (
@@ -47,6 +48,9 @@ CREATE TABLE script (
     PRIMARY KEY (package, kind, path)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE unlisted (path BLOB PRIMARY KEY, content BLOB NOT NULL) STRICT, WITHOUT ROWID;
+CREATE TABLE compiled (
+    path BLOB NOT NULL, package BLOB NOT NULL, PRIMARY KEY (path, package)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE test (
     id INTEGER PRIMARY KEY, package TEXT NOT NULL, binary TEXT NOT NULL, name TEXT NOT NULL,
     coverage TEXT NOT NULL, origin TEXT
@@ -149,6 +153,13 @@ pub(super) fn write(
     drop(context);
     write_inputs(&transaction, &baseline.inputs)?;
     write_scripts(&transaction, &baseline.scripts)?;
+    let mut compiled = transaction.prepare("INSERT INTO compiled VALUES (?1, ?2)")?;
+    for (path, packages) in &baseline.compiled {
+        for package in packages {
+            compiled.execute(params![path_bytes(path.as_path()), path_bytes(package)])?;
+        }
+    }
+    drop(compiled);
     write_tests(&transaction, &baseline.tests)?;
     Ok(transaction.commit()?)
 }
@@ -323,6 +334,7 @@ pub(super) fn baseline(connection: &Connection) -> Result<Baseline> {
         refresh,
         inputs: inputs(connection)?,
         scripts: scripts(connection)?,
+        compiled: compiled(connection)?,
         tests: tests(connection)?,
     })
 }
@@ -440,6 +452,17 @@ fn scripts(connection: &Connection) -> Result<BuildScripts> {
         Ok(())
     })?;
     Ok(scripts)
+}
+
+fn compiled(connection: &Connection) -> Result<BTreeMap<SourcePath, BTreeSet<PathBuf>>> {
+    let mut compiled = BTreeMap::<_, BTreeSet<_>>::new();
+    each(connection, "SELECT path, package FROM compiled", |row| {
+        let package: Vec<u8> = row.get(1)?;
+        let packages = compiled.entry(source_path(row.get(0)?)?).or_default();
+        packages.insert(OsStr::from_bytes(&package).into());
+        Ok(())
+    })?;
+    Ok(compiled)
 }
 
 /// A function without the path that its file supplies.

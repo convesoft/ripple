@@ -2,11 +2,11 @@
 //! them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::current::relative;
 use super::store::BaselineFiles;
+use crate::config::follow;
 use crate::items::workspace::{Outputs, WorkspaceSnapshot, links_to_directories};
 use crate::items::{ItemHash, SourcePath};
 
@@ -141,34 +141,4 @@ impl BuildScripts {
         }
         Some(())
     }
-}
-
-/// Every symbolic link on the way from an absolute path to what it names, each by its real place,
-/// and the real place of what it names. Nothing need exist there.
-// @mara implements ADR-COLLECTION-INPUTS
-fn follow(path: &Path) -> (BTreeSet<PathBuf>, PathBuf) {
-    /// Linux gives up here too, so a loop ends.
-    const MOST_LINKS: usize = 40;
-    let parts = |path: &Path| -> Vec<OsString> {
-        let parts = path.components().rev();
-        parts.map(|part| part.as_os_str().to_owned()).collect()
-    };
-    let (mut links, mut followed) = (BTreeSet::new(), 0);
-    let mut place = PathBuf::new();
-    let mut pending = parts(path);
-    while let Some(part) = pending.pop() {
-        if part == Component::ParentDir.as_os_str() {
-            place.pop();
-        } else if part != Component::CurDir.as_os_str() {
-            place.push(part);
-            let target = std::fs::read_link(&place).ok();
-            if let Some(target) = target.filter(|_| followed < MOST_LINKS) {
-                followed += 1;
-                links.insert(place.clone());
-                place.pop();
-                pending.extend(parts(&target));
-            }
-        }
-    }
-    (links, place)
 }

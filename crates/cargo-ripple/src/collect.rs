@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
 
+use crate::baseline::current::relative;
 use crate::baseline::fit::{FitError, Place};
 use crate::baseline::history::Checkout;
 use crate::baseline::store::{BaselineFiles, DEFAULT_PATH, StoreError, load, publish_unless};
@@ -20,7 +21,9 @@ use crate::collection::{self, CollectError, Collection, RunMismatch};
 use crate::config::{ConfigError, RuleError, Workspace};
 use crate::decision::{self, Answer, Compared, Judged};
 use crate::items::SourcePath;
-use crate::items::workspace::{Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted};
+use crate::items::workspace::{
+    Input, Outputs, PathBase, SnapshotError, WorkspaceSnapshot, uncommitted,
+};
 use crate::nextest::{DiscoveryError, Nextest, Presence, Protected, TestId, TestSuite};
 use crate::process::{self, Watch};
 use crate::report::{Content, Failure, FailureCode, PreviousBaseline, Report, listed};
@@ -540,13 +543,25 @@ fn replace(
     // Only the build shows which files its scripts read. The run can change one that Git ignores.
     // The next comparison then finds the change.
     let scripts = BuildScripts::of(&output.scripts, &snapshot, &own, &outputs);
-    // An edit to a source that Git ignores goes unnoticed.
+    // An edit to a source that Git ignores goes unnoticed, as does one to a link that leads there.
     // @mara implements ADR-BASELINE-VALUE
-    output.traceable &= output.sources.iter().all(|source| {
-        let path = source.strip_prefix(&snapshot.root).ok();
-        path.and_then(SourcePath::new)
-            .is_some_and(|path| snapshot.inputs.contains_key(&path))
+    let below = |path: &Path| SourcePath::new(path.strip_prefix(&snapshot.root).ok()?);
+    let is_input = |path: SourcePath| snapshot.inputs.contains_key(&path);
+    output.traceable &= output
+        .sources
+        .iter()
+        .all(|source| below(source).is_some_and(is_input));
+    // A link above the root leads to the whole checkout.
+    let mut links = output.compiled_by.keys().filter_map(|path| below(path));
+    output.traceable &= links.all(is_input);
+    // @mara implements ADR-CHANGE-EFFECTS
+    let compiled = output.compiled_by.iter().filter_map(|(source, packages)| {
+        let path = below(source)?;
+        let packages = packages.iter().map(|dir| relative(&snapshot.root, dir));
+        let is_input = matches!(snapshot.inputs.get(&path), Some(Input::Other(_)));
+        is_input.then(|| (path, packages.collect()))
     });
+    let compiled = compiled.collect();
 
     let nothing = BTreeMap::new();
     let stored = basis.map_or(&nothing, |basis| &basis.tests);
@@ -614,6 +629,7 @@ fn replace(
         },
         inputs: snapshot.inputs,
         scripts,
+        compiled,
         tests,
     };
     // This runs Git, which an interruption stops, so it comes before the publication.

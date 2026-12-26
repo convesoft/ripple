@@ -14,6 +14,7 @@ use super::config::Package;
 use super::wrapper::{UNIT_EXTENSION, Unit, is_under};
 use super::{ArtifactId, BuildArtifact, BuildConfig};
 use crate::baseline::ScriptInputs;
+use crate::config::follow;
 use crate::items::rust::{can_invoke_macros, can_replace_standard_macros};
 use crate::nextest::{TestBinaryId, read_table};
 use crate::process;
@@ -28,6 +29,12 @@ pub struct BuildOutput {
     /// directories are absent. Canonicalize paths from LLVM before looking them up. If this
     /// directory also holds a build with other features, that build's inputs are included.
     pub sources: BTreeSet<PathBuf>,
+    /// Each file that this build compiled, and each symbolic link on the way to one, with the
+    /// canonical directories of the packages that compile it. Paths with the extension `rs` and
+    /// generated files are absent. The parent directory of each path is canonical. The compiler
+    /// lists the data of `include_str!` and `include_bytes!` in the same way as the source of
+    /// `include!`.
+    pub compiled_by: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     /// Whether every compiler named each local source by its own path, and an edit to any of them
     /// selects the package that compiles it. Generated files are exempt from the second part.
     /// `sources` can still name a file outside the item root or one that no baseline holds. Also
@@ -78,6 +85,17 @@ struct LocalArtifact {
     package: PathBuf,
     files: BTreeSet<FileId>,
     build_script: bool,
+}
+
+/// A dependency file of a local package.
+struct Record {
+    /// The canonical directory.
+    package: PathBuf,
+    /// The canonical path of each input that exists, with the path that the compiler named. Two
+    /// names can lead to one file.
+    inputs: Vec<(PathBuf, PathBuf)>,
+    /// Whether it describes an artifact of this build.
+    current: bool,
 }
 
 /// The device and inode. Cargo links some outputs of rustc to a second path.
@@ -149,7 +167,7 @@ impl BuildConfig {
                 script.or_default().add(&run.out_dir, &package.dir)?;
             }
         }
-        self.sources(&local, &mut output)?;
+        self.add_sources(&local, &mut output)?;
         Ok(output)
     }
 
@@ -160,11 +178,13 @@ impl BuildConfig {
     }
 
     /// Collect the inputs rustc recorded for the targets of these artifacts, including files from
-    /// `include!`. Also decide [`BuildOutput::traceable`] and add what the build scripts compiled.
+    /// `include!`. Also sets [`BuildOutput::compiled_by`] and [`BuildOutput::traceable`], and adds
+    /// what the compiler read for the build scripts.
     ///
     /// Cargo's messages do not say where these records are, and the layout varies by version.
     /// Match each record to a target by the crate root it lists.
-    fn sources(&self, artifacts: &[LocalArtifact], output: &mut BuildOutput) -> io::Result<()> {
+    // @mara implements ADR-CHANGE-EFFECTS
+    fn add_sources(&self, artifacts: &[LocalArtifact], output: &mut BuildOutput) -> io::Result<()> {
         let targets: BTreeSet<_> = artifacts.iter().map(|artifact| &artifact.target).collect();
         let existing = self.output_dirs.iter().filter(|dir| dir.exists());
         let output_dirs: Vec<_> = existing
@@ -172,64 +192,47 @@ impl BuildConfig {
             .collect::<io::Result<_>>()?;
         let own = self.root.canonicalize()?;
         let mut sources = BTreeSet::new();
+        let mut records = Vec::new();
         let mut traceable = true;
         // The artifacts whose own compilation the wrapper saw, by index.
         let mut seen = BTreeSet::new();
-        // Each build script with a record of its crate root, whether the record names the program
-        // of this build, and what the compiler read.
-        let mut compiled_scripts: Vec<(&LocalArtifact, bool, Vec<PathBuf>)> = Vec::new();
         for file in dependency_files(&self.root)? {
             // rustc runs in the workspace root and gets absolute paths for other packages.
             // An older build in this directory can name a file that is gone.
             let record = Dependencies::parse(&std::fs::read(&file)?);
-            let inputs: Vec<PathBuf> = record
-                .inputs
-                .iter()
-                .filter_map(|input| self.plan.workspace_root.join(input).canonicalize().ok())
+            let named = record.inputs.iter();
+            let named = named.map(|input| self.plan.workspace_root.join(input));
+            let inputs: Vec<_> = named
+                .filter_map(|path| Some((path.canonicalize().ok()?, path)))
                 .collect();
-            if !inputs.iter().any(|input| targets.contains(input)) {
+            if !inputs.iter().any(|(input, _)| targets.contains(input)) {
                 continue;
             }
-            // The crate root comes first. A test can compile the same file as a module.
-            let paths = record.inputs.iter();
-            let paths = paths.map(|input| self.plan.workspace_root.join(input));
-            let paths: Vec<_> = paths.collect();
-            let root = paths.first().and_then(|root| root.canonicalize().ok());
-            let scripts = artifacts.iter().filter(|artifact| artifact.build_script);
-            let outputs = file_ids(&record.outputs);
-            for script in scripts.filter(|script| Some(&script.target) == root.as_ref()) {
-                let own = !script.files.is_disjoint(&outputs);
-                compiled_scripts.push((script, own, paths.clone()));
-            }
+            sources.extend(inputs.iter().map(|(input, _)| input.clone()));
             // Cargo writes such files too, without a unit.
             if let Some((package, renames_paths)) = unit(&file)? {
                 traceable &= !renames_paths;
+                let outputs = file_ids(&record.outputs);
+                let mut current = false;
                 for (index, artifact) in artifacts.iter().enumerate() {
                     if artifact.package == package && !artifact.files.is_disjoint(&outputs) {
                         seen.insert(index);
                         // A source without a known path could be anywhere.
                         traceable &= inputs.len() == record.inputs.len();
+                        current = true;
                     }
                 }
-                for input in &inputs {
+                for (input, _) in &inputs {
                     // What a build script generated follows from its own inputs. No edit to another
                     // file in an output directory is sure to be noticed.
                     traceable &= input.starts_with(&own)
                         || !is_under(input, &output_dirs) && selects(input, &package);
                 }
-            }
-            sources.extend(inputs);
-        }
-        for (script, own, paths) in &compiled_scripts {
-            // An earlier build can have compiled the script with other features. Without links to a
-            // file, Cargo copies the program, and nothing tells the records apart.
-            let known =
-                |(other, own, _): &(&LocalArtifact, bool, _)| *own && std::ptr::eq(*other, *script);
-            if *own || !compiled_scripts.iter().any(known) {
-                let read = output.scripts.entry(script.package.clone()).or_default();
-                let mut paths = paths.iter().cloned();
-                read.roots.extend(paths.next());
-                read.modules.extend(paths);
+                records.push(Record {
+                    package,
+                    inputs,
+                    current,
+                });
             }
         }
         if let Some(target) = targets.iter().find(|target| !sources.contains(**target)) {
@@ -242,7 +245,52 @@ impl BuildConfig {
             && seen.len() == artifacts.len()
             && !sources.iter().any(|source| replaces_macros(source));
         sources.retain(|source| !is_under(source, &output_dirs));
-        (output.sources, output.traceable) = (sources, traceable);
+        // Without a link to its artifact, any record of the target can be the one of this build.
+        let unseen = artifacts.iter().enumerate();
+        let unseen = unseen.filter(|(index, _)| !seen.contains(index));
+        let unseen: Vec<_> = unseen.map(|(_, artifact)| artifact).collect();
+        records.retain(|record| {
+            let describes = |artifact: &&LocalArtifact| {
+                let mut inputs = record.inputs.iter();
+                artifact.package == record.package
+                    && inputs.any(|(input, _)| *input == artifact.target)
+            };
+            record.current || unseen.iter().any(describes)
+        });
+        let mut compiled_by = BTreeMap::<_, BTreeSet<_>>::new();
+        for Record {
+            package, inputs, ..
+        } in records
+        {
+            let is_script = artifacts.iter().any(|artifact| {
+                // The crate root comes first. A test can compile the same file as a module.
+                let root = inputs.first().map(|(root, _)| root);
+                artifact.build_script
+                    && artifact.package == package
+                    && root == Some(&artifact.target)
+            });
+            if is_script {
+                let read = output.scripts.entry(package.clone()).or_default();
+                let mut named = inputs.iter().map(|(_, named)| named.clone());
+                read.roots.extend(named.next());
+                read.modules.extend(named);
+            }
+            for (real, named) in inputs {
+                if !sources.contains(&real) {
+                    continue;
+                }
+                let mut paths = follow(&named).0;
+                paths.insert(real);
+                paths.retain(|path| !is_rust(path) && !is_under(path, &output_dirs));
+                for path in paths {
+                    let packages = compiled_by.entry(path).or_default();
+                    packages.insert(package.clone());
+                }
+            }
+        }
+        output.sources = sources;
+        output.compiled_by = compiled_by;
+        output.traceable = traceable;
         Ok(())
     }
 }
@@ -275,6 +323,11 @@ impl ScriptInputs {
     }
 }
 
+/// Whether Ripple parses the file.
+fn is_rust(source: &Path) -> bool {
+    source.extension() == Some(OsStr::new("rs"))
+}
+
 /// The package that a dependency file belongs to, and [`Unit::renames_paths`].
 fn unit(dependencies: &Path) -> io::Result<Option<(PathBuf, bool)>> {
     let unit = match std::fs::read(dependencies.with_extension(UNIT_EXTENSION)) {
@@ -299,15 +352,15 @@ fn replaces_macros(source: &Path) -> bool {
     let text = bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
     text.and_then(can_replace_standard_macros)
         // Data from `include_bytes!` need not be Rust.
-        .unwrap_or(source.extension() == Some(OsStr::new("rs")))
+        .unwrap_or(is_rust(source))
 }
 
 /// Whether an edit outside every function of `source` selects `package`. It selects the package
 /// whose directory is nearest above the file, and the full suite if there is none. In a file that
-/// is no `.rs` file, Ripple sees no functions, and the edit can select only the tests with hits.
+/// is no `.rs` file, Ripple sees no functions, and a path rule can decide for one without hits.
 // @mara implements ADR-BASELINE-VALUE
 fn selects(source: &Path, package: &Path) -> bool {
-    if source.extension() != Some(OsStr::new("rs")) {
+    if !is_rust(source) {
         match std::fs::read(source) {
             // rustc accepts no other encoding.
             Ok(bytes) if !std::str::from_utf8(&bytes).is_ok_and(can_invoke_macros) => {}

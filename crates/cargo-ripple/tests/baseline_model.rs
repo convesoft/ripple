@@ -83,6 +83,7 @@ fn baseline(root: &str) -> Baseline {
         },
         inputs: snapshot.inputs,
         scripts: BuildScripts::default(),
+        compiled: BTreeMap::new(),
         tests: BTreeMap::from([(test_id("reads"), evidence)]),
     }
 }
@@ -129,6 +130,9 @@ fn each_kind_of_evidence_changes_the_identity() {
     };
 
     change("path base", &|b| b.path_base = "crates/io".into());
+    let compiled = |package: &str| BTreeMap::from([(path("src/io.in"), [package.into()].into())]);
+    change("compiled file", &|b| b.compiled = compiled("one"));
+    change("compiling package", &|b| b.compiled = compiled("two"));
     change("comparison revision", &|b| {
         b.refresh.revision = Some(revision('b'));
     });

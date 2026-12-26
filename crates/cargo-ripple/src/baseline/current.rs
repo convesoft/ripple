@@ -659,7 +659,7 @@ fn replace_root(text: &str, root: &str) -> String {
 }
 
 /// `path` as seen from `root`. Both are canonical.
-pub(super) fn relative(root: &Path, path: &Path) -> PathBuf {
+pub(crate) fn relative(root: &Path, path: &Path) -> PathBuf {
     let shared = root.components().zip(path.components());
     let shared = shared.take_while(|(one, other)| one == other).count();
     let up = root.components().skip(shared).map(|_| Component::ParentDir);

@@ -47,7 +47,7 @@ Run `cargo ripple collect --full --json`, change the value in the input from 1 t
 
 After the instrumented build, a collection reads the kept output of each build script for `rerun-if-changed` and rustc's dependency file for the modules of the script. The baseline stores these paths for each package, with a digest of each such file that no listing holds. A changed input selects the package of the script and its dependents with the cause `compile-time`, in addition to what the path selected before.
 
-The database format is now version 2, because it has the new tables `script` and `unlisted`. Move an older baseline away and collect again.
+The database format is version 2, which also holds the table `compiled` from `rpl-1daw9m`. This change adds the tables `script` and `unlisted`. Move an older baseline away and collect again.
 
 | Edited input | `main` c4a3343 selects | Now also selects |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ The database format is now version 2, because it has the new tables `script` and
 | `one/src/input.rs`, read as text | nothing | all of `app` |
 | `app/value.txt`, ignored by Git | nothing | all of `app` |
 
-Proof: `cargo nextest run -p cargo-ripple --test build_scripts`. All 9 tests failed on c4a3343 and pass now. `pnpm run checks` passed with 342 Rust tests and 29 Node tests.
+Proof: `cargo nextest run -p cargo-ripple --test build_scripts`. The 9 tests of the first version failed on c4a3343. All 15 tests pass now, after a merge with `main` at cb84c99.
 
 A review of 2583b51 found four more cases that left out a failing test, and one that selected too much. Each has a test in `tests/build_scripts.rs` that failed on 2583b51 and passes now:
 

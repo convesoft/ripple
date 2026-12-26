@@ -313,6 +313,7 @@ fn baseline(directory: &Path, context: Context, revision: Option<Revision>) -> B
         },
         inputs: snapshot.inputs,
         scripts: BuildScripts::default(),
+        compiled: BTreeMap::new(),
         tests: BTreeMap::from([
             (test_id("passes"), evidence(TestCoverage::Complete(hits))),
             (test_id("loses"), evidence(lost)),
