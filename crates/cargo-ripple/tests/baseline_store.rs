@@ -151,6 +151,10 @@ fn baseline(digit: char) -> Baseline {
             rust("src/empty.rs", ""),
             (path("Cargo.lock"), Input::Other(hash(7))),
         ]),
+        compiled: BTreeMap::from([(
+            path(OsStr::from_bytes(b"src/\xff.in")),
+            ["".into(), "../one".into()].into(),
+        )]),
         tests: tests
             .into_iter()
             .map(|(name, coverage, origin)| (test_id(name), TestEvidence { coverage, origin }))
@@ -251,8 +255,8 @@ fn a_file_of_another_format_is_neither_read_nor_replaced() {
     };
 
     // The check must come first. No table of the other version has to exist.
-    sql(&file, "PRAGMA user_version = 2; DROP TABLE snapshot;");
-    refuse(|error| matches!(error, StoreError::Version { found: 2, .. }));
+    sql(&file, "PRAGMA user_version = 1; DROP TABLE snapshot;");
+    refuse(|error| matches!(error, StoreError::Version { found: 1, .. }));
 
     fs::remove_file(&file).unwrap();
     sql(
@@ -276,6 +280,7 @@ fn loading_rejects_content_that_does_not_match_the_identity() {
         "UPDATE item SET name = 'other' WHERE name = 'place'",
         "DELETE FROM item_hit WHERE test = 0",
         "DELETE FROM function WHERE position = 0",
+        "DELETE FROM compiled WHERE package = x''",
         "UPDATE test SET coverage = 'complete' WHERE coverage = 'incomplete'",
         "UPDATE input SET path = x'2f657463'",
     ];
@@ -961,7 +966,7 @@ fn a_baseline_with_changes_beside_it_is_refused() {
     let (_directory, file) = directory();
     let original = large('a');
     let identity = publish(&file, &original, None).unwrap();
-    let wal = "PRAGMA journal_mode = WAL; PRAGMA user_version = 2;";
+    let wal = "PRAGMA journal_mode = WAL; PRAGMA user_version = 3;";
     // The small cache makes SQLite change the file before the transaction ends.
     let journal = "PRAGMA cache_size = 1; BEGIN; DELETE FROM input;";
     for (sql, suffix) in [(wal, "-wal"), (journal, "-journal")] {

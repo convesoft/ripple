@@ -5,6 +5,7 @@
 //! eligible tests only when the answer needs one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use crate::PackageName;
 use crate::baseline::{Baseline, Gaps, TestCoverage};
@@ -92,7 +93,8 @@ pub enum Effect<'a> {
     Tests,
     Packages {
         causes: BTreeSet<Cause>,
-        /// The package of the path and the local packages that depend on it.
+        /// The package of the path, those that compile it if it is no Rust file, and the local
+        /// packages that depend on them.
         packages: BTreeSet<&'a PackageName>,
     },
     Unbounded {
@@ -105,7 +107,7 @@ pub enum Effect<'a> {
 pub enum Cause {
     /// A version of the file does not parse.
     Unparsed,
-    /// Code outside every function differs.
+    /// Code outside every function differs, or a compiled file that Ripple does not parse.
     OutsideFunctions,
     /// Unchanged code can resolve a name to a new function.
     AddedFunction,
@@ -285,22 +287,38 @@ impl<'a> Effects<'a> {
                     causes.insert(Cause::CompileTime);
                 }
             }
+            let has_hits = covered.contains_key(path);
+            // Without hits, a compiled file can be data, and a rule can explain it.
+            let explained = !has_hits && comparison.explained.contains(path);
+            let compiled = baseline.compiled.get(path).filter(|_| !explained);
+            compiling.extend(compiled.into_iter().flatten().map(PathBuf::as_path));
             let bounded = match change.rust() {
                 Some(rust) if rust.is_empty() => Effect::Harmless,
                 Some(_) => Effect::Tests,
-                None if covered.contains_key(path) => Effect::Tests,
-                None if comparison.context_files.contains(path) => Effect::Harmless,
+                None if has_hits || comparison.context_files.contains(path) => {
+                    causes.extend(compiled.map(|_| Cause::OutsideFunctions));
+                    match has_hits {
+                        true => Effect::Tests,
+                        false => Effect::Harmless,
+                    }
+                }
                 None => {
-                    if !comparison.explained.contains(path) {
+                    if !explained {
                         causes.insert(Cause::Unexplained);
                     }
                     Effect::Tests
                 }
             };
-            let effect = match comparison.packages.directory_of(path) {
+            let directory = comparison.packages.directory_of(path);
+            // Hits show that the file is code, and the build shows which packages compile it.
+            let known = has_hits
+                && compiled.is_some()
+                && causes == BTreeSet::from([Cause::OutsideFunctions]);
+            let effect = match directory {
                 _ if causes.is_empty() => bounded,
-                Some(directory) => {
-                    compiling.insert(directory);
+                None if !known => Effect::Unbounded { causes },
+                _ => {
+                    compiling.extend(directory);
                     let packages = compiling.into_iter();
                     let packages = packages
                         .flat_map(|directory| comparison.packages.with_dependents(directory));
@@ -309,7 +327,6 @@ impl<'a> Effects<'a> {
                         packages: packages.collect(),
                     }
                 }
-                None => Effect::Unbounded { causes },
             };
             let (covering, programs) = covered.remove(path).unwrap_or_default();
             let effect = PathEffect {

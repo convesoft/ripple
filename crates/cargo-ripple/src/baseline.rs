@@ -2,7 +2,7 @@
 //! publishes whole.
 
 mod context;
-mod current;
+pub(crate) mod current;
 pub(crate) mod fit;
 pub(crate) mod history;
 mod identity;
@@ -26,7 +26,7 @@ use crate::nextest::TestId;
 use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 // @mara implements ADR-BASELINE-VALUE
 #[derive(Clone, Debug)]
@@ -38,6 +38,12 @@ pub struct Baseline {
     pub refresh: Refresh,
     /// Every input at the last successful refresh. Changes are found against these.
     pub inputs: BTreeMap<SourcePath, Input>,
+    /// Every input that the last refresh compiled and that Ripple does not parse as Rust, with the
+    /// directories of the packages that compile it, as in [`LocalPackages`]. A symbolic link on the
+    /// way to a compiled file counts as one.
+    ///
+    /// [`LocalPackages`]: crate::config::LocalPackages
+    pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,
     pub tests: BTreeMap<TestId, TestEvidence>,
 }
 
