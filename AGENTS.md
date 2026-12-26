@@ -38,7 +38,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 ### Issues
 
 - Track non-trivial work in `.zban/` with zban MCP, falling back to the CLI. Give each issue one outcome and name the Mara IDs it implements.
-- Skip issues tagged `maintainer` or `deferred`. Get maintainer approval for changes to scope, user-visible behavior, persisted formats, accepted items, data safety, or security requirements.
+- Skip issues tagged `maintainer` or `deferred`. Get maintainer approval for product decisions: scope, user-visible behavior, the contract of a released format, data safety, and security requirements. The lead decides the rest and reports it, including wording of accepted items that follows an approved decision and format changes before the first release.
 - When approval is pending, file the question and your recommendation in a blocking issue tagged `maintainer`. Return your issue to `todo` and continue with other work.
 - Before closing, record what changed, the proof command and verdict, and approaches you ruled out. Link deferred work with `--discovered-from`.
 
@@ -68,7 +68,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 For approved work, you may push the issue branch, open a PR, and enable auto-merge without another prompt. Honor requests to stop at a draft, review, or local change.
 
 1. Run `pnpm run checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
-2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive.
+2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive. Exempt: a pull request that changes only `.zban/`, unless it adds an issue or changes the scope of one.
 3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat checks and review.
 4. Follow the PR through merge and check the CI run on `main`. If the combined changes break `main`, prioritize a fix or revert through a new PR.
 
