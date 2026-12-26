@@ -14,15 +14,15 @@ On each machine, choose **Import from t3.json** in Ripple's T3 Code project sett
 
 When T3 Code creates a worktree, it runs the saved copy and waits for it to finish before starting the agent. If setup didn't run, run `pnpm install --frozen-lockfile` once in the new worktree.
 
-Build with `pnpm exec nx build cargo-ripple`. Run Rust tasks through Nx and `@convesoft/nx-rust`. Berth hooks apply the [checkout rules](.berth.toml).
+Build with `pnpm nx build cargo-ripple`. Run Rust tasks through Nx and `@convesoft/nx-rust`. Berth hooks apply the [checkout rules](.berth.toml).
 
 Register every skill command in [t3.json](t3.json) with `/set-up-project-commands`. Durations are approximate.
 
 | Name | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
 | `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
-| `test` | `pnpm run test`. The Node tests also need Git, npm, `strip`, and `tar`. | 3 min, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
-| `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 1 s | None | None |
+| `test` | `pnpm run test`. The Node tests also need Git, npm, `strip`, and `tar`. | 90 s with a warm build, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and from Node at `target/node-test/ripple.xml` |
+| `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 3 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
 
 ## Verification
@@ -30,7 +30,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the JUnit report to confirm which cases ran.
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
-- Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm exec mara`).
+- Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
 - Run `pnpm run checks` before hand-in. It combines the three registered commands.
 
 ## Work & intent tracking
@@ -44,7 +44,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 ### Mara
 
-- Read and edit `docs/` with Mara MCP. Use the CLI where a skill names a command. [package.json](package.json) pins the Mara release that validates this project, and `pnpm exec mara` runs it. An installed Mara must be `0.4.1-rc.3` or newer.
+- Read and edit `docs/` with Mara MCP. Use the CLI where a skill names a command. [package.json](package.json) pins the Mara release that validates this project, and `pnpm mara` runs it. An installed Mara must be `0.4.1-rc.3` or newer.
 - Before editing, run `mara query view file-grounding --input path=<repo-relative-path>`. If empty, try the parent directory and `mara search <term>`. For a known ID, use `mara query view grounding --id <ID>`. Read each item with `mara get <ID>`.
 - Keep goals, requirements, decisions, and risks in `docs/**/*.mara.md`. List every page in the index. Link to the docs from the README, this guide, and issues.
 - Track open questions as bullets under `## Open questions` on the topic page. Remove each bullet when settled.
