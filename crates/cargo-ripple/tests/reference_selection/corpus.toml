@@ -1,0 +1,226 @@
+# The edits of `reference_selection.rs`. Each one starts from a workspace beside this file, with a
+# collected baseline, and must make at least one test fail there. Do not write down which one: the
+# check finds out with a full run of nextest.
+#
+# `name` is unique, and `workspace` names the directory. Give one of these changes:
+#
+#   file, replace, with   Replace text that occurs once in the file.
+#   file, write           Write a new file.
+#   file, link            Lead a symbolic link elsewhere.
+#   environment           Set variables for `select` and for the full run.
+#
+# `known-miss` names the open `issue` about affected tests that `select` leaves out here, and exactly
+# those `tests`, each as `<nextest binary ID> <name>`. The check fails if it leaves out another one,
+# or if a listed one is selected or passes. Remove such an entry, and the key with the last one.
+#
+# The workspaces run side by side. In each, `manifest.toml` stands for `Cargo.toml`, or Nx would list
+# the packages as projects of this repository. `lib.rs.txt` stands for `lib.rs`, and so on, or Mara
+# would count the tests as tests of this repository. The changes give the real names. Edits can share a package unless something else in it
+# selects the tests that one of them must select. A file that two packages compile, or another macro
+# under the name of a standard one, does so for every test with a `thread_local!` of its workspace.
+
+# Functions and the code around them
+
+[[edit]]
+name = "function"
+workspace = "rust"
+file = "crates/base/src/arithmetic.rs"
+replace = "value + 1"
+with = "value + 2"
+
+[[edit]]
+name = "line shift under line!()"
+workspace = "rust"
+file = "crates/base/src/arithmetic.rs"
+replace = "pub fn position"
+with = "\npub fn position"
+
+[[edit]]
+name = "constant of a dependency"
+workspace = "rust"
+file = "crates/base/src/limits.rs"
+replace = "LIMIT: u8 = 4"
+with = "LIMIT: u8 = 5"
+
+[[edit]]
+name = "const fn behind a constant"
+workspace = "rust"
+file = "crates/base/src/limits.rs"
+replace = "value * 2"
+with = "value * 3"
+
+[[edit]]
+name = "macro of a dependency"
+workspace = "rust"
+file = "crates/base/src/lib.rs"
+replace = "        1\n"
+with = "        2\n"
+
+[[edit]]
+name = "method that hides a trait method"
+workspace = "rust"
+file = "crates/base/src/shapes.rs"
+replace = "pub struct Square;"
+with = "pub struct Square;\n\nimpl Square {\n    pub fn size(&self) -> u8 {\n        2\n    }\n}"
+
+[[edit]]
+name = "method that replaces a trait default"
+workspace = "rust"
+file = "crates/base/src/shapes.rs"
+replace = "impl Size for Square {}"
+with = "impl Size for Square {\n    fn size(&self) -> u8 {\n        2\n    }\n}"
+
+[[edit]]
+name = "thread_local! variable"
+workspace = "rust"
+file = "crates/local/src/lib.rs"
+replace = "Cell::new(1)"
+with = "Cell::new(2)"
+
+[[edit]]
+name = "line shift under #[track_caller]"
+workspace = "rust"
+file = "crates/tracked/src/lib.rs"
+replace = "fn position"
+with = "\nfn position"
+known-miss = { issue = "rpl-zwftwa", tests = ["tracked reads"] }
+
+[[edit]]
+name = "line shift under a renamed macro"
+workspace = "compile"
+file = "crates/renamed/src/lib.rs"
+replace = "fn position"
+with = "\nfn position"
+known-miss = { issue = "rpl-2q5gf8", tests = ["renamed reads"] }
+
+# Files that the compiler reads
+
+[[edit]]
+name = "constant in an included file without the extension rs"
+workspace = "rust"
+file = "crates/included/src/defs.in"
+replace = "LIMIT: u8 = 1"
+with = "LIMIT: u8 = 2"
+
+[[edit]]
+name = "link to a Rust file"
+workspace = "rust"
+file = "crates/linked/src/chosen.rs"
+link = "two.rs"
+
+[[edit]]
+name = "constant in a Rust file that another package compiles"
+workspace = "files"
+file = "crates/lender/src/code.rs"
+replace = "= 1"
+with = "= 2"
+known-miss = { issue = "rpl-1b88wc", tests = ["borrower compiles_by_include", "borrower compiles_by_path"] }
+
+[[edit]]
+name = "function in a Rust file that another package reads with include_str!"
+workspace = "files"
+file = "crates/lender/src/text.rs"
+replace = "{ 1 }"
+with = "{ 2 }"
+known-miss = { issue = "rpl-xa88h9", tests = ["borrower reads_text"] }
+
+[[edit]]
+name = "compiled file that a path rule matches"
+workspace = "rust"
+file = "crates/ruled/src/value.txt"
+replace = "1"
+with = "2"
+
+# Code that runs while other code compiles
+
+[[edit]]
+name = "file of another package that a build script reads"
+workspace = "compile"
+file = "crates/generator/key.txt"
+replace = "1"
+with = "2"
+
+[[edit]]
+name = "Rust file that a build script reads without naming it"
+workspace = "compile"
+file = "crates/parsed/src/table.rs"
+replace = "{ 1 }"
+with = "{ 2 }"
+known-miss = { issue = "rpl-1zfnmr", tests = ["parsed reads"] }
+
+[[edit]]
+name = "variable that a build script names"
+workspace = "compile"
+environment = { REFERENCE_KEY = "2" }
+known-miss = { issue = "rpl-5pmrm6", tests = ["configured reads"] }
+
+[[edit]]
+name = "build script"
+workspace = "compile"
+file = "crates/scripted/build.rs"
+replace = "key.trim()"
+with = "key.trim().len() + 1"
+
+[[edit]]
+name = "procedural macro"
+workspace = "compile"
+file = "crates/maker/src/lib.rs"
+replace = "{}u8"
+with = "1 + {}u8"
+
+[[edit]]
+name = "function that a build script and a procedural macro call"
+workspace = "compile"
+file = "crates/generator/src/lib.rs"
+replace = "    1\n"
+with = "    2\n"
+known-miss = { issue = "rpl-d90dkr", tests = ["expanded reads", "generated reads"] }
+
+# Files that tests read, and the configuration
+
+[[edit]]
+name = "file that a test reads"
+workspace = "files"
+file = "crates/data/table.txt"
+replace = "1"
+with = "2"
+
+[[edit]]
+name = "new file in a directory that a test lists"
+workspace = "files"
+file = "crates/data/cases/two.txt"
+write = "1"
+
+[[edit]]
+name = "file outside every package that a test reads"
+workspace = "files"
+file = "shared/limit.txt"
+replace = "1"
+with = "2"
+
+[[edit]]
+name = "default feature"
+workspace = "rust"
+file = "crates/base/Cargo.toml"
+replace = "default = []"
+with = "default = [\"big\"]"
+
+[[edit]]
+name = "order of the setup scripts"
+workspace = "files"
+file = ".config/nextest.toml"
+replace = '''
+[scripts.setup.first]
+command = ["sh", "-c", 'echo ORDER=first >> "$NEXTEST_ENV"']
+
+[scripts.setup.second]
+command = ["sh", "-c", 'echo ORDER=second >> "$NEXTEST_ENV"']
+'''
+with = '''
+[scripts.setup.second]
+command = ["sh", "-c", 'echo ORDER=second >> "$NEXTEST_ENV"']
+
+[scripts.setup.first]
+command = ["sh", "-c", 'echo ORDER=first >> "$NEXTEST_ENV"']
+'''
+known-miss = { issue = "rpl-f2xs4w", tests = ["prepared order"] }
