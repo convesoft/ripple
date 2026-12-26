@@ -24,6 +24,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 | `test` | `pnpm run test`. Vitest runs the Node tests, which also need Git, npm, `strip`, and `tar`. | 90 s with a warm build, or 30 s if only the Node tests run | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and JSON from Vitest at `target/node-test/ripple.json` |
 | `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 3 s | None | None |
 | `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
+| `checks` | `pnpm run checks` runs the three commands above without the Nx cache. After the tests, [check-verification.sh](scripts/check-verification.sh) checks their results and looks for lost checks. | 3 min | Same as `test` | Same as `test` |
 
 ## Verification
 
@@ -32,7 +33,7 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
-- Run `pnpm run checks` before hand-in. It combines the three registered commands.
+- Run `git fetch origin` and `pnpm run checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run.
 
 ## Work & intent tracking
 

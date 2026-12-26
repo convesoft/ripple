@@ -3,6 +3,7 @@
     { "name": "test", "command": "pnpm run test" },
     { "name": "check", "command": "pnpm run check" },
     { "name": "check:assumptions", "command": "pnpm run check:assumptions" },
+    { "name": "checks", "command": "pnpm run checks" },
     {
       "name": "Install dependencies",
       "command": "pnpm install --frozen-lockfile",
