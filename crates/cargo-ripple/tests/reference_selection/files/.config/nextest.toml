@@ -1,0 +1,11 @@
+experimental = ["setup-scripts"]
+
+[scripts.setup.first]
+command = ["sh", "-c", 'echo ORDER=first >> "$NEXTEST_ENV"']
+
+[scripts.setup.second]
+command = ["sh", "-c", 'echo ORDER=second >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = "package(prepared)"
+setup = ["first", "second"]
