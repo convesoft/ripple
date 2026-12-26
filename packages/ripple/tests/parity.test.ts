@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { after, before, test } from "node:test";
+import { afterAll, beforeAll, test } from "vitest";
 
 import type { RunOptions } from "../src/index.ts";
 import {
@@ -26,7 +26,7 @@ let ripple: Ripple;
 let workspace: Workspace;
 let options: RunOptions & { output: "ignore"; cwd: string };
 
-before(() => {
+beforeAll(() => {
   scratch = scratchDirectory();
   consumer = installPacked(scratch);
   ripple = consumer.load();
@@ -34,7 +34,7 @@ before(() => {
   options = { cwd: workspace.directory, env: workspace.env, output: "ignore" };
 });
 
-after(() => remove(scratch));
+afterAll(() => remove(scratch));
 
 /** The report without the time, which differs between two calls. */
 function timeless(report: unknown): unknown {

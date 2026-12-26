@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { after, before, beforeEach, test } from "node:test";
+import { afterAll, beforeAll, beforeEach, test } from "vitest";
 
 import type { InspectOptions, SelectedTest, SelectReport } from "../src/index.ts";
 import {
@@ -55,7 +55,7 @@ let ripple: Ripple;
 let workspace: Workspace;
 let options: InspectOptions & { cwd: string; nextestArgs: string[]; output: "ignore" };
 
-before(async () => {
+beforeAll(async () => {
   scratch = scratchDirectory();
   ripple = installPacked(scratch).load();
   workspace = new Workspace(scratch);
@@ -71,7 +71,7 @@ before(async () => {
   await collect();
 });
 beforeEach(() => write(workspace.directory, FILES));
-after(() => remove(scratch));
+afterAll(() => remove(scratch));
 
 function cargo(...args: string[]) {
   return spawnSync("cargo", args, { cwd: workspace.directory, env: workspace.env, encoding: "utf8" });
