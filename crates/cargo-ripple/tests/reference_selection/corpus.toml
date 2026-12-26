@@ -83,7 +83,28 @@ workspace = "rust"
 file = "crates/tracked/src/lib.rs"
 replace = "fn position"
 with = "\nfn position"
-known-miss = { issue = "rpl-zwftwa", tests = ["tracked reads"] }
+
+[[edit]]
+name = "line shift under calls to #[track_caller] of another package"
+workspace = "rust"
+file = "crates/positions/src/calls.rs"
+replace = "use tracked::here"
+with = "\nuse tracked::here"
+
+[[edit]]
+name = "line shift under constants that call #[track_caller]"
+workspace = "rust"
+file = "crates/positions/src/constants.rs"
+replace = "use tracked::constant"
+with = "\nuse tracked::constant"
+
+[[edit]]
+name = "line shift under ? that calls #[track_caller]"
+workspace = "rust"
+file = "crates/converted/src/lib.rs"
+replace = "fn convert"
+with = "\nfn convert"
+known-miss = { issue = "rpl-r45g29", tests = ["converted reads"] }
 
 [[edit]]
 name = "line shift under a renamed macro"

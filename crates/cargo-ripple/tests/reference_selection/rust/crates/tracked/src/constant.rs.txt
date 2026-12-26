@@ -1,0 +1,4 @@
+#[track_caller]
+pub const fn constant() -> u32 {
+    std::panic::Location::caller().line()
+}

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use cargo_ripple::items::changes::{PositionEvidence, SourceChanges, Uncertainty};
+use cargo_ripple::items::names::WorkspaceNames;
 use cargo_ripple::items::rust::{Reach, RustSource};
 use cargo_ripple::items::{ItemId, SourcePath};
 
@@ -390,6 +391,113 @@ fn a_line_shift_is_uncertain_only_where_code_can_observe_it() {
             diff(text, &format!("{text}\n// A comment.\n")).is_empty(),
             "{text}"
         );
+    }
+}
+
+/// Compare two versions of `src/lib.rs` in a workspace whose other file does not change.
+fn diff_beside(other: &str, before: &str, after: &str) -> SourceChanges {
+    let parse = |text: &str| {
+        let names = WorkspaceNames::of([other, text].map(str::as_bytes).iter().copied());
+        let path = SourcePath::new("src/lib.rs").unwrap();
+        let source = RustSource::parse_in(path, text.as_bytes(), &names);
+        assert!(source.items.is_ok(), "{:?}", source.items);
+        source
+    };
+    SourceChanges::between(Some(&parse(before)), Some(&parse(after)))
+}
+
+fn moved(item: Option<&str>) -> SourceChanges {
+    uncertain([Uncertainty::Position {
+        item: item.map(id),
+        evidence: PositionEvidence::Explicit,
+    }])
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_line_shift_shows_in_code_that_names_a_function_that_reports_its_caller() {
+    let here = "#[track_caller] pub fn here() -> u32 { 1 }\n\
+                trait T { #[track_caller] fn by<F: Fn(u8)>(&self, f: F); }";
+    for (code, expected) in [
+        ("const X: u32 = here();", moved(None)),
+        ("const X: bool = matches!(here(), 3);", moved(None)),
+        ("impl S { const X: u32 = other::here(); }", moved(None)),
+        ("static X: [u8; other::here()] = [];", moved(None)),
+        ("fn f() { let line = here(); }", moved(Some("f"))),
+        ("fn f() { vec![here()]; }", moved(Some("f"))),
+        ("fn f() { format!(\"{}\", here()); }", moved(Some("f"))),
+        ("fn f() { write!(w, \"{}\", here()); }", moved(Some("f"))),
+        ("fn f() { assert_eq!(here(), 3); }", moved(Some("f"))),
+        ("fn f() { r#here(); }", moved(Some("f"))),
+        ("fn f() { here::<u8>(); }", moved(Some("f"))),
+        ("fn f() { 0..here(); }", moved(Some("f"))),
+        ("fn f() { value.by(1); }", moved(Some("f"))),
+        ("fn f() { value.by::<u8>(1); }", moved(Some("f"))),
+        ("fn f() { T::by(&value, 1); }", moved(Some("f"))),
+        ("fn f() { let g = here; g(); }", moved(Some("f"))),
+        ("fn f() { apply(here); }", moved(Some("f"))),
+        // An import and a declaration call nothing.
+        ("use other::here; fn f() {}", uncertain([])),
+        ("mod here {} trait T { fn here(); }", uncertain([])),
+        ("fn f() { there(); }", uncertain([])),
+        // `here` takes no `self`, so this method is another one.
+        ("fn f() { value.here(); }", uncertain([])),
+        // A field, a module, and a variable.
+        ("fn f() { S { here: 1 }.here; }", uncertain([])),
+        ("fn f() { here::other(); }", uncertain([])),
+        ("fn f(here: u8) { g(here); }", uncertain([])),
+        ("fn f() { let (here, _) = g(); vec![here]; }", uncertain([])),
+        ("fn f() { let here = here(); }", moved(Some("f"))),
+        ("const X: fn(u8) = |here| g(here);", uncertain([])),
+    ] {
+        let shifted = format!("\n{code}");
+        assert_eq!(diff_beside(here, code, &shifted), expected, "{code}");
+        assert!(diff_beside("", code, &shifted).is_empty(), "{code}");
+    }
+
+    // The call moves, although the name does not.
+    for (before, after) in [
+        ("{ <S as T>::here() }", "{<S as T> ::here() }"),
+        ("{ let g = here; g(); }", "{ let g = here;\ng(); }"),
+    ] {
+        let function = |body| format!("fn f() {body}");
+        let changes = diff_beside(here, &function(before), &function(after));
+        assert_eq!(changes, moved(Some("f")), "{after}");
+    }
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
+    let call = "fn f() { here(); }";
+    let shifted = format!("\n{call}");
+    for definition in [
+        "#[track_caller] #[inline] pub(crate) const unsafe extern \"C\" fn here() {}",
+        "#[cfg_attr(unix, inline, cfg_attr(unix, track_caller))] fn here() {}",
+        "fn here() { #![allow(unused)] #![track_caller] }",
+        "fn outer() { #[track_caller] fn here() {} }",
+        "trait T { #[track_caller] fn here(&self); }",
+        "impl T for S { #[track_caller] fn here(&self) {} }",
+        "macro_rules! define { () => { #[track_caller] fn here() {} } }",
+        "#!/usr/bin/env don't\n#[track_caller] fn here() {}",
+        "\u{feff}#![allow(unused)] #[track_caller] fn r#here() {}",
+        "#[track_caller] fn there() {} pub use there as here;",
+        // The second import uses the name from the first.
+        "use a::{b::{second as here}}; use a::{first as second}; #[track_caller] fn first() {}",
+    ] {
+        let changes = diff_beside(definition, call, &shifted);
+        assert_eq!(changes, moved(Some("f")), "{definition}");
+    }
+    for definition in [
+        "fn here() {}",
+        "#[track_caller] fn there() {} fn here() {}",
+        "#[doc = \"track_caller\"] fn here() {}",
+        "#[track_caller] fn there() {} fn g() { there as here; }",
+        "#[track_caller] fn there() {} use there as _;",
+        "#[track_caller] fn there(",
+    ] {
+        let changes = diff_beside(definition, call, &shifted);
+        assert!(changes.is_empty(), "{definition}");
     }
 }
 

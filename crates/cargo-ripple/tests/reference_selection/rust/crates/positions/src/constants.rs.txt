@@ -1,0 +1,14 @@
+use tracked::constant::constant;
+
+const LINE: u32 = constant();
+const MATCHES: bool = matches!(constant(), 4);
+
+#[test]
+fn a_constant() {
+    assert_eq!(LINE, 3);
+}
+
+#[test]
+fn a_constant_with_matches() {
+    assert!(MATCHES);
+}

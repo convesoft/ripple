@@ -14,6 +14,21 @@ Coverage tells us which functions a test ran. A hash tells us whether a function
 
 For example, an ordinary comment above `search` moves its lines. Its hash stays the same. Replacing `<` with `<=` in the function changes the hash and selects tests that ran `search`.
 
+Two versions of unchanged code differ if the code moved and can observe its position. `line!()`, `column!()`, `Location`, and a macro that Ripple does not know show this in the code itself. A call to a `#[track_caller]` function does not, because the attribute can stand in another file or package. So Ripple first gathers the names of all functions and methods with this attribute from the Rust files of the workspace, and then reads each file with these names.
+
+- The attribute counts inside `cfg_attr`, at the start of the body, on the declaration of a trait method, and on an implementation. Names that `use a as b` gives also count, through several imports if needed.
+- Ripple compares names, not what they resolve to, so another function of the same name only selects more tests. A method call counts only if a function of that name takes `self`. A field does not count, nor does a variable of the function, unless the code calls the name.
+- A function that uses one of them counts as moved when any of its tokens moved. The call can stand apart from the name, as in `let f = here;`. A function pointer reports the definition, so a definition names itself.
+- Outside functions, only expressions count, such as the value of a constant. An import or a declaration calls nothing.
+
+In Mara at `1647e40a`, 592 of 3,996 functions gain a position through this, 491 of them in test files. Counting every place where the name stands would give 1,117, because helpers have names such as `check` and `replace`.
+
+These calls stay unnoticed after a line shift:
+
+- `#[track_caller]` functions of the standard library, such as `unwrap`, and of external crates. Counting `unwrap` would select almost every test after a line shift, usually for the line in a panic message.
+- Calls that name no method: operators, `?`, `into()`, and `for`.
+- Functions whose name or attribute comes from a macro, and those in generated code or in a file without the extension `rs`.
+
 Git line ranges need the original revision. Hashing whole files would also rerun tests of unrelated functions. A hash alone cannot tell two methods with identical bodies apart.
 
 ---

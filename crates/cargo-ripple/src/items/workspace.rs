@@ -24,6 +24,7 @@ use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
 use super::changes::SourceChanges;
+use super::names::WorkspaceNames;
 use super::rust::RustSource;
 use super::{ItemHash, SourcePath};
 use crate::baseline::store::BaselineFiles;
@@ -157,16 +158,27 @@ impl WorkspaceSnapshot {
         }
 
         let (mut inputs, mut baseline_files) = (BTreeMap::new(), BTreeSet::new());
+        let mut sources = Vec::new();
         for file in files {
             let Some(path) = file.strip_prefix(&root).ok().and_then(SourcePath::new) else {
                 continue;
             };
             if baseline.is_some_and(|baseline| baseline.contains(&file)) {
                 baseline_files.insert(path);
-            } else if let Some(input) = Input::read(&file, &path)? {
-                inputs.insert(path, input);
+            } else if let Some((kind, bytes)) = Input::content(&file)? {
+                if kind != b'l' && file.extension() == Some(OsStr::new("rs")) {
+                    sources.push((path, bytes));
+                } else {
+                    inputs.insert(path, Input::Other(Input::digest(kind, &bytes)));
+                }
             }
         }
+        // What a file can observe depends on names that other files define.
+        let names = WorkspaceNames::of(sources.iter().map(|(_, bytes)| bytes.as_slice()));
+        inputs.extend(sources.into_iter().map(|(path, bytes)| {
+            let source = RustSource::parse_in(path.clone(), &bytes, &names);
+            (path, Input::Rust(source))
+        }));
         Ok(Self {
             workspace: relative.to_path_buf(),
             root,
@@ -289,20 +301,8 @@ fn git_listing(
 }
 
 impl Input {
-    /// `None` when no file or link exists at the path.
-    fn read(file: &Path, path: &SourcePath) -> Result<Option<Self>, SnapshotError> {
-        let content = Self::content(file)?;
-        Ok(content.map(|(kind, bytes)| {
-            if kind != b'l' && file.extension() == Some(OsStr::new("rs")) {
-                Self::Rust(RustSource::parse(path.clone(), &bytes))
-            } else {
-                Self::Other(Self::digest(kind, &bytes))
-            }
-        }))
-    }
-
     /// The bytes behind a path and their kind: `l` for the target of a link that leads to no
-    /// regular file, `x` for an executable file, and `f` for any other file.
+    /// regular file, `x` for an executable file, and `f` for any other file. `None` when no file or link exists there.
     fn content(file: &Path) -> Result<Option<(u8, Vec<u8>)>, SnapshotError> {
         let absent = |error: &io::Error| {
             matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
