@@ -1188,6 +1188,79 @@ fn only_the_output_settings_of_a_setup_script_are_no_input() {
 }
 
 // @mara verifies REQ-CONTEXT
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn only_the_order_of_the_setup_scripts_counts() {
+    let project = Project::new();
+    let root = project.root();
+    let own = root.join(".config/nextest.toml");
+    let tool = |name: &str| project.dir.path().join(format!("{name}.toml"));
+    let options = ["one", "two"].map(|name| {
+        let path = tool(name);
+        format!("--tool-config-file={name}:{}", path.display())
+    });
+    let [one, two] = options.each_ref().map(String::as_str);
+    let differ = |before: &Context, args: &[&str]| {
+        let differences = project.context(&root, args).differences(before);
+        let names = differences.iter().map(|found| found.input.clone());
+        names.collect::<Vec<_>>()
+    };
+
+    // Nextest still accepts the old name of the table.
+    for table in ["scripts.setup", "script"] {
+        let script = |name: &str| format!("[{table}.'{name}']\ncommand = '{name}'\n");
+        let (a, b) = (script("a"), script("b"));
+        write(&root, &own, &format!("{a}{b}"));
+        let before = project.context(&root, &[]);
+        write(&root, &own, &format!("{b}{a}"));
+        assert_eq!(differ(&before, &[]), [InputName::NextestProfile], "{table}");
+        // Nextest puts a script at the place of its own table, not of one below it.
+        let below = format!("[{table}.a.junit]\nstore-success-output = true\n");
+        write(&root, &own, &format!("{below}{b}{a}"));
+        assert_eq!(differ(&before, &[]), [InputName::NextestProfile], "{table}");
+        write(&root, &own, &format!("# Comment\n{a}\n{b}"));
+        assert_eq!(differ(&before, &[]), [], "{table}");
+
+        let (a, b) = (script("@tool:one:a"), script("@tool:one:b"));
+        fs::write(tool("one"), format!("{a}{b}")).unwrap();
+        fs::write(tool("two"), script("@tool:two:a")).unwrap();
+        let before = project.context(&root, &[one, two]);
+        assert_eq!(differ(&before, &[one, two]), [], "{table}");
+        // Nextest starts the scripts of the last tool first.
+        assert_eq!(
+            differ(&before, &[two, one]),
+            [InputName::NextestProfile],
+            "{table}"
+        );
+        fs::write(tool("one"), format!("{b}{a}")).unwrap();
+        assert_eq!(
+            differ(&before, &[one, two]),
+            [InputName::NextestProfile],
+            "{table}"
+        );
+    }
+
+    // The same tables and keys in another order.
+    let scripts = "[scripts.setup.b]\ncommand = 'b'\n[scripts.setup.a]\ncommand = 'a'\n";
+    let text = format!(
+        "[test-groups.one]\nmax-threads = 1\n[test-groups.two]\nmax-threads = 2\n\
+         [scripts.wrapper.x]\ncommand = 'x'\n[scripts.wrapper.y]\ncommand = 'y'\n{scripts}\
+         [profile.default]\nfail-fast = false\nslow-timeout = '9s'\n[profile.ci]\nfail-fast = true\n"
+    );
+    let other = "[profile.ci]\nfail-fast = true\n\
+                 [profile.default]\nslow-timeout = '9s'\nfail-fast = false\n\
+                 [scripts.setup.b]\ncommand = 'b'\n[scripts.wrapper.y]\ncommand = 'y'\n\
+                 [scripts.setup.a]\ncommand = 'a'\n[scripts.wrapper.x]\ncommand = 'x'\n\
+                 [test-groups.two]\nmax-threads = 2\n[test-groups.one]\nmax-threads = 1\n";
+    write(&root, &own, &text);
+    fs::write(tool("one"), &text).unwrap();
+    let before = project.context(&root, &[one]);
+    write(&root, &own, other);
+    fs::write(tool("one"), other).unwrap();
+    assert_eq!(differ(&before, &[one]), []);
+}
+
+// @mara verifies REQ-CONTEXT
 #[test]
 fn the_line_endings_of_the_lockfile_do_not_count() {
     let mut project = Project::new();

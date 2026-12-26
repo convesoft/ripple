@@ -223,4 +223,3 @@ command = ["sh", "-c", 'echo ORDER=second >> "$NEXTEST_ENV"']
 [scripts.setup.first]
 command = ["sh", "-c", 'echo ORDER=first >> "$NEXTEST_ENV"']
 '''
-known-miss = { issue = "rpl-f2xs4w", tests = ["prepared order"] }
