@@ -55,18 +55,18 @@ First failures count from the start of the tests. The runs of one case differed 
 
 With the 7.5 s before the tests, the mean wait falls from 9.8 to 8.7 s, and the median by 0.1 s. An order can remove at most 1.7 s of the mean, which is 17 %. Real runs of the four faults above were 0 to 1.5 s from the simulation.
 
-- **Why today is good:** nextest sorts by package, binary and test. The unit tests of `mara` run early and find many faults. The unit tests of `mara-engine` start after about 700 tests of `mara`, which explains the 8.3 s.
+- **Why today is good:** nextest sorts by package, binary and test. The unit tests of `mara` run early and find many faults. The 8.3 s come from a test of `mara::fix`, the 191st to finish of the 637 selected. A unit test of `mara-engine` catches the same fault within 0.04 s, but runs only after the 526 selected tests of `mara`.
 - **Why short first is slow:** tests of up to 19 s start last, when little else is left to run beside them.
 - **Why one fault gets worse:** its only failing test takes 5 to 7 s and covers much code, so both orders start it late.
 - **End of the command:** nextest prints a failure at once, but by default waits for the running tests. In the simulation, the end after a failure falls from 9.1 s to 5.0 s with few functions first, and to 0.7 s with short first. `--max-fail=1:immediate` achieves this without a new order: `init-existing` ended after 2.7 s instead of 7.3 s (one run each). Ripple then reports the stopped tests as failed, which rpl-d2e86y tracks.
-- **With 4 threads, as in Mara's CI (simulated only):** the mean first failure falls from 19.0 to 6.6 s with few functions first, and a passing selection takes 50.0 or 52.6 s. This is the case that could justify the feature.
+- **With 4 threads (hypothetical, simulated only):** the mean first failure falls from 19.0 to 6.6 s with few functions first. Two faults account for the whole gain. A passing selection takes about 51 s with either order. This is not Mara's CI: its profile `ci-affected` has 24 slots, gives an ordinary test 6 of them, and already runs up to 12 waiting tests first with one slot each.
 
 ### How nextest takes an order
 
 From its [documentation](https://nexte.st/docs/configuration/test-priorities/), and checked with 0.9.152 where marked.
 
 - `priority` is set in an override, from -100 to 100, with 0 as the default. Higher runs first. Nextest rejects 101 (checked). It exists since 0.9.91.
-- Tests of equal priority run by package, binary and name (checked). Nextest does not promise this order. 201 levels are enough: the simulation gives about the same first failures with 5.
+- Tests of equal priority run by package, binary and name (checked). Nextest does not promise this order. 201 levels are enough: the simulation gives about the same median and mean with 5, although single faults differ by up to 2.7 s.
 - The first matching override that sets a priority wins. Ripple can pass its own in a `--tool-config-file`, as it does for the JUnit report, and leave the user's file alone.
 - Such a file has to write to `profile.default`. Then a priority of the user always wins for its tests (checked). Under the active profile, it would override one that the user's profile inherits (checked).
 - Both share one scale. A user's `priority = 1` would run after Ripple's 50, although the user meant it to run first. Ripple would have to leave the order alone if the configuration sets any priority. Mara's does.
@@ -81,4 +81,4 @@ Scripts and raw data: `~/Work/local/experiments/2026-12-29-ripple-test-order`.
 
 ### Open for the maintainer
 
-Whether to drop the change of order, as recommended. If few functions first is wanted for CI, measure it there with 4 threads first.
+Whether to drop the change of order, as recommended. If few functions first is wanted for CI, measure it with the slots and priorities of that CI first.
