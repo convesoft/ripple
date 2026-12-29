@@ -31,9 +31,54 @@ The maintainer put this issue into the epic rpl-n4trbd as an investigation. It c
 
 Rules select Mara's slow daemon and signal tests for every edit to the sources of the engine or the CLI. First find out what that costs.
 
-- [ ] Take the comparison table of rpl-f17z88 and its times for each test. For steps whose change does not affect these tests, find out how much longer the selection takes with them than without them. Tests run in parallel, so a sum of their durations overstates that. Run a few steps both ways if the table does not settle it.
-- [ ] Measure `library_daemon` the same way in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`. Report it apart from the others.
+- [x] Take the comparison table of rpl-f17z88 and its times for each test. For steps whose change does not affect these tests, find out how much longer the selection takes with them than without them. Tests run in parallel, so a sum of their durations overstates that. Run a few steps both ways if the table does not settle it.
+- [x] Measure `library_daemon` the same way in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`. Report it apart from the others.
 - [ ] If the cost is little, tell the maintainer and stop here. The two tasks at the top are then not needed.
 - [ ] Otherwise do the two tasks at the top and bring the maintainer a recommendation before Ripple changes.
 
 rpl-63hwft and rpl-8a2nde, on the Node addon, wait until after the first release. A Vitest worker is therefore no case to compare here.
+
+## Cost of the rules, measured on 2026-12-29
+
+**The cost is little.** On a 32-thread machine the rules for killed children add less than a second to a selected run. On Mara's CI, `library_daemon` adds an estimated 3 s to runs of 174 to 267 s. By the maintainer's rule the work stops here, and the two tasks at the top about continuous profiles are not needed. This issue stays open until the lead has told the maintainer.
+
+### Daemon and signal tests
+
+Wall times from the prototype of rpl-f17z88 (pull request 74, commit 939df04), not measured again. Each command ran alone.
+
+| Step | Tests with the rules | Wall time | Tests without | Wall time |
+| --- | --- | --- | --- | --- |
+| 2 | 476 | 51.6, 51.6, 51.6 s | 474 | 51.6, 51.6, 51.8 s |
+| 42 | 316 | 14.4 s | 298 | 14.2 s |
+| 72 | 754 | 23.5 s | 750 | 23.4 s |
+| 90 | 321 | 16.8, 16.9, 16.7 s | 313 | 16.7, 16.5, 16.1 s |
+
+Run by run, the selection without the rules was at most 0.6 s shorter. At step 42 it also leaves out 11 tests of `docs-checks`, which other path rules select, so the rules for killed children cost at most the difference shown there.
+
+### `library_daemon`
+
+Measured in a disposable copy of Mara at 922eb80b, with debug builds, nextest's default profile and `dev exec --exclusive`. The selection is the 445 tests that cargo-affected chose on CI for Mara's pull request 410 (job 160529846035), a change to the sources of the CLI. It holds all ten tests of `mara::hosts`. All tests passed in every run.
+
+| Run | `library_daemon` alone | Selection with it (445 tests) | Selection without it (444 tests) | Difference |
+| --- | --- | --- | --- | --- |
+| 1 | 6.92 s | 28.53 s | 28.16 s | 0.37 s |
+| 2 | 6.94 s | 28.31 s | 28.34 s | -0.03 s |
+| 3 | 6.92 s | 28.18 s | 28.14 s | 0.05 s |
+
+The test takes 8.4 to 8.7 s inside the selection, but other tests set the length of the run: `browser_limits` and `library_parity` take 18 to 20 s and end last.
+
+**On CI** only four tests of this kind run at once. In eight affected runs on x64 from 2026-12-25 and 2026-12-26, `library_daemon` took 11.1 to 13.7 s of runs of 174 to 267 s. Replaying the logged durations with the slots of the profile `ci-affected` gives the logged length within 2%, and 2.8 to 3.4 s less without the test. That is an estimate from logs, not a measured run.
+
+### When the test is selected
+
+- Mara's first rule for cargo-affected in `Cargo.toml` selects the whole binary `mara::hosts` for a change to the engine, the CLI, the addon, the WebAssembly module, the npm and browser packages and some configuration. `library_daemon` therefore always runs beside nine other host tests.
+- Continuous profiles alone would not remove it from that rule. It also runs Mara in the Node addon, which is built without coverage (mara-ryb5rz).
+- It needs the debug build of `mara`, the addon, the native Soufflé and Node, but no browser. The others in the selection need Chromium and the WebAssembly module.
+
+### Not verified
+
+- `library_daemon` in a selection made by Ripple. The selection comes from cargo-affected.
+- A selection without the browser tests, where `library_daemon` could set the length of the run. The present rule never gives one.
+- ARM64, and the measured effect on a CI runner.
+
+Logs, filters and the timing script: `~/Work/local/experiments/2026-12-29-ripple-library-daemon-cost`.
