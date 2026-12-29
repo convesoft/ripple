@@ -569,7 +569,13 @@ fn a_call_that_code_can_observe_without_running_the_function_reaches_the_package
         "fn f() { same! { impl S { const LINE: u32 = here(); } } }",
         "fn f() { #[unsafe(no_mangle)] static LINE: u32 = here(); }",
     ] {
-        if diff_beside(here, code, &format!("\n{code}")) != expected {
+        let mut changes = diff_beside(here, code, &format!("\n{code}"));
+        // `same!` can observe its own position too.
+        changes.uncertain.remove(&Uncertainty::Position {
+            item: Some(id("f")),
+            evidence: PositionEvidence::UnknownMacro,
+        });
+        if changes != expected {
             missed.push(code);
         }
     }
