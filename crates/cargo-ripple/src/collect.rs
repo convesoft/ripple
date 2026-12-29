@@ -497,19 +497,15 @@ fn replace(
         let reserved = config.reserve().map_err(Stop::Setup)?;
         config.discard_relinked(&relinked).map_err(Stop::Setup)?;
         let output = config.build(&parts.build).map_err(Stop::Build)?;
-        // Cargo can have reused what a script made from another value. Most requests need no second
-        // look at the context.
+        // Cargo does not notice when such a value changes, so a baseline could not describe it.
         // @mara implements ADR-CONTEXT-INPUTS
-        let mut named = output.script_variables.iter();
-        let is_text = |name: &String| {
+        let mut unclear = output.script_variables.clone();
+        unclear.retain(|name| {
             let value = nextest.variable(name);
-            value.is_none_or(|value| value.to_str().is_some())
-        };
-        if !named.all(is_text) {
-            let unclear = current(&output.script_variables)?.unclear_script_variables();
-            if !unclear.is_empty() {
-                return Err(Stop::NotUtf8(unclear));
-            }
+            value.is_some_and(|value| value.to_str().is_none())
+        });
+        if !unclear.is_empty() {
+            return Err(Stop::NotUtf8(unclear));
         }
         let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();

@@ -117,7 +117,11 @@ impl Settings {
             {
                 continue;
             }
-            let mut value = text_of(&value).into();
+            let mut value = match value.to_str() {
+                // Cargo ignores it, and its text form can also be the value that Cargo uses.
+                None if name.starts_with("CARGO_ENV_") => value.as_encoded_bytes().into(),
+                _ => text_of(&value).into(),
+            };
             if let Some(place) = place_of_variable(&name) {
                 locate(&mut value, place, |_| Ok(nextest.working_directory.clone()))?;
             }

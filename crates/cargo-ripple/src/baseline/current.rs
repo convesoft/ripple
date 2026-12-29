@@ -556,43 +556,16 @@ impl Request<'_> {
         digest_of(self.portable(json!([given, entry])))
     }
 
-    /// The value that Cargo compares to decide whether a build script runs again. It does not see
-    /// what it sets for the script alone, such as `TARGET`. The process wins over an entry of the
-    /// `[env]` table without `force`.
+    /// The variable of the process. An entry of the `[env]` table or a `CARGO_ENV_*` variable can
+    /// win over it, but [`InputName::CargoConfiguration`] and [`InputName::Options`] hold every one
+    /// of them. A change to any source therefore counts, whichever one Cargo picks.
     // @mara implements ADR-CONTEXT-INPUTS
     fn script_environment(&self, name: &str) -> Value {
-        let given = self.nextest.variable(name);
-        let entry = self.settings.variable(name);
-        // Cargo reads this one in place of the entry, unless `--config` sets the entry.
-        let key = name.replace(['-', '.'], "_").to_uppercase();
-        let replacement = self.nextest.variable(&format!("CARGO_ENV_{key}"));
-        let replacement = replacement.filter(|_| entry.is_some());
-        let is_forced = replacement.is_none()
-            && entry
-                .as_ref()
-                .is_some_and(|(_, entry)| entry.get(1).is_some_and(|force| **force == true));
-        let given = given.filter(|_| !is_forced);
-        if given.as_ref().is_some_and(|value| value.to_str().is_none()) {
-            return Value::Text(NOT_UTF8.into());
-        }
-        let given = given.map(|value| text_of(&value));
-        if let (Some(replacement), Some((_, entry))) = (replacement, &entry) {
-            // Which one wins depends on where the entry comes from.
-            let sources = json!([given, text_of(&replacement), entry]);
-            return digest_of(json!(["sources", sources]));
-        }
-        let value = given.or_else(|| entry.map(|(value, _)| value.to_owned()));
-        value.map_or_else(unset, |value| digest_of(self.placed(&value)))
-    }
-
-    /// The value with its place below the reported root, if it is a path there. No other value has
-    /// the same form.
-    fn placed(&self, value: &str) -> Json {
-        let root = self.root.to_str();
-        let below = root.and_then(|root| value.strip_prefix(root));
-        match below.filter(|below| below.is_empty() || below.starts_with('/')) {
-            Some(below) => json!(["below-root", below]),
-            None => json!(["value", value]),
+        match self.nextest.variable(name) {
+            None => unset(),
+            // Cargo cannot compare it. No baseline holds this text.
+            Some(value) if value.to_str().is_none() => Value::Text("not UTF-8".into()),
+            Some(value) => self.digest(text_of(&value).into()),
         }
     }
 
@@ -671,10 +644,11 @@ impl Request<'_> {
     }
 
     /// Replace the reported root in every string, so equal checkouts in two places agree.
+    /// A `<root` that the text itself holds gets another form, so no two values look equal.
     fn portable(&self, value: Json) -> Json {
         match value {
             Json::String(text) => match self.root.to_str() {
-                Some(root) => replace_root(&text, root).into(),
+                Some(root) => replace_root(&text.replace("<root", "<root-text"), root).into(),
                 None => text.into(),
             },
             Json::Array(values) => values
@@ -864,9 +838,6 @@ fn is_program(path: &Path) -> bool {
 fn unset() -> Value {
     Value::Text("unset".into())
 }
-
-/// The value of a variable that Cargo cannot compare. No baseline holds it.
-pub(super) const NOT_UTF8: &str = "not UTF-8";
 
 fn missing() -> Value {
     Value::Text("missing".into())

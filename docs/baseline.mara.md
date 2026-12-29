@@ -248,16 +248,18 @@ Only `cargo -Zunstable-options config get` shows the merged configuration, and C
 
 Only a build shows which variables the build scripts name. A collection takes the names from the output that Cargo keeps of each script, also of one that did not run again. Every other command compares the variables that the baseline names. A changed value makes the baseline incompatible instead of selecting the package of the script. No path changed, and the script can then read a file that the baseline does not know.
 
-Such a value is the one that Cargo compares to decide whether the script runs again:
+Every source that can decide what the script sees counts, whichever one Cargo picks:
 
-- An entry of Cargo's `[env]` table with `force` wins over the variable of the process, and that wins over any other entry. If another source gives the same value, nothing changed.
-- An entry with `relative` has the value that Cargo makes of it: the path after the directory that it starts from. A value that is the reported root or a path below it is stored by its place below the root, whatever its source is, so equal checkouts in two places agree. The digest tells such a path from any other text.
-- A variable `CARGO_ENV_<NAME>` replaces the value of an entry and drops its `force`, but `--config` wins over it. If one is set, the digest covers every source instead of the value that wins.
-- What Cargo sets for the script alone does not count, such as `TARGET`. Neither does what Ripple changes for its own build, such as `LLVM_PROFILE_FILE`.
-- An unset variable has the text value `unset`, so it differs from an empty one.
-- Cargo takes a value that is not UTF-8 for an unset variable, but the script sees it. Cargo can then reuse what the script made from another value. So no baseline describes such a value: `status`, `select`, and `run` find the baseline incompatible, with the text value `not UTF-8`. A collection stops after the build with the cause `unknown-inputs` and keeps the stored baseline. While a variable has such a value, Ripple also builds in a private directory apart from the usual one. A later collection would otherwise reuse the output of that script for an unset variable.
+- `build-env:<name>` holds a digest of the variable of the process, or the text `unset`, so an unset variable differs from an empty one.
+- `cargo-configuration` and `options` hold every entry of Cargo's `[env]` table with its `force` and `relative`, and every `CARGO_ENV_*` variable. Ripple does not work out which of them belongs to which variable. Its rules for that, such as the exact spelling of a key, are easy to get wrong.
+- A change to one source makes the baseline incompatible, even if the script sees the same value. That only costs time. The variable of the process counts although a forced entry wins, and so does one such as `TARGET`, which Cargo sets for the script itself.
+- A path below the reported root appears as `<root>`, as in every input. A `<root` that the value itself holds is stored as `<root-text`, so the text `<root>/a` differs from the path. A `CARGO_ENV_*` value that is not UTF-8 is stored by its bytes, apart from every text.
 - Cargo and rustup set some variables for a subcommand, such as `CARGO` and `RUSTUP_TOOLCHAIN`. If a script names one, `cargo ripple` and a direct start of `cargo-ripple` can see two values. The baseline then does not fit, which only costs time.
 - Ripple sees the variables that it gets itself. If `CARGO` names a wrapper that sets or changes such a variable, Cargo sees another value, and a change to it goes unnoticed. Declare the variable that the wrapper takes the value from under `environment`, or set the value before Ripple starts.
+
+Cargo takes a value that is not UTF-8 for an unset variable, but the script sees it. Cargo can then reuse what the script made from another value. So no baseline describes a build whose scripts name such a variable, also if an entry wins over it. `status`, `select`, and `run` find the baseline incompatible, with the text value `not UTF-8`. A collection stops after the build with the cause `unknown-inputs` and keeps the stored baseline.
+
+While any variable has such a value, the build must neither reuse nor leave behind output that Cargo misjudges. All these builds of one instrumentation plan share a second private directory, whose name ends with `-not-utf8`. Each collection locks it and deletes its `target` and `build` directories before the build. An interrupted collection therefore leaves nothing that a later one reuses, and other names or values add no directory. Ripple follows no link when it deletes, and refuses a baseline inside the two directories. Each such collection compiles everything again.
 
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 
@@ -267,6 +269,8 @@ Digest each manifest after parsing it and removing its `metadata` tables. Cargo 
 - One digest of all inputs could not say which input differs.
 - Working out which setting wins would repeat the rules of Cargo and nextest. A wrong guess reports `usable` for a build that runs other code, and tests are lost without notice.
 - A list of the options and settings that count would ignore each one it lacks, with the same result.
+- Working out the value that a build script sees failed three times: on `relative`, on `CARGO_ENV_*`, and on the spelling of keys. Each time Ripple left out a failing test.
+- A private directory for each set of variables that are not UTF-8 adds a full build for each set and never removes one. Recording the set to reuse the last build saves time only for a rare environment and adds a state that an interrupted collection can leave wrong.
 
 ---
 

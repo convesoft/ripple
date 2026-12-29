@@ -7,8 +7,6 @@ use std::str::FromStr;
 
 use sha2::{Digest, Sha256};
 
-use super::current::NOT_UTF8;
-
 /// Each input of one collection, by name. Two contexts are compatible when they are equal.
 // @mara implements ADR-CONTEXT-INPUTS
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -88,20 +86,8 @@ impl Context {
         names.collect()
     }
 
-    /// The variables of build scripts that Cargo takes for unset, although the scripts see a value.
-    pub(crate) fn unclear_script_variables(&self) -> BTreeSet<String> {
-        let unclear = Value::Text(NOT_UTF8.into());
-        let mut names = self.script_variables();
-        names.retain(|name| {
-            let input = InputName::ScriptEnvironment(name.clone());
-            self.0.get(&input) == Some(&unclear)
-        });
-        names
-    }
-
     /// Take these inputs from `later` in place of the own ones. Only the build shows which variables
-    /// its scripts name. The variables of this process do not change, and a change to Cargo's
-    /// `[env]` table shows in [`InputName::CargoConfiguration`], so no other change is hidden.
+    /// its scripts name. The variables of this process do not change, so this hides no change.
     // @mara implements ADR-CONTEXT-INPUTS
     pub(crate) fn take_script_variables(&mut self, later: &Self) {
         let is_script = |name: &InputName| matches!(name, InputName::ScriptEnvironment(_));
