@@ -37,6 +37,25 @@ Run one Rust test file with `dev test -- --projects=cargo-ripple -- --test <name
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
 - Run `git fetch origin` and `dev checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run. A change that removes a check on purpose is blocked and needs the maintainer.
 
+### Try a change on Mara
+
+Use the branch [`playground/ripple-replay`](https://github.com/convesoft/mara/tree/playground/ripple-replay) of Mara for every measurement or trial on a real workspace. It replays 428 commits of Mara with fixed build settings, and 100 of them are numbered steps that change production code. Its [README](https://github.com/convesoft/mara/blob/playground/ripple-replay/playground/README.md) lists the commands.
+
+```sh
+dev build && export PATH="$PWD/target/debug:$PATH" &&
+git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach "$DIR" &&   # a new absolute path
+cd "$DIR" && dev setup &&
+dev step 90 before && dev baseline &&   # collect with the build under test
+dev step 90 && dev select               # then `dev test -- --no-fail-fast` shows all that fails
+```
+
+- For a change to collection, the baseline, or selection, compare the build of `origin/main` with yours on steps that exercise it. Record the steps, both commits of Ripple, the selected tests, and the times in the issue. Collect a baseline with each build, because Ripple refuses the baseline of another build.
+- The commits of the steps mostly pass their tests. To look for tests that a selection leaves out, break code on purpose or extend `reference_selection`.
+- One central clone per machine provides the builds. If it is missing, create it once: `git clone --branch playground/ripple-replay git@github.com:convesoft/mara.git ~/Work/github.com/convesoft/mara-playground`, then run `dev setup` and `dev test` there. `dev setup` in a worktree copies its builds. Run it right after you add the worktree.
+- Do not work in the central clone. Give each agent a worktree, and remove yours when done.
+- Never merge the branch or commit to it. If the playground lacks something, file an issue.
+- It leaves out `mara::hosts`, `mara::performance`, and Mara's own CI profiles and Nx tasks. Use a disposable copy of Mara for work on those.
+
 ## Work & intent tracking
 
 ### Issues
