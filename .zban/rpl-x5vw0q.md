@@ -2,8 +2,9 @@
 title: Leave out tests whose closure in a constant did not change
 status: todo
 type: bug
-priority: low
 parent: rpl-9ybw0t
+related:
+  - rpl-n4trbd
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-25T17:36:46Z
 ---
