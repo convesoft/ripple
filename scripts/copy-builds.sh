@@ -35,7 +35,7 @@ copy() {
     cp -a --reflink=auto "$from" "$new/debug" || return 1
     # Cargo compares times and not content. Sources that are older than the copied build would count
     # as built, although the main checkout can hold other code.
-    git -C "$here" ls-files -z | (cd "$here" && xargs -0 touch -c --) || return 1
+    git -C "$here" ls-files -z --cached --others --exclude-standard | (cd "$here" && xargs -0 touch -c --) || return 1
     # Fails if a build has started here since.
     mv -T "$new/debug" "$here/target/debug"
 }
