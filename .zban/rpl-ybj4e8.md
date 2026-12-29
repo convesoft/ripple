@@ -31,8 +31,8 @@ The maintainer put this issue into the epic rpl-n4trbd as an investigation. It c
 
 Rules select Mara's slow daemon and signal tests for every edit to the sources of the engine or the CLI. First find out what that costs.
 
-- [ ] Take the comparison table of rpl-f17z88. For each step, add up the run time of these tests where the change does not affect them, and compare it with the run time of the whole selection.
-- [ ] Measure `library_daemon` in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`.
+- [ ] Take the comparison table of rpl-f17z88 and its times for each test. For steps whose change does not affect these tests, find out how much longer the selection takes with them than without them. Tests run in parallel, so a sum of their durations overstates that. Run a few steps both ways if the table does not settle it.
+- [ ] Measure `library_daemon` the same way in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`. Report it apart from the others.
 - [ ] If the cost is little, tell the maintainer and stop here. The two tasks at the top are then not needed.
 - [ ] Otherwise do the two tasks at the top and bring the maintainer a recommendation before Ripple changes.
 
