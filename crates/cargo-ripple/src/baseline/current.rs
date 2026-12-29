@@ -18,6 +18,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{Access, AtFlags, CWD, accessat};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as Json, json};
 
 use super::settings::{Settings, is_target_field};
@@ -329,10 +330,15 @@ impl Request<'_> {
         let settings = self.portable(Json::Object(settings));
         manifests.insert("configuration".into(), settings);
         let packages = local.packages.into_iter().map(|(directory, package)| {
-            let dependencies = package.dependencies.iter();
+            let directories = |paths: &BTreeSet<PathBuf>| {
+                let paths = paths.iter().map(|path| relative(self.root, path));
+                paths.collect()
+            };
             let compile_time = package.compile_time.iter();
             let package = LocalPackage {
-                dependencies: dependencies.map(|path| relative(self.root, path)).collect(),
+                dependencies: directories(&package.dependencies),
+                normal: directories(&package.normal),
+                build: directories(&package.build),
                 compile_time: compile_time
                     .flat_map(|path| below(self.root, path))
                     .map(|path| path.as_path().to_owned())
@@ -579,7 +585,7 @@ impl Request<'_> {
     }
 
     fn text(&self, sources: Sources) -> Value {
-        Value::Text(self.portable(Json::Object(sources)).to_string())
+        Value::Text(sorted_text(&self.portable(Json::Object(sources))))
     }
 
     fn text_or(&self, sources: Sources, empty: &str) -> Value {
@@ -696,7 +702,7 @@ const OVERRIDE_JUNIT: [&str; 3] = [
 const SETUP_SCRIPT_JUNIT: [&str; 2] = ["store-success-output", "store-failure-output"];
 
 /// Drop what only decides when and how often a test runs or what the JUnit report holds, and every
-/// table that this leaves empty.
+/// table that this leaves empty. Keep the order of the setup scripts.
 fn drop_without_effect(config: &mut toml::Table) {
     let empty = |value: &toml::Value| value.as_table().is_some_and(toml::Table::is_empty);
     if let Some(toml::Value::Table(groups)) = config.get_mut("test-groups") {
@@ -708,9 +714,9 @@ fn drop_without_effect(config: &mut toml::Table) {
         groups.retain(|_, group| !empty(group));
     }
     let setup = config.get_mut("scripts").and_then(|it| it.get_mut("setup"));
-    drop_setup_script_junit(setup);
+    normalize_setup_scripts(setup);
     // Nextest still accepts the old name of the table.
-    drop_setup_script_junit(config.get_mut("script"));
+    normalize_setup_scripts(config.get_mut("script"));
     if let Some(toml::Value::Table(profiles)) = config.get_mut("profile") {
         for (_, profile) in profiles.iter_mut() {
             let Some(profile) = profile.as_table_mut() else {
@@ -744,14 +750,22 @@ fn drop_retries_and_threads(table: &mut toml::Table) {
     }
 }
 
-fn drop_setup_script_junit(scripts: Option<&mut toml::Value>) {
-    if let Some(toml::Value::Table(scripts)) = scripts {
-        for (_, script) in scripts.iter_mut() {
-            if let Some(script) = script.as_table_mut() {
-                drop_junit(script, &SETUP_SCRIPT_JUNIT);
-            }
+/// Drop the JUnit settings of the setup scripts, and list the scripts as `[name, script]` in the
+/// order of the file. Nextest starts them in that order, and a digest sorts the keys of a table.
+// @mara implements ADR-CONTEXT-INPUTS
+fn normalize_setup_scripts(scripts: Option<&mut toml::Value>) {
+    let Some(scripts) = scripts else { return };
+    let table = match scripts {
+        toml::Value::Table(table) if !table.is_empty() => table,
+        _ => return,
+    };
+    let listed = std::mem::take(table).into_iter().map(|(name, mut script)| {
+        if let Some(script) = script.as_table_mut() {
+            drop_junit(script, &SETUP_SCRIPT_JUNIT);
         }
-    }
+        toml::Value::Array(vec![name.into(), script])
+    });
+    *scripts = toml::Value::Array(listed.collect());
 }
 
 fn drop_junit(table: &mut toml::Table, names: &[&str]) {
@@ -811,9 +825,36 @@ fn file(path: &Path) -> Result<Value, ContextError> {
     }
 }
 
-/// Tables sort their keys, so comments, order, layout and line endings of a file do not count.
-fn digest_of(value: impl serde::Serialize) -> Value {
-    Value::digest_of(json!(value).to_string())
+/// The keys of every table are sorted, so comments, order, layout and line endings of a file do not
+/// count.
+fn digest_of(value: impl Serialize) -> Value {
+    Value::digest_of(sorted_text(&json!(value)))
+}
+
+/// The JSON text of a value with the keys of every table sorted. `serde_json` stops sorting them
+/// when any crate of the build turns on its feature `preserve_order`.
+fn sorted_text(value: &Json) -> String {
+    serde_json::to_string(&Sorted(value)).expect("a JSON value has a text")
+}
+
+/// Serializes a value with the keys of every table sorted, and every array in its own order.
+struct Sorted<'a>(&'a Json);
+
+impl Serialize for Sorted<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Json::Object(fields) => sorted(fields).serialize(serializer),
+            Json::Array(values) => serializer.collect_seq(values.iter().map(Sorted)),
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+fn sorted<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a Json)>,
+) -> BTreeMap<&'a String, Sorted<'a>> {
+    let fields = fields.into_iter();
+    fields.map(|(name, value)| (name, Sorted(value))).collect()
 }
 
 /// Text that differs for any two values, even if they are not UTF-8.
@@ -855,7 +896,25 @@ impl std::error::Error for ContextError {
 mod tests {
     use std::path::Path;
 
-    use super::{relative, replace_root};
+    use serde_json::json;
+
+    use super::{relative, replace_root, sorted, sorted_text};
+
+    /// Without the feature `preserve_order` of `serde_json`, no JSON table can hold its keys out of
+    /// order. So this gives them to `sorted` as a list. Every table goes through `sorted`, whose
+    /// result does not depend on the feature.
+    #[test]
+    fn a_digest_sorts_the_keys_of_tables_and_keeps_the_order_of_arrays() {
+        let fields = [
+            ("version".to_owned(), json!([2, 1])),
+            ("name".to_owned(), json!([{ "b": "\n", "a": null }, {}])),
+        ];
+        let text = r#"{"name":[{"a":null,"b":"\n"},{}],"version":[2,1]}"#;
+        let given = fields.iter().map(|(name, value)| (name, value));
+        assert_eq!(serde_json::to_string(&sorted(given)).unwrap(), text);
+        let table = json!({ "version": fields[0].1, "name": fields[1].1 });
+        assert_eq!(sorted_text(&table), text);
+    }
 
     #[test]
     fn only_paths_below_the_root_lose_it() {
