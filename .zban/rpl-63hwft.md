@@ -2,7 +2,9 @@
 title: Investigate coverage from a workspace library loaded by a non-Rust host
 status: todo
 type: task
-priority: low
+priority: deferred
+tags:
+  - deferred
 blocked_by:
   - rpl-ydm5vs
 related:
@@ -46,3 +48,5 @@ WebAssembly loaded by a browser is out of scope. RISK-INDIRECT-INPUTS keeps it o
 ## Status
 
 The maintainer decided on 2026-12-25 (rpl-ydm5vs) to keep the feature rpl-8a2nde on its merit for any workspace. Mara's small gain lowers the priority, so this has low priority and does not run ahead of first-release work. It is proposal 14 in [ADR-CANDIDATES](../docs/product.mara.md), "Investigate later".
+
+The maintainer decided on 2026-12-29 that this waits until after the first release.
