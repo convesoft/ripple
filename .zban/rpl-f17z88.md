@@ -3,6 +3,8 @@ title: Prototype a comparison of compiled code to find what a change affects
 status: todo
 type: task
 parent: rpl-n4trbd
+blocked_by:
+  - rpl-v918n6
 related:
   - rpl-3vse6e
 created_at: 2026-12-29T16:22:14Z

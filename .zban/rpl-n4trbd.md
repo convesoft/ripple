@@ -15,11 +15,12 @@ An ordinary commit in Mara makes Ripple select nearly the whole suite. Ripple na
 
 ## Plan
 
-1. The prototype decides whether comparing compiled code is worth building. It changes nothing in `crates/`, so it can run beside other work.
-2. If it is, build it into the selection. That touches `selection.rs` and the baseline format, so do it after the known misses in `reference_selection/corpus.toml`, or agree on the order with their lead.
-3. rpl-x5vw0q is independent and can be done at any time.
-4. The order of tests and the refresh after a run come next. They gain more once selections are small.
-5. rpl-ybj4e8 (coverage of killed children) and rpl-14tydt (file tracing) stay as they are. They mostly replace path rules.
+1. rpl-v918n6 makes the playground below the usual place to try every change of Ripple on Mara. Do this first.
+2. The prototype rpl-f17z88 decides whether comparing compiled code is worth building. It changes nothing in `crates/`, so it can run beside other work.
+3. If it is, rpl-699fr0 builds it into the selection. That touches `selection.rs` and the baseline format, so do it after the known misses in `reference_selection/corpus.toml`, or agree on the order with their lead.
+4. rpl-x5vw0q is independent and can be done at any time.
+5. The order of tests and the refresh after a run come next. They gain more once selections are small.
+6. rpl-ybj4e8 (coverage of killed children) and rpl-14tydt (file tracing) stay as they are. They mostly replace path rules.
 
 Not in scope: predicting from past results which tests to skip. It conflicts with GOAL-TRUST.
 
