@@ -2,39 +2,40 @@
 
 ## Project
 
-Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) holds the library and the command. The [Node API](packages/ripple/) starts the packaged command.
+Ripple selects the tests that a change affects in Rust workspaces that use cargo-nextest. It is not released yet. The [cargo-ripple package](crates/cargo-ripple/) holds the library and the command. The [Node API](packages/ripple/) starts the packaged command.
 
 Use `$increment` for each issue, from grounding through merge. This file takes precedence. Start with the [docs index](docs/index.mara.md). The [background](docs/background.mara.md) explains why Mara and nx-rust need a replacement for cargo-affected.
 
 ## Commands
 
-Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. Run commands from the repository root with `NX_DAEMON=false NX_USE_LOCAL=true`.
+Run the commands of [dev.toml](dev.toml) with [`dev`](https://github.com/convesoft/dev) 0.5.1 or newer. `dev list` prints them. Change them with `/set-up-project-commands`. Without `dev`, run the commands in that file directly with its `[env]`.
 
-On each machine, choose **Import from t3.json** in Ripple's T3 Code project settings. Import **Install dependencies** once and again whenever the script changes.
+Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. `dev doctor` names missing programs. T3 Code runs `dev setup` in each new worktree before the agent starts. In any other checkout, run it once. On a branch without `dev.toml`, run `pnpm install --frozen-lockfile` instead. On a new machine, also run `pnpm mara code add rust` and `pnpm mara code add typescript`, which the checks need.
 
-When T3 Code creates a worktree, it runs the saved copy and waits for it to finish before starting the agent. If setup didn't run, run `pnpm install --frozen-lockfile` once in the new worktree.
+On each machine, import **Install dependencies** from [t3.json](t3.json) in Ripple's T3 Code project settings, and again whenever it changes. T3 Code runs its own saved copy.
 
-Build with `pnpm nx build cargo-ripple`. Run Rust tasks through Nx and `@convesoft/nx-rust`. Berth hooks apply the [checkout rules](.berth.toml).
+Durations are for warm builds on a 32-thread machine.
 
-Register every skill command in [t3.json](t3.json) with `/set-up-project-commands`. Durations are approximate.
-
-| Name | Tools and environment | Duration | Tests run | Report format and path |
+| Command | Tools and environment | Duration | Tests run | Report format and path |
 | --- | --- | --- | --- | --- |
-| `Install dependencies` | `pnpm install --frozen-lockfile` | <1 s with cached packages | None | None |
-| `test` | `pnpm run test`. Vitest runs the Node tests, which also need Git, npm, `strip`, and `tar`. | 90 s with a warm build, or 30 s if only the Node tests run | All nextest cases, among them the [selection reference check](crates/cargo-ripple/tests/reference_selection.rs) (about 10 s), doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and JSON from Vitest at `target/node-test/ripple.json` |
-| `check` | `pnpm run check` runs rustfmt, Clippy, and the TypeScript compiler | 3 s | None | None |
-| `check:assumptions` | `pnpm run check:assumptions` runs Mara project validation and `zban check` | 1 s | None | None |
-| `checks` | `pnpm run checks` runs the three commands above without the Nx cache. After the tests, [check-verification.sh](scripts/check-verification.sh) checks their results and looks for lost checks. | 3 min | Same as `test` | Same as `test` |
+| `dev build` | Builds `target/debug/cargo-ripple` through Nx and `@convesoft/nx-rust`. | 11 s in a fresh clone, 2 s without a change | None | None |
+| `dev test` | The full suites. The Node tests run in Vitest and also need Git, npm, `strip`, and `tar`. | 75 s, or 10 s when Nx replays an unchanged crate | All nextest cases, doctests, and Node tests | JUnit XML from nextest at `target/nx-rust/junit/<crate>.xml` and JSON from Vitest at `target/node-test/ripple.json` |
+| `dev check` | rustfmt, Clippy, and the TypeScript compiler | 5 s | None | None |
+| `dev check --variant assumptions` | Mara project validation and `zban check` | 1 s | None | None |
+| `dev verify selection` | The [selection reference check](crates/cargo-ripple/tests/reference_selection.rs), which `dev test` includes | 5 s | One nextest case | None |
+| `dev checks` | The full suites and both checks, without the Nx cache. After the tests, [check-verification.sh](scripts/check-verification.sh) checks their results and looks for lost checks. | 90 s to 2 min | Same as `dev test` | Same as `dev test` |
+
+Run one Rust test file with `dev test -- --projects=cargo-ripple -- --test <name>`, or one Node test file with `dev test -- --projects=ripple -- <name>`. Either run replaces the report of its suite.
 
 ## Verification
 
 - Run `mara query view affected-tests --input path=<repo-relative-path>` to find linked tests. Check the test reports to confirm which cases ran.
-- To see the results in Mara, convert both reports of a full `pnpm run test` with `pnpm mara results read` and join the two lists. [Test results](node_modules/@convesoft/mara/docs/results.mara.md) gives the options. With `--input candidate=<sha> --input test_case=@<file> --complete test_case`, run the views `test-execution` and `test-results`, the query `unmatched-cases`, and the gate `tests-passed --id <ID>`.
+- To see the results in Mara, convert both reports of a full `dev test` with `pnpm mara results read` and join the two lists. [Test results](node_modules/@convesoft/mara/docs/results.mara.md) gives the options. With `--input candidate=<sha> --input test_case=@<file> --complete test_case`, run the views `test-execution` and `test-results`, the query `unmatched-cases`, and the gate `tests-passed --id <ID>`.
 - Before accepting an item or committing, check `mara query view enforcement-map --limit 100` for missing or unavailable checks. Follow any cursor.
-- `reference_selection` compares `select` with the tests that fail in a full nextest run and prints a table for each edit. When you fix or find an affected test that is left out, add or update its entry in the [corpus](crates/cargo-ripple/tests/reference_selection/corpus.toml). Record an open miss in `known-miss`, with its issue and exactly the tests left out. Run it alone with `cargo nextest run -p cargo-ripple --test reference_selection`.
+- `reference_selection` compares `select` with the tests that fail in a full nextest run and prints a table for each edit. When you fix or find an affected test that is left out, add or update its entry in the [corpus](crates/cargo-ripple/tests/reference_selection/corpus.toml). Record an open miss in `known-miss`, with its issue and exactly the tests left out. Run it alone with `dev verify selection`.
 - Use disposable test projects in temporary directories, each with its own configuration and Git state. Tests must leave the checkout and global configuration untouched.
 - Before committing, run `mara project fix`, `mara schema validate`, and `mara project validate` with the pinned release (`pnpm mara`).
-- Run `git fetch origin` and `pnpm run checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run. A change that removes a check on purpose is blocked and needs the maintainer.
+- Run `git fetch origin` and `dev checks` before hand-in. It fails when a test in source did not run and pass, or when the change lost a test, a check, or an obligation that its merge base with `origin/main` had. Read the rows it prints under `to review`, such as renamed tests and edited decisions. They don't fail the run. A change that removes a check on purpose is blocked and needs the maintainer.
 
 ## Work & intent tracking
 
@@ -70,9 +71,9 @@ Register every skill command in [t3.json](t3.json) with `/set-up-project-command
 
 For approved work, you may push the issue branch, open a PR, and enable auto-merge without another prompt. Honor requests to stop at a draft, review, or local change.
 
-1. Run `pnpm run checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
+1. Run `dev checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
 2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive. Exempt: a pull request that changes only `.zban/`, unless it adds an issue or changes the scope of one.
-3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat checks and review.
+3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat the checks. The lead reads a fix that stays within the findings. Get another independent review when it changes the risk or goes beyond them.
 4. Follow the PR through merge and check the CI run on `main`. If the combined changes break `main`, prioritize a fix or revert through a new PR.
 
 ## Delegation

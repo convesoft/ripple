@@ -1,0 +1,35 @@
+# The commands of this repository. `dev list` prints them, and AGENTS.md describes them.
+format = 1
+
+[env]
+NX_DAEMON = "false"
+NX_USE_LOCAL = "true"
+
+[setup]
+run = "pnpm install --frozen-lockfile"
+
+# The Node tests pack and inspect the command, so `dev checks` also needs npm, strip and tar.
+[doctor]
+programs = ["git", "node", "npm", "pnpm", "cargo", "cargo-nextest", "strip", "tar"]
+
+[task.build]
+run = "pnpm nx build cargo-ripple --output-style=static"
+
+[task.test]
+run = "pnpm run test"
+
+[task.check]
+run = "pnpm run check"
+
+[task.check.variant.assumptions]
+run = "pnpm run check:assumptions"
+weight = "light"
+
+# Compares `select` with the tests that fail in a full nextest run. `dev test` includes it.
+[task.verify.variant.selection]
+run = "cargo nextest run --locked -p cargo-ripple --test reference_selection"
+
+# One script, because the steps depend on each other: it removes old test reports, skips the Nx
+# cache, and judges the new reports only after the tests passed. CI runs the same script.
+[task.checks]
+run = "pnpm run checks"
