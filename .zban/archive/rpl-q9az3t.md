@@ -1,12 +1,13 @@
 ---
 title: Investigate how to avoid repeating the tests of earlier edits
-status: in-progress
+status: done
 type: task
 priority: low
 parent: rpl-n4trbd
 related:
   - rpl-ddz8qt
 created_at: 2026-12-29T16:22:14Z
+closed_at: 2026-12-29T20:09:40Z
 ---
 
 A selection compares with the last collection. On a branch with several edits, each run therefore repeats the tests of the earlier edits, although they passed. `collect --diff` moves the comparison point, but the user must call it and pay for a run with coverage.
@@ -16,7 +17,7 @@ Skipping a test only because it passed is not safe. An edit can make it reach co
 - [x] Measure the whole flow below on a series of playground steps in a fresh worktree: how many tests repeat, and what `collect --diff` after each step costs against `run`. Report the first `collect --diff`, which has nothing but the copied baseline, apart from the later ones.
 - [x] Do the first task of rpl-ddz8qt, the measurement with and without a reusable coverage build. If the build makes the first update slow, recommend a higher priority for rpl-ddz8qt. Leave its other tasks.
 - [x] Compare the options: a documented workflow with `collect --diff`, an opt-in refresh after a run, or no change.
-- [ ] Ask the maintainer before a run writes to the baseline. REQ-READ-ONLY and ADR-EXPLICIT-COLLECTION now rule that out.
+- [x] Ask the maintainer before a run writes to the baseline. REQ-READ-ONLY and ADR-EXPLICIT-COLLECTION now rule that out. The maintainer agreed on 2026-12-29 that `run` stays read-only.
 
 See [REQ-READ-ONLY, ADR-REFRESH-POINT](../docs/baseline.mara.md) and [ADR-EXPLICIT-COLLECTION, REQ-DIFF-COLLECTION](../docs/collection.mara.md).
 
@@ -72,3 +73,11 @@ The first edit inside a function selected 173 tests, 149 of them as `changed-fil
 - `collect --diff` refuses uncommitted edits, so it does not cover the cycle before a commit.
 
 The last task stays open. It applies only if the maintainer wants a run that writes. Scripts, logs, and data: `~/Work/local/experiments/2026-12-29-ripple-worktree-baseline`.
+
+## Summary of Changes
+
+The maintainer agreed to the recommendation on 2026-12-29, with one change: rpl-ddz8qt goes to normal priority now and is built after rpl-699fr0.
+
+- `run` stays read-only. A refresh after a run would repeat the tests with coverage and cost more than `collect --diff` alone.
+- ADR-EXPLICIT-COLLECTION says when to use `collect --diff` in place of `run`, and why `run` has no option for it. The README links there.
+- Proof: the measurements above. No code changed.

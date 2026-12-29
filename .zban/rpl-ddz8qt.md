@@ -2,7 +2,8 @@
 title: Reuse the instrumented build of another worktree
 status: todo
 type: task
-priority: low
+blocked_by:
+  - rpl-699fr0
 created_at: 2026-12-29T16:12:50Z
 ---
 
@@ -25,11 +26,11 @@ Seen on 2026-12-29 with 243aa98 in Mara's replay playground (branch `playground/
 
 See [REQ-INSTRUMENTATION, ADR-RUNTIME-LINKS](../docs/collection.mara.md) and [REQ-PATH-BASE](../docs/baseline.mara.md).
 
-The investigation rpl-q9az3t does the first task, and its recommendation covers this issue too. The other tasks wait for that.
+The maintainer decided on 2026-12-29, after rpl-q9az3t, to raise this to normal priority and to build it after rpl-699fr0. A refresh in each worktree pays off only once ordinary commits select few tests. If rpl-699fr0 is cancelled, ask the maintainer again whether this is worth it.
 
 ## Results of 2026-12-29
 
-Recommendation: keep `low`, and raise it to `normal` when rpl-699fr0 has landed. The reuse saves 38 s once for each worktree that refreshes. Until ordinary commits select fewer tests, a refresh in each worktree saves nothing there. rpl-q9az3t has the joint recommendation.
+The maintainer raised this to normal priority, see above. The reuse saves 38 s once for each worktree that refreshes. Until ordinary commits select fewer tests, a refresh in each worktree saves nothing there. rpl-q9az3t has the joint recommendation.
 
 The first `collect --diff` in a new worktree at step 88 of the playground, with the copied baseline. Three alternating rounds with an unpatched release build of 59d2478. All six runs passed and ran the same 777 tests.
 
