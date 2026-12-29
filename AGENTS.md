@@ -10,7 +10,7 @@ Use `$increment` for each issue, from grounding through merge. This file takes p
 
 Run the commands of [dev.toml](dev.toml) with [`dev`](https://github.com/convesoft/dev) 0.5.1 or newer. `dev list` prints them. Change them with `/set-up-project-commands`. Without `dev`, run the commands in that file directly with its `[env]`.
 
-Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. `dev doctor` names missing programs. T3 Code runs `dev setup` in each new worktree before the agent starts. In any other checkout, run it once.
+Install the [pinned Rust toolchain](rust-toolchain.toml), cargo-nextest, Node, and pnpm. `dev doctor` names missing programs. T3 Code runs `dev setup` in each new worktree before the agent starts. In any other checkout, run it once. On a branch without `dev.toml`, run `pnpm install --frozen-lockfile` instead. On a new machine, also run `pnpm mara code add rust` and `pnpm mara code add typescript`, which the checks need.
 
 On each machine, import **Install dependencies** from [t3.json](t3.json) in Ripple's T3 Code project settings, and again whenever it changes. T3 Code runs its own saved copy.
 
