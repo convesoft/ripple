@@ -14,7 +14,7 @@ Measured on a copy of Mara at 10968159 with Ripple d9bb3fd: an edit to `catalog.
 Ripple has no evidence of which functions use the included text. Find out whether it can get some.
 
 - [ ] Can the coverage data or the dependency information of rustc name the function or item that holds the `include_str!` call? If so, the file could select the tests that reach that item, as a change to the item itself does.
-- [ ] Measure on the three Mara files what such a rule would select, and confirm with a full run that no failing test is left out.
+- [ ] Measure on the three Mara files what such a rule would select, and confirm with a full run that no failing test is left out. Use the playground that `AGENTS.md` describes.
 - [ ] If no evidence exists, record the limit in ADR-CHANGE-EFFECTS and close this.
 
 See [ADR-CHANGE-EFFECTS](../docs/selection.mara.md).
