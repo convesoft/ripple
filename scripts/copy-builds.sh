@@ -16,14 +16,14 @@ if [[ ! -e $from/.cargo-build-lock ]]; then
     note "$main has no debug build to copy"
     exit 0
 fi
-# A copied link would let builds here write into the build of the main checkout.
-if [[ -L $from ]]; then
-    note "$from is a symbolic link, so nothing was copied"
-    exit 0
-fi
 # Cargo's own lock, held until the script ends: a build in progress has half-written files.
 if ! exec {lock}<"$from/.cargo-build-lock" || ! flock --shared --nonblock "$lock"; then
     note "Cargo builds in $main, so nothing was copied"
+    exit 0
+fi
+# Through a copied link, builds here would write into the build of the main checkout. Cargo makes none.
+if ! links=$(find "$from" -type l -print -quit) || [[ -n $links ]]; then
+    note "$from has symbolic links or cannot be read, so nothing was copied"
     exit 0
 fi
 
