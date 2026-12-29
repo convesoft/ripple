@@ -18,7 +18,7 @@ See [ADR-ITEM-HASHES, REQ-UNCERTAIN-CHANGES](../docs/selection.mara.md).
 
 ## Summary of Changes
 
-Calls to a `#[track_caller]` function of the workspace count as observing a position. `src/items/names.rs` gathers the marked names, and the imports that rename them, from all Rust files before `WorkspaceSnapshot::capture` parses any file. It reads declarations, receivers, imports, and uses from the syntax tree, and keeps track of the variables in scope. It scans tokens only in macros and in code that syn does not parse. `RustSource::parse_in` then gives code that uses such a name an explicit position over all of its tokens. The stored format is unchanged. A baseline from before this change holds no such position, so a file selects more tests at its first edit and never fewer.
+Calls to a `#[track_caller]` function of the workspace count as observing a position. `src/items/names.rs` gathers the marked names, and the imports that rename them, from all Rust files before `WorkspaceSnapshot::capture` parses any file. It reads declarations, receivers, and uses from the syntax tree, in patterns and signatures too, and no variable hides a name. It scans tokens only for the names that imports give, in macros, and in code that syn does not parse. If a signature names such a function, or a function with a local `impl` does, a moved position selects the package, because a test can observe it without running the function. `RustSource::parse_in` then gives code that uses such a name an explicit position over all of its tokens. The stored format is unchanged. A baseline from before this change holds no such position, so a file selects more tests at its first edit and never fewer.
 
 Items: ADR-ITEM-HASHES (extended), REQ-UNCERTAIN-CHANGES, ADR-CHANGE-EFFECTS.
 
@@ -30,16 +30,30 @@ Measured with Rust 1.100.0:
 - An inner attribute `#![track_caller]` works, and so does the attribute on only the trait's declaration or only an implementation.
 - `?`, `into()`, and operators report the caller through a marked method without naming it. This is `rpl-r45g29`.
 
-Cost in a copy of Mara at 1647e40a: 583 of 3,996 functions gain a position (484 in test files), and 1 file outside its functions. Reading the names took about 0.22 s for 294 files in a release build, because files with the word `as` are parsed twice.
+The first review of pull request 61 found five missed calls and one needless selection. All came from guessing the syntax from tokens: a later variable of the same name, `as/* comment */`, braces in the generics before `&self`, a return type `fn()` before `#![track_caller]`, two Unicode spellings of one name, and an unused import in a function. The same class also held a variable of another scope (`else`, another arm, a nested item, a block with its own import), a variable that `cfg` removes, and `#[cfg(here)]`. `item_changes` tests each, and the edit "line shift under #[track_caller] behind unusual syntax" compares the review's cases with a full run.
 
-The review of pull request 61 found five missed calls and one needless selection. All came from guessing the syntax from tokens: a later variable of the same name, `as/* comment */`, braces in the generics before `&self`, a return type `fn()` before `#![track_caller]`, two Unicode spellings of one name, and an unused import in a function. The same class also held a variable of another scope (`else`, another arm, a nested item, a block with its own import), a variable that `cfg` removes, and `#[cfg(here)]`. `item_changes` tests each, and the edit "line shift under #[track_caller] behind unusual syntax" compares the review's cases with a full run.
+The second review found four more missed calls: a variable of a match arm or a closure hid a call inside its own pattern, the pattern of a `for` loop was not read, and a call in the signature of a function that no test runs reached nobody. It also found two needless selections. Both reworks had tried to tell when a variable hides the function, so the lead ruled that no variable does. `names.rs` went from 418 to 245 lines, and the dependency `unicode-normalization` is gone: all names with a letter outside ASCII count as the same. The edits "line shift under #[track_caller] in patterns" and "line shift under #[track_caller] in the signature of an uncalled function" compare the new cases with a full run. `#[cfg(any(test, track_caller))]` no longer counts as the attribute.
 
-Compared on Mara's replay branch, step 90, with the builds of d79596c (`main`) and bebbbf0 and a baseline from each. The step selects the same 782 tests, because it already widens to whole packages. On the state before it, a blank line at the top of `crates/mara/tests/programs/faults.rs` selects 6 tests with `main` and 16 with this change (8.9 s and 15.8 s on a busy machine). The 10 more tests are in functions that call helpers with the attribute. A blank line at the top of `crates/mara/src/rules/explain.rs` selects the same 15 tests (14.3 s and 11.8 s).
+Cost in Mara at 1647e40a: 909 of 3,996 functions gain a position, and 3 files outside their functions. The version that tracked variables gave 583 and 1. Reading the names took 0.10 to 0.14 s in a release build, since only files with the attribute are parsed twice.
+
+Compared on Mara's replay branch with builds of 9072996 (`main`) and dcfe9e9 (this change), and a baseline from each on the state before step 90. Each step was applied alone to that state. No selection lost a test.
+
+| Edit | `main` | This change |
+| --- | --- | --- |
+| Step 90, 91, 92, 97 | 782, 785, 780, 299 | the same |
+| Blank line at the top of `crates/mara/tests/support/corpus.rs` | 6 | 6 |
+| Of `crates/mara/tests/programs/faults.rs` | 6 | 16 |
+| Of `crates/mara/src/rules/explain.rs` | 15 | 74 |
+| Of `crates/mara-engine/src/document.rs` | 14 | 665 |
+| Of `crates/mara/src/cli/query.rs` | 14 | 779 |
+
+The 10 tests of `faults.rs` call marked helpers. The rest only shares names with marked helpers of Mara's tests: a closure `refused` in `parse_within`, the method `diagnostics`, variables `rows` and `after`, and the functions `gate` and `report` in a constant of `query.rs`. `rpl-hdykmv` tracks a narrower rule.
 
 Ruled out:
 
-- Reading declarations and variables from tokens. See the findings above.
-- Keeping the syntax trees of all files to parse each file once. It would save the second parse, but hold every tree in memory.
-- Counting the name wherever it stands. 1,117 functions and 14 files gained a position, mostly through variables, fields, and methods such as `str::replace`.
+- Reading declarations from tokens, and tracking which variable hides a function. See the findings above.
+- Keeping the syntax trees of the files to parse each once. It would save the second parse, but hold every tree in memory.
+- Counting the name wherever it stands. It gave 1,117 functions and 14 files a position, also through fields and methods such as `str::replace`.
+- Leaving out fields and path prefixes in the arguments of macros. It saved 12 of about 1,020 functions, counting those that had a position before.
 - Hashing only the position of the name. It misses `let f = here;` with a call on a later line, and `<S as T>::here()` broken before the name.
 - Counting imports and declarations. Neither calls anything, and a shift would select the package.
