@@ -267,6 +267,8 @@ enum Stop {
     NoBaseline(PathBuf),
     Rule(RuleError),
     Hidden(BTreeSet<TestId>),
+    /// Build scripts name these variables, and their values are not UTF-8.
+    NotUtf8(BTreeSet<String>),
 }
 
 impl From<decision::Stop> for Stop {
@@ -495,6 +497,20 @@ fn replace(
         let reserved = config.reserve().map_err(Stop::Setup)?;
         config.discard_relinked(&relinked).map_err(Stop::Setup)?;
         let output = config.build(&parts.build).map_err(Stop::Build)?;
+        // Cargo can have reused what a script made from another value. Most requests need no second
+        // look at the context.
+        // @mara implements ADR-CONTEXT-INPUTS
+        let mut named = output.script_variables.iter();
+        let is_text = |name: &String| {
+            let value = nextest.variable(name);
+            value.is_none_or(|value| value.to_str().is_some())
+        };
+        if !named.all(is_text) {
+            let unclear = current(&output.script_variables)?.unclear_script_variables();
+            if !unclear.is_empty() {
+                return Err(Stop::NotUtf8(unclear));
+            }
+        }
         let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();
         let requested = requested.map(|path| nextest.working_directory.join(path));
@@ -797,6 +813,15 @@ impl Stop {
                 Cause::UnknownInputs,
                 format!("cannot find out the current inputs: {error}"),
                 "Correct the named tool or file, then collect again",
+            ),
+            Self::NotUtf8(names) => (
+                Cause::UnknownInputs,
+                format!(
+                    "build scripts name variables whose values are not UTF-8, and Cargo does not \
+                     notice when such a value changes: {}",
+                    listed(names.iter().map(|name| format!("`{name}`")))
+                ),
+                "Unset each of them or give it a value in UTF-8, then collect again",
             ),
             Self::Build(error) => (
                 Cause::BuildFailed,

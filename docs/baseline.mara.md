@@ -251,10 +251,13 @@ Only a build shows which variables the build scripts name. A collection takes th
 Such a value is the one that Cargo compares to decide whether the script runs again:
 
 - An entry of Cargo's `[env]` table with `force` wins over the variable of the process, and that wins over any other entry. If another source gives the same value, nothing changed.
+- An entry with `relative` has the value that Cargo makes of it: the path after the directory that it starts from. A value that is the reported root or a path below it is stored by its place below the root, whatever its source is, so equal checkouts in two places agree. The digest tells such a path from any other text.
+- A variable `CARGO_ENV_<NAME>` replaces the value of an entry and drops its `force`, but `--config` wins over it. If one is set, the digest covers every source instead of the value that wins.
 - What Cargo sets for the script alone does not count, such as `TARGET`. Neither does what Ripple changes for its own build, such as `LLVM_PROFILE_FILE`.
 - An unset variable has the text value `unset`, so it differs from an empty one.
-- Cargo takes a value that is not UTF-8 for an unset variable. Ripple tells the two apart, because the script can.
+- Cargo takes a value that is not UTF-8 for an unset variable, but the script sees it. Cargo can then reuse what the script made from another value. So no baseline describes such a value: `status`, `select`, and `run` find the baseline incompatible, with the text value `not UTF-8`. A collection stops after the build with the cause `unknown-inputs` and keeps the stored baseline. While a variable has such a value, Ripple also builds in a private directory apart from the usual one. A later collection would otherwise reuse the output of that script for an unset variable.
 - Cargo and rustup set some variables for a subcommand, such as `CARGO` and `RUSTUP_TOOLCHAIN`. If a script names one, `cargo ripple` and a direct start of `cargo-ripple` can see two values. The baseline then does not fit, which only costs time.
+- Ripple sees the variables that it gets itself. If `CARGO` names a wrapper that sets or changes such a variable, Cargo sees another value, and a change to it goes unnoticed. Declare the variable that the wrapper takes the value from under `environment`, or set the value before Ripple starts.
 
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 

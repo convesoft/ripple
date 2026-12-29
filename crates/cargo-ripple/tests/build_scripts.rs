@@ -641,10 +641,12 @@ fn a_variable_that_names_the_file_to_read_makes_the_baseline_incompatible() {
 // @mara verifies ADR-CONTEXT-INPUTS
 #[test]
 fn a_variable_counts_as_changed_exactly_if_cargo_runs_the_script_again() {
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 8] = [
         "KEY",
         "PLAIN",
         "FORCED",
+        "RELATIVE",
+        "FORCED_RELATIVE",
         // Cargo sets it for the script only.
         "TARGET",
         // Ripple changes these for its own build.
@@ -653,7 +655,11 @@ fn a_variable_counts_as_changed_exactly_if_cargo_runs_the_script_again() {
     ];
     let named = NAMES.map(|name| format!("println!(\"cargo::rerun-if-env-changed={name}\");\n"));
     let script = format!("fn main() {{\n{}generate(\"1\");\n}}\n", named.concat());
-    let configuration = "[env]\nPLAIN = \"1\"\nFORCED = { value = \"1\", force = true }\n";
+    let configuration = "[env]\n\
+                         PLAIN = \"1\"\n\
+                         FORCED = { value = \"1\", force = true }\n\
+                         RELATIVE = { value = \"a\", relative = true }\n\
+                         FORCED_RELATIVE = { value = \"a\", relative = true, force = true }\n";
     let mut project = prepared(&script, "", &[(".cargo/config.toml", configuration)]);
     project.commit();
     let wrapper = project.base.join("wrapper");
@@ -677,12 +683,18 @@ fn a_variable_counts_as_changed_exactly_if_cargo_runs_the_script_again() {
         printed.contains("/build_script_build`")
     };
     build(&project);
+    let below_root = project.root().join("a").into_os_string().into_string();
+    let below_root = below_root.unwrap();
     let mut changes = 0;
     for (name, value) in [
         ("KEY", "1"),
         ("PLAIN", "1"),
         ("PLAIN", "2"),
         ("FORCED", "2"),
+        ("RELATIVE", &below_root),
+        // How Ripple writes the root elsewhere, but the script sees this text.
+        ("RELATIVE", "<root>/a"),
+        ("FORCED_RELATIVE", "<root>/a"),
         ("TARGET", "other"),
     ] {
         project.set(name, Some(value));
@@ -697,7 +709,110 @@ fn a_variable_counts_as_changed_exactly_if_cargo_runs_the_script_again() {
         project.set(name, None::<&str>);
         build(&project);
     }
-    assert_eq!(changes, 3, "`PLAIN=1` and `FORCED=2` change nothing");
+    assert_eq!(
+        changes, 4,
+        "the other values are those of the `[env]` table"
+    );
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_relative_entry_that_a_script_names_agrees_in_two_checkouts() {
+    let configuration = "[env]\nKEY = { value = \"a\", relative = true }\n";
+    let mut project = prepared(FROM_KEY, "", &[(".cargo/config.toml", configuration)]);
+    project.commit();
+    let report = project.collect("--full");
+    let baseline = report["baseline"].as_str().unwrap();
+    let other = project.base.join("other");
+    git(
+        &project.base,
+        &["clone", "-q", "ws", other.to_str().unwrap()],
+    );
+    fs::copy(project.root().join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+    let state = |project: &Project| {
+        let mut command = Command::new(RIPPLE);
+        command.args(["ripple", "status", "--json", "--baseline", baseline]);
+        let command = command.current_dir(&other).env_clear();
+        let output = command.envs(&project.environment).output().unwrap();
+        let status: Json = serde_json::from_slice(&output.stdout).unwrap();
+        status["state"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(state(&project), "usable");
+    // Cargo gives the script this path, which lies in the first checkout.
+    project.set("KEY", Some(project.root().join("a")));
+    assert_eq!(state(&project), "incompatible");
+}
+
+/// Cargo reads `CARGO_ENV_KEY` in place of an entry `KEY` of the `[env]` table, without `force`.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_variable_in_place_of_an_entry_hides_no_change() {
+    for (entry, before, after) in [
+        ("\"1\"", None, "1"),
+        ("{ value = \"1\", force = true }", Some("a"), "b"),
+    ] {
+        let configuration = format!("[env]\nKEY = {entry}\n");
+        let mut project = prepared(FROM_KEY, "", &[(".cargo/config.toml", &configuration)]);
+        project.commit();
+        project.set("CARGO_ENV_KEY", Some("other"));
+        project.set("KEY", before);
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.set("KEY", Some(after));
+        assert_eq!(project.differing(), [KEY_INPUT], "{entry}");
+    }
+}
+
+/// Cargo takes such a value for an unset variable, so it reuses what the script made without one,
+/// and the other way round.
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn no_evidence_is_collected_under_a_value_that_is_not_utf8() {
+    let app = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
+               #[test] fn reads() { assert_eq!(KEY, 1); }\n";
+    let mut project = prepared(FROM_KEY, "", &[("app/src/lib.rs", app)]);
+    project.commit();
+    let not_utf8 = OsStr::from_bytes(b"\xff");
+    let refused = |project: &Project, mode: &str, previous: &str| {
+        let output = project.run(&["collect", mode, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["cause"], "unknown-inputs", "{report}");
+        let failure = &report["failure"];
+        assert_eq!(failure["previous_baseline"], previous, "{report}");
+        for text in ["reason", "recovery"] {
+            let text = failure[text].as_str().unwrap();
+            assert!(text.contains("UTF-8"), "{text}");
+        }
+        assert!(failure["reason"].as_str().unwrap().contains("`KEY`"));
+    };
+    project.set("KEY", Some(not_utf8));
+    refused(&project, "--full", "absent");
+
+    // The script ran for the refused collection. Its code would fail the test here.
+    project.set("KEY", None::<&str>);
+    let report = project.collect("--full");
+    let baseline = report["baseline"].as_str().unwrap();
+    let stored = fs::read(baseline).unwrap();
+
+    project.set("KEY", Some(not_utf8));
+    assert_eq!(project.differing(), [KEY_INPUT]);
+    for mode in ["--diff", "--full"] {
+        refused(&project, mode, "intact");
+        assert!(fs::read(baseline).unwrap() == stored);
+    }
+    project.set("KEY", None::<&str>);
+    assert!(project.selected().is_empty());
+
+    // The script does not see the value of the process here.
+    let configuration = "[env]\nKEY = { value = \"\", force = true }\n";
+    project.write_input(".cargo/config.toml", configuration);
+    project.write_input("app/src/lib.rs", &app.replace("KEY, 1", "KEY, 2"));
+    project.commit();
+    project.set("KEY", Some(not_utf8));
+    project.collect("--full");
+    assert!(project.differing().is_empty());
 }
 
 // @mara verifies ADR-CONTEXT-INPUTS

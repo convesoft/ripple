@@ -552,23 +552,41 @@ impl Request<'_> {
 
     /// The value that Cargo compares to decide whether a build script runs again. It does not see
     /// what it sets for the script alone, such as `TARGET`. The process wins over an entry of the
-    /// `[env]` table without `force`. Cargo takes a value that is not UTF-8 for an unset variable,
-    /// but the script sees it, so it counts here.
+    /// `[env]` table without `force`.
     // @mara implements ADR-CONTEXT-INPUTS
     fn script_environment(&self, name: &str) -> Value {
         let given = self.nextest.variable(name);
         let entry = self.settings.variable(name);
-        let is_forced = |entry: &[&Json]| entry.get(1).is_some_and(|force| **force == true);
-        match (given, entry) {
-            (Some(value), None) => Value::digest_of(value.as_encoded_bytes()),
-            (Some(value), Some((_, entry))) if !is_forced(&entry) => {
-                Value::digest_of(value.as_encoded_bytes())
-            }
-            (_, Some((value, _))) => {
-                let value = self.portable(value.into());
-                Value::digest_of(value.as_str().unwrap_or_default())
-            }
-            (None, None) => unset(),
+        // Cargo reads this one in place of the entry, unless `--config` sets the entry.
+        let key = name.replace(['-', '.'], "_").to_uppercase();
+        let replacement = self.nextest.variable(&format!("CARGO_ENV_{key}"));
+        let replacement = replacement.filter(|_| entry.is_some());
+        let is_forced = replacement.is_none()
+            && entry
+                .as_ref()
+                .is_some_and(|(_, entry)| entry.get(1).is_some_and(|force| **force == true));
+        let given = given.filter(|_| !is_forced);
+        if given.as_ref().is_some_and(|value| value.to_str().is_none()) {
+            return Value::Text(NOT_UTF8.into());
+        }
+        let given = given.map(|value| text_of(&value));
+        if let (Some(replacement), Some((_, entry))) = (replacement, &entry) {
+            // Which one wins depends on where the entry comes from.
+            let sources = json!([given, text_of(&replacement), entry]);
+            return digest_of(json!(["sources", sources]));
+        }
+        let value = given.or_else(|| entry.map(|(value, _)| value.to_owned()));
+        value.map_or_else(unset, |value| digest_of(self.placed(&value)))
+    }
+
+    /// The value with its place below the reported root, if it is a path there. No other value has
+    /// the same form.
+    fn placed(&self, value: &str) -> Json {
+        let root = self.root.to_str();
+        let below = root.and_then(|root| value.strip_prefix(root));
+        match below.filter(|below| below.is_empty() || below.starts_with('/')) {
+            Some(below) => json!(["below-root", below]),
+            None => json!(["value", value]),
         }
     }
 
@@ -832,6 +850,9 @@ fn is_program(path: &Path) -> bool {
 fn unset() -> Value {
     Value::Text("unset".into())
 }
+
+/// The value of a variable that Cargo cannot compare. No baseline holds it.
+pub(super) const NOT_UTF8: &str = "not UTF-8";
 
 fn missing() -> Value {
     Value::Text("missing".into())

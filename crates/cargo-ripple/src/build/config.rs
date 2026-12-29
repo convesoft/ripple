@@ -89,7 +89,8 @@ impl BuildConfig {
     /// Read the dependency graph and set up the build directory. Nothing is compiled.
     ///
     /// Each distinct plan gets its own directory. Cargo cannot see a change in the wrapper's
-    /// choices and would otherwise reuse crates built under the previous plan.
+    /// choices and would otherwise reuse crates built under the previous plan. Neither does it see
+    /// that a variable has a value that is not UTF-8, so a build with such variables stays apart.
     // @mara implements REQ-INSTRUMENTATION
     pub fn prepare(mut options: BuildOptions) -> io::Result<Self> {
         options.directory = options.directory.canonicalize()?;
@@ -113,6 +114,14 @@ impl BuildConfig {
         let content = serde_json::to_vec_pretty(&plan)?;
         let mut hasher = DefaultHasher::new();
         content.hash(&mut hasher);
+        // The names suffice, since no baseline comes from a build whose scripts name one of them.
+        // @mara implements ADR-CONTEXT-INPUTS
+        let variables = options.environment.iter();
+        let variables = variables.filter(|(_, value)| value.to_str().is_none());
+        let unclear: Vec<_> = variables.map(|(name, _)| name).collect();
+        if !unclear.is_empty() {
+            unclear.hash(&mut hasher);
+        }
         let root = metadata
             .target_directory
             .join("ripple")

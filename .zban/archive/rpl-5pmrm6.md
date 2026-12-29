@@ -52,7 +52,7 @@ let value = std::fs::read_to_string(&name).unwrap();
 
 A changed value of a variable that a local build script names with `rerun-if-env-changed` makes the baseline incompatible. No path changed, and the script can then read a file that the baseline does not know, so nothing narrower is safe. The context holds each name as `build-env:<name>`, with a digest of the value or `unset`. `ScriptInputs::add` collects the names from the output that Cargo keeps. `status`, `select`, `run`, and `collect --diff` compare the names in the baseline with the environment now, and each collection replaces them. The database format did not change.
 
-The value is the one that Cargo 1.100.0 compares, read in its source (`LocalFingerprint::from_env`, `env_config`) and confirmed with real runs: a forced `[env]` entry, then the process, then any other entry. A value that is not UTF-8 is the exception. Cargo takes it for unset, and Ripple tells the two apart.
+The value is the one that Cargo 1.100.0 compares, read in its source (`LocalFingerprint::from_env`, `env_config`) and confirmed with real runs: a forced `[env]` entry, then the process, then any other entry. A value that is not UTF-8 is the exception, as the next section says.
 
 Proof: `pnpm run checks` passed. `reference_selection` first failed on the stale `known-miss` key of "variable that a build script names", and passes without it. `build_scripts` covers both forms, unset, empty and unchanged values, a refresh, a comparison with real Cargo, and that no output and no baseline holds the value.
 
@@ -67,3 +67,20 @@ Ruled out:
 Scripts of registry and Git dependencies remain open in rpl-cebm7m.
 
 Mara items: ADR-CONTEXT-INPUTS, REQ-CONTEXT, ADR-CHANGE-EFFECTS
+
+## Fixes after the review
+
+A review found three ways to miss a change. Real runs of Cargo 1.100.0 and its source (`EnvConfigValue::resolve`, `LocalFingerprint::from_env`) confirmed how Cargo behaves.
+
+- A `relative` entry of `[env]` compared equal to the literal text `<root>/foo`, and unequal to `$PWD/foo`, which is what Cargo makes of it. Ripple now compares the value that the script sees. The digest marks a path below the reported root by its form, so no text can equal it, and two checkouts still agree.
+- `CARGO_ENV_<NAME>` replaces an `[env]` entry and drops its `force`. Ripple ignored this, found while looking for more cases of the first kind. If such a variable is set, the digest covers every source.
+- Cargo takes a value that is not UTF-8 for an unset one. It reused the output of the script in both directions, so a refused collection could also spoil the next one with the variable unset. A collection now stops after the build with `unknown-inputs`, before a test runs, and keeps the baseline. Builds with such variables get a private directory of their own. `status`, `select`, and `run` find the baseline incompatible.
+
+A wrapper in `CARGO` that changes a named variable stays a limit, recorded in ADR-CONTEXT-INPUTS.
+
+Each fix has a test in `build_scripts` that failed before it: `a_variable_counts_as_changed_exactly_if_cargo_runs_the_script_again`, `a_variable_in_place_of_an_entry_hides_no_change`, and `no_evidence_is_collected_under_a_value_that_is_not_utf8`. `a_relative_entry_that_a_script_names_agrees_in_two_checkouts` passed before and guards the copied baseline.
+
+Ruled out:
+
+- Refusing every collection while any variable is not UTF-8. Most such variables have nothing to do with a build script.
+- Deciding whether `CARGO_ENV_<NAME>` or the entry wins. That depends on whether `--config` sets the entry.
