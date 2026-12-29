@@ -1,19 +1,20 @@
 ---
 title: Investigate running the most relevant tests first
-status: in-progress
+status: done
 type: task
 priority: low
 parent: rpl-n4trbd
 created_at: 2026-12-29T16:22:14Z
+closed_at: 2026-12-29T21:54:38Z
 ---
 
 A small selection still takes as long as its slowest test. In Mara, cargo-affected picked 11 to 13 % of the tests and saved little time, because tests of the daemon wait 10 s and more. If the tests most likely to fail ran first, a developer would see a failure sooner. Every selected test still runs.
 
 - [x] Measure on seeded faults in the playground how long the first failure takes now, and with an order that prefers short tests and those that few other changes would select.
 - [x] Find out how nextest can take an order. Its `priority` setting belongs to the configuration of the user, which Ripple copies and otherwise leaves alone.
-- [ ] Decide whether the gain is worth it, and ask the maintainer before changing the order that a user sees.
+- [x] Decide whether the gain is worth it, and ask the maintainer before changing the order that a user sees. The maintainer decided on 2026-12-29 to keep the order.
 
-See [GOAL-FOCUSED-TESTS](../docs/product.mara.md), [REQ-RUN-PLAN](../docs/selection.mara.md) and [ADR-NEXTEST](../docs/collection.mara.md).
+See [GOAL-FOCUSED-TESTS](../../docs/product.mara.md), [REQ-RUN-PLAN](../../docs/selection.mara.md) and [ADR-NEXTEST](../../docs/collection.mara.md).
 
 ## Results (2026-12-29)
 
@@ -79,6 +80,21 @@ From its [documentation](https://nexte.st/docs/configuration/test-priorities/), 
 
 Scripts and raw data: `~/Work/local/experiments/2026-12-29-ripple-test-order`.
 
-### Open for the maintainer
+## Summary of Changes
 
-Whether to drop the change of order, as recommended. If few functions first is wanted for CI, measure it with the slots and priorities of that CI first.
+The maintainer decided on 2026-12-29 that Ripple keeps nextest's order. ADR-NEXTEST records the decision and its reason. No code changed.
+
+**To revisit this, start with the section "Decision and how to revisit it" in the README of `~/Work/local/experiments/2026-12-29-ripple-test-order`** (only on the maintainer's machine). The folder holds the scripts, the faults, the logs, the baseline, and the build of Ripple. The simulation of a new order reads only these files and takes less than a second. Real runs need step 90 of the playground (47511d20).
+
+Look again if one of these holds:
+
+- The time before the first test falls well below 7.5 s.
+- CI needs a faster first failure. Model the slots and priorities of that CI first, because the simulation gives each test one equal slot.
+- Another workspace finds its failures late. Today's order depends on package names.
+
+If an order gets built, take few functions first: it needs only the baseline, and a passing full suite took 24.0 s against 23.8 s. Set no order if the user's configuration sets any priority.
+
+Ruled out:
+
+- Short tests first. A passing full suite took 33.2 s instead of 23.8 s, and the baseline stores no durations.
+- Writing a priority into the user's configuration. A tool configuration for `profile.default` does the same and leaves the file alone.

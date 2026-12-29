@@ -47,6 +47,8 @@ During collection only, insert a [target runner](https://nexte.st/docs/features/
 
 Changing just the default profile can miss a named profile with its own filter. In a check with nextest 0.9.152, an explicit `-E 'none()'` excluded every test under both profiles.
 
+Ripple does not reorder the tests to show a failure sooner. In Mara on 2026-12-29, about 7.5 s passed for the build and the selection before any test started. For 14 seeded faults, a simulation put the first failure on average 2.3 s after that with nextest's order, and 1.2 s with the best orders that Ripple could compute. Those orders showed one fault about 5 s later. Starting the shortest tests first also made a passing full suite take 33.2 s instead of 23.8 s. The issue `rpl-d7k4qh` holds the measurements and says how to repeat them. Revisit this if the time before the first test falls well below 7.5 s, or if CI needs a faster first failure.
+
 Embedding `nextest-runner` would tie Ripple to an [internal API](https://nexte.st/docs/stability/). [Wrapper scripts](https://nexte.st/docs/configuration/wrapper-scripts/) require experimental opt-in and can bypass the target runner. Setup scripts operate on groups of tests and cannot isolate individual attempts. Revisit the shim if nextest offers a stable way to set and report a profile destination per attempt.
 
 ---
