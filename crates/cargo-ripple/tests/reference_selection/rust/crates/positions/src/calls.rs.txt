@@ -1,0 +1,33 @@
+use std::fmt::Write;
+
+use tracked::here;
+
+#[test]
+fn in_a_let() {
+    let line = here();
+    assert_eq!(line, 7);
+}
+
+#[test]
+fn in_assert_eq() {
+    assert_eq!(here(), 13);
+}
+
+#[test]
+fn in_vec() {
+    let lines = vec![here()];
+    assert_eq!(lines, [18]);
+}
+
+#[test]
+fn in_format() {
+    let line = format!("{}", here());
+    assert_eq!(line, "24");
+}
+
+#[test]
+fn in_write() {
+    let mut line = String::new();
+    write!(line, "{}", here()).unwrap();
+    assert_eq!(line, "31");
+}

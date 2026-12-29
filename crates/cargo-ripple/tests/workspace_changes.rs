@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use cargo_ripple::config::Workspace;
+use cargo_ripple::items::changes::{PositionEvidence, SourceChanges, Uncertainty};
 use cargo_ripple::items::workspace::{InputChange, SnapshotError, WorkspaceSnapshot};
 use cargo_ripple::items::{ItemId, SourcePath};
 use cargo_ripple::nextest::Nextest;
@@ -516,6 +517,50 @@ fn requested(directory: &Path, options: &[&str]) -> WorkspaceSnapshot {
     };
     let workspace = Workspace::read(&request).unwrap();
     WorkspaceSnapshot::capture(&workspace.root, None, None, &workspace.output_directories).unwrap()
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_line_shift_shows_through_a_function_of_another_package_that_reports_its_caller() {
+    let scratch = TempDir::new().unwrap();
+    let root = scratch.path();
+    write(root, "Cargo.toml", "[workspace]\n");
+    let tracked = "#[track_caller]\npub fn here() -> u32 { 1 }\n";
+    write(root, "crates/z/src/lib.rs", tracked);
+    let caller = "fn reads() -> u32 { z::here() }\nfn plain() -> u32 { 1 }\n";
+    let other = "use z::here;\nfn other() -> u32 { 1 }\n";
+    let populate = |shift: &str| {
+        write(root, "crates/a/src/lib.rs", &format!("{shift}{caller}"));
+        write(root, "crates/a/src/other.rs", &format!("{shift}{other}"));
+    };
+    populate("");
+    let before = capture(root);
+    populate("\n");
+
+    let changes = before.changes_to(&capture(root)).unwrap();
+    let changes = changes.into_iter().map(|(path, change)| match change {
+        InputChange::Modified(Some(rust)) => (path, rust),
+        change => panic!("{change:?}"),
+    });
+    let path = |path| SourcePath::new(path).unwrap();
+    let reads = ItemId {
+        source: path("crates/a/src/lib.rs"),
+        qualified_name: "reads".into(),
+    };
+    let position = Uncertainty::Position {
+        item: Some(reads),
+        evidence: PositionEvidence::Explicit,
+    };
+    let observed = SourceChanges {
+        uncertain: [position].into(),
+        ..Default::default()
+    };
+    // Nothing observes the shift in the other file.
+    let expected = [
+        (path("crates/a/src/lib.rs"), observed),
+        (path("crates/a/src/other.rs"), SourceChanges::default()),
+    ];
+    assert_eq!(Vec::from_iter(changes), expected);
 }
 
 // @mara verifies REQ-WORKSPACE-CHANGES

@@ -1,0 +1,12 @@
+#[derive(Debug)]
+pub struct Error {
+    pub line: u32,
+}
+
+impl From<()> for Error {
+    #[track_caller]
+    fn from((): ()) -> Self {
+        let line = std::panic::Location::caller().line();
+        Self { line }
+    }
+}

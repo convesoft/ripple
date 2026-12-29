@@ -14,6 +14,24 @@ Coverage tells us which functions a test ran. A hash tells us whether a function
 
 For example, an ordinary comment above `search` moves its lines. Its hash stays the same. Replacing `<` with `<=` in the function changes the hash and selects tests that ran `search`.
 
+Two versions of unchanged code differ if the code moved and can observe its position. `line!()`, `column!()`, `Location`, and a macro that Ripple does not know show this in the code itself. A call to a `#[track_caller]` function does not, because the attribute can stand in another file or package. So Ripple first gathers the names of all functions and methods with this attribute from the Rust files of the workspace, and then reads each file with these names.
+
+- The attribute counts inside `cfg_attr`, at the start of the body, on the declaration of a trait method or an external function, and on an implementation. Names that `use a as b` gives also count, through several imports if needed.
+- Ripple reads declarations and uses from the syntax tree, in every position, including patterns and signatures. It reads plain tokens only for the names that imports give, in the arguments of macros, and in code that the parser does not know. If the attribute stands in such code, it marks every function there, and each can be a method.
+- Ripple compares names, not what they resolve to, so anything else of the same name only selects more tests. All names with a letter outside ASCII count as the same, because the compiler normalizes their spelling. A field or a module does not count, except in the arguments of a macro. A name after a dot counts only if a function of that name takes `self`.
+- A parameter or local variable counts like the function of the same name. Whether it hides the function depends on scopes, imports, and `cfg`, and each attempt to decide this left out tests.
+- A function that uses one of them counts as moved when any of its tokens moved. The call can stand apart from the name, as in `let f = here;`. A function pointer reports the definition, so a definition names itself.
+- Outside functions, only expressions count, such as the value of a constant. An import or a declaration calls nothing.
+
+In Mara at `1647e40a`, 909 of 3,996 functions gain a position through this, because helpers have names such as `check` and `rows` that variables share. It matters only when lines shift above such a function.
+
+These calls stay unnoticed after a line shift:
+
+- `#[track_caller]` functions of the standard library, such as `unwrap`, and of external crates. Counting `unwrap` would select almost every test after a line shift, usually for the line in a panic message.
+- Calls that name no method: operators, `?`, `into()`, and `for`.
+- A type that the body of a function chooses behind `impl Trait`, if a test observes it without running the function.
+- Functions whose name or attribute comes from a macro, and those in generated code or in a file without the extension `rs`.
+
 Git line ranges need the original revision. Hashing whole files would also rerun tests of unrelated functions. A hash alone cannot tell two methods with identical bodies apart.
 
 ---
@@ -191,7 +209,7 @@ The first step needs no build. Compare the current inputs with those of the refr
 
 A test recorded a function with the hash of each definition that shared its name. The function differs for that test when the current definitions are another set. This covers an edit, a removal, and an ambiguous name alike.
 
-A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. With an attribute macro or a declaration in its body it stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains such a path, whatever its filterset is, so only the tests of the rule are selected. This does not hold for a path on which the build depends.
+A function that is added, a change outside every function, a file that does not parse, and a function that can run or generate code during compilation all have the effect `packages`. An unchanged function that moved and can observe it has this effect too if either version can run during compilation, as a `const fn` can. The same holds if its signature names a `#[track_caller]` function of the workspace, as in `fn row() -> [u8; here()]`, or if it names one and its body declares an `impl`, a macro, an `extern` block, or an item with a symbol name of its own, such as a `#[no_mangle]` static. A declaration in the arguments of a macro counts too, because the macro can pass it on. A test can observe such a position without running the function. Any other function with an attribute macro or such a declaration stays with the tests that recorded it, or every line added above a function with an attribute would select its whole package. So does a path that is no Rust file, has no hits, and matches no rule, since a build script or a test can read it. A rule explains such a path, whatever its filterset is, so only the tests of the rule are selected. This does not hold for a path on which the build depends.
 
 The build depends on a path if a crate compiles the file in, if a build script reads it, or if it lies in a package with a `proc-macro` target. Ripple first finds what the path selects without any rule. A rule that names tests takes nothing from that, not even the full suite, and adds its tests. Rules with the filterset `none()` declare that the path affects no test, so they remove what follows from the build. If several rules match the path, each must have this filterset. Only the text `none()` counts, whatever spaces it holds. A filterset that happens to match no test still names tests.
 

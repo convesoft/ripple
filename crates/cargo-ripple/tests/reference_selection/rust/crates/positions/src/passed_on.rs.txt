@@ -1,0 +1,23 @@
+use tracked::constant::constant;
+
+macro_rules! same {
+    ($item:item) => {
+        $item
+    };
+}
+
+struct Row;
+
+#[allow(dead_code)]
+fn uncalled() {
+    same! {
+        impl Row {
+            const LINE: u32 = constant();
+        }
+    }
+}
+
+#[test]
+fn reads_the_constant_of_an_uncalled_function() {
+    assert_eq!(Row::LINE, 15);
+}

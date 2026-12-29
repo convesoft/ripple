@@ -7,14 +7,16 @@ use std::ops::Range;
 use proc_macro2::{Delimiter, Group, Ident, Spacing, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use sha2::{Digest, Sha256};
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, Block, FnArg, ImplItem, Item, Meta, ReceiverKind, Signature, Token, TraitItem,
-    Visibility,
+    Attribute, Block, Expr, FnArg, ImplItem, Item, Macro, Meta, ReceiverKind, Signature, Token,
+    TraitItem, Visibility,
 };
 
+use super::names::{Uses, WorkspaceNames};
 use super::{ItemHash, ItemId, SourceItem, SourcePath};
 
 /// One Rust file. A file that does not parse keeps its content digest, so an edit still shows.
@@ -58,7 +60,8 @@ pub struct Function {
 /// Why an edit to a function can affect code that never executes it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Reach {
-    /// A `const fn` or a procedural macro can run during compilation.
+    /// A `const fn` or a procedural macro can run during compilation. So can a call that reports
+    /// its position in the signature, or in a function with a local declaration.
     CompileTime,
     /// An attribute macro on the function or around it can generate other code.
     AttributeMacro,
@@ -69,18 +72,25 @@ pub enum Reach {
 /// Digests of the source positions that the code can observe.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Positions {
-    /// Where the code invokes `line!()` or `column!()`, or names `Location`.
+    /// Where the code invokes `line!()` or `column!()`, or names `Location`. For code that names a
+    /// `#[track_caller]` function of the workspace, where every token of the code is.
     pub explicit: Option<Vec<u8>>,
     /// Where every token is, if a macro that Ripple does not know could read a position.
     pub opaque: Option<Vec<u8>>,
 }
 
 impl RustSource {
-    // @mara implements ADR-ITEM-HASHES
+    /// Parse a file by itself. To compare positions, use [`Self::parse_in`].
     pub fn parse(path: SourcePath, bytes: &[u8]) -> Self {
+        Self::parse_in(path, bytes, &WorkspaceNames::default())
+    }
+
+    /// Parse a file of a workspace that gives these names a meaning.
+    // @mara implements ADR-ITEM-HASHES
+    pub fn parse_in(path: SourcePath, bytes: &[u8], names: &WorkspaceNames) -> Self {
         let items = std::str::from_utf8(bytes)
             .map_err(|error| error.to_string())
-            .and_then(|text| parse_items(&path, text).map_err(|error| error.to_string()));
+            .and_then(|text| parse_items(&path, text, names).map_err(|error| error.to_string()));
         Self {
             path,
             content: digest(Sha256::new_with_prefix(bytes)),
@@ -101,7 +111,7 @@ impl RustSource {
     }
 }
 
-fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
+fn parse_items(path: &SourcePath, text: &str, names: &WorkspaceNames) -> syn::Result<RustItems> {
     let mut file = syn::parse_file(text)?;
     // syn removes both prefixes before it assigns spans.
     let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
@@ -110,6 +120,7 @@ fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
 
     let mut extract = Extract {
         path,
+        names,
         offset,
         functions: Vec::new(),
         macro_definitions: 0,
@@ -121,11 +132,67 @@ fn parse_items(path: &SourcePath, text: &str) -> syn::Result<RustItems> {
     };
     extract.items(&mut file.items, &root);
     let outside = Fingerprint::of(file.to_token_stream(), false);
+    let mut calls = OutsideCalls {
+        names,
+        positions: outside.positions,
+    };
+    calls.visit_file(&file);
     Ok(RustItems {
         functions: extract.functions,
         outside: outside.hash,
-        outside_positions: outside.positions,
+        outside_positions: calls.positions,
     })
+}
+
+/// Finds calls that can report their position outside every function, as in a constant. An import
+/// or a declaration only gives the name, and its position means nothing.
+struct OutsideCalls<'a> {
+    names: &'a WorkspaceNames,
+    positions: Positions,
+}
+
+impl<'ast> Visit<'ast> for OutsideCalls<'_> {
+    /// Ripple treats an attribute that can run code apart.
+    fn visit_attribute(&mut self, _: &'ast Attribute) {}
+
+    /// Only an unknown macro stands here outside an expression. Its positions count already.
+    fn visit_macro(&mut self, _: &'ast Macro) {}
+
+    /// Code that the parser does not know.
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        if self
+            .names
+            .reports_caller(|uses| uses.visit_token_stream(tokens))
+        {
+            self.positions.observe_all(tokens);
+        }
+    }
+
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        if self
+            .names
+            .reports_caller(|uses| uses.visit_expr(expression))
+        {
+            self.positions.observe_all(expression);
+        }
+    }
+}
+
+impl Positions {
+    /// Count where every token of code is that uses a function that reports its caller.
+    ///
+    /// The name alone does not tell what the function reports. A path can begin on an earlier
+    /// line, and `let f = here;` leaves the call to a later one. A function pointer reports the
+    /// definition, which names the function too.
+    // @mara implements REQ-UNCERTAIN-CHANGES
+    fn observe_all(&mut self, code: &impl ToTokens) {
+        let everywhere = Fingerprint::of(code.to_token_stream(), true)
+            .positions
+            .opaque;
+        let hash = Sha256::new_with_prefix(self.explicit.take().unwrap_or_default())
+            .chain_update(everywhere.unwrap_or_default());
+        self.explicit = Some(hash.finalize().to_vec());
+    }
 }
 
 /// The code around a function.
@@ -156,6 +223,7 @@ fn within(context: &ItemHash, tokens: TokenStream) -> ItemHash {
 /// Moves functions out of the syntax tree, leaving the code around them.
 struct Extract<'a> {
     path: &'a SourcePath,
+    names: &'a WorkspaceNames,
     offset: usize,
     functions: Vec<Function>,
     macro_definitions: usize,
@@ -280,7 +348,20 @@ impl Extract<'_> {
         }
 
         let span = byte_span(&tokens, self.offset);
-        let fingerprint = Fingerprint::of(tokens, in_macro);
+        let mut fingerprint = Fingerprint::of(tokens.clone(), in_macro);
+        let reports_caller = self.names.reports_caller(|uses| {
+            uses.visit_signature(signature);
+            uses.visit_block(block);
+        });
+        if reports_caller {
+            fingerprint.positions.observe_all(&tokens);
+        }
+        // Without a run of the function, other code can observe a length in the types of the
+        // signature, or a local declaration. The name of the function is no such call.
+        let in_types = |uses: &mut Uses| visit::visit_signature(uses, signature);
+        if (reports_caller && local.0) || self.names.reports_caller(in_types) {
+            reach.insert(Reach::CompileTime);
+        }
         let id = ItemId {
             source: self.path.clone(),
             qualified_name: format!("{}{}", scope.name, signature.ident),
@@ -346,12 +427,37 @@ fn byte_span(tokens: &TokenStream, offset: usize) -> Range<usize> {
     start + offset..end + offset
 }
 
+/// Finds what a function body declares that other code can use without running the function.
 struct LocalDeclarations(bool);
 
 impl<'ast> Visit<'ast> for LocalDeclarations {
     fn visit_item(&mut self, item: &'ast Item) {
         self.0 |= matches!(item, Item::Impl(_) | Item::Macro(_) | Item::ForeignMod(_));
         visit::visit_item(self, item);
+    }
+
+    /// Other code can read a static by its symbol.
+    fn visit_attribute(&mut self, attribute: &'ast Attribute) {
+        self.visit_token_stream(&attribute.to_token_stream());
+    }
+
+    /// A macro can pass a declaration in its arguments on unchanged.
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        const WORDS: [&str; 6] = [
+            "impl",
+            "extern",
+            "macro_rules",
+            "no_mangle",
+            "export_name",
+            "link_section",
+        ];
+        for token in tokens.clone() {
+            match token {
+                TokenTree::Ident(word) => self.0 |= WORDS.iter().any(|known| word.unraw() == known),
+                TokenTree::Group(group) => self.visit_token_stream(&group.stream()),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -634,7 +740,7 @@ fn is_keyword(ident: &Ident) -> bool {
     syn::parse2::<syn::Ident>(ident.to_token_stream()).is_err()
 }
 
-fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
+pub(super) fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
     let punct = |token: Option<&TokenTree>, expected| matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected);
     let mut before = before.iter().rev();
     let last = before.next();
@@ -643,9 +749,10 @@ fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
 }
 
 /// Whether an attribute is `name`, or a `cfg_attr` that can expand to it.
-fn can_apply(meta: &Meta, name: &str) -> bool {
-    meta.path().is_ident(name)
-        || (meta.path().is_ident("cfg_attr")
+pub(super) fn can_apply(meta: &Meta, name: &str) -> bool {
+    let is = |name| matches!(meta.path().get_ident(), Some(ident) if ident.unraw() == name);
+    is(name)
+        || (is("cfg_attr")
             && arguments(meta).map_or(true, |arguments| {
                 arguments.iter().skip(1).any(|meta| can_apply(meta, name))
             }))

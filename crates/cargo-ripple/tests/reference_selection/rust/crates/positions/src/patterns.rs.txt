@@ -1,0 +1,23 @@
+use tracked::constant::constant;
+
+struct Row<const N: usize>([u8; N]);
+
+#[test]
+fn in_a_match_pattern() {
+    match Row(Default::default()) {
+        Row::<{ constant() as usize }>(constant) => assert_eq!(constant.len(), 8),
+    }
+}
+
+#[test]
+fn in_a_closure_pattern() {
+    let read = |Row::<{ constant() as usize }>(constant)| constant.len();
+    assert_eq!(read(Row(Default::default())), 14);
+}
+
+#[test]
+fn in_a_loop_pattern() {
+    for Row::<{ constant() as usize }>(data) in [Row(Default::default())] {
+        assert_eq!(data.len(), 20);
+    }
+}

@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 pub mod changes;
+pub mod names;
 pub mod rust;
 pub mod workspace;
 
