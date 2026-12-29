@@ -42,11 +42,11 @@ Run one Rust test file with `dev test -- --projects=cargo-ripple -- --test <name
 Use the branch [`playground/ripple-replay`](https://github.com/convesoft/mara/tree/playground/ripple-replay) of Mara for every measurement or trial on a real workspace. It replays 428 commits of Mara with fixed build settings, and 100 of them are numbered steps that change production code. Its [README](https://github.com/convesoft/mara/blob/playground/ripple-replay/playground/README.md) lists the commands.
 
 ```sh
-dev build && export PATH="$PWD/target/debug:$PATH"
-git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach "$DIR"   # an absolute path
-cd "$DIR" && dev setup
-dev step 90 before && dev baseline   # collect with the build under test
-dev step 90 && dev select            # then `dev test` shows what fails
+dev build && export PATH="$PWD/target/debug:$PATH" &&
+git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach "$DIR" &&   # a new absolute path
+cd "$DIR" && dev setup &&
+dev step 90 before && dev baseline &&   # collect with the build under test
+dev step 90 && dev select               # then `dev test -- --no-fail-fast` shows all that fails
 ```
 
 - For a change to collection, the baseline, or selection, compare the build of `origin/main` with yours on steps that exercise it. Record the steps, both commits of Ripple, the selected tests, and the times in the issue. Collect a baseline with each build, because Ripple refuses the baseline of another build.

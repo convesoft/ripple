@@ -40,7 +40,7 @@ dev step 90 && dev select            # then `dev test` shows what fails
 
 ## Summary of Changes
 
-- `AGENTS.md` holds the section, unchanged from the text above. The file now has exactly 120 lines, its limit, so the next addition must shorten something.
+- `AGENTS.md` holds the section above. After the review, its commands stop at the first failure, so that an occupied `$DIR` is never used, and the full run has `--no-fail-fast`, because the playground's nextest configuration stops at the first failing test. The file now has exactly 120 lines, its limit, so the next addition must shorten something.
 - rpl-3vse6e, rpl-0vqzwr and rpl-ddz8qt name the playground for their measurements. rpl-0vqzwr may need a copy of Mara if the playground's profiles stay small. rpl-4j4zz0 keeps its copies.
 - rpl-f17z88 also got the comparison with cargo-affected, which the maintainer added on 2026-12-29.
 - Proof: `dev checks` passed with 407 of 407 tests and no lost checks. In a new worktree of the playground, `dev setup` took 17 s and copied the builds, and `dev step 90 before` checked out dd3cad67.
