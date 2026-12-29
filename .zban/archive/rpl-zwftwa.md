@@ -34,6 +34,8 @@ Cost in a copy of Mara at 1647e40a: 583 of 3,996 functions gain a position (484 
 
 The review of pull request 61 found five missed calls and one needless selection. All came from guessing the syntax from tokens: a later variable of the same name, `as/* comment */`, braces in the generics before `&self`, a return type `fn()` before `#![track_caller]`, two Unicode spellings of one name, and an unused import in a function. The same class also held a variable of another scope (`else`, another arm, a nested item, a block with its own import), a variable that `cfg` removes, and `#[cfg(here)]`. `item_changes` tests each, and the edit "line shift under #[track_caller] behind unusual syntax" compares the review's cases with a full run.
 
+Compared on Mara's replay branch, step 90, with the builds of d79596c (`main`) and bebbbf0 and a baseline from each. The step selects the same 782 tests, because it already widens to whole packages. On the state before it, a blank line at the top of `crates/mara/tests/programs/faults.rs` selects 6 tests with `main` and 16 with this change (8.9 s and 15.8 s on a busy machine). The 10 more tests are in functions that call helpers with the attribute. A blank line at the top of `crates/mara/src/rules/explain.rs` selects the same 15 tests (14.3 s and 11.8 s).
+
 Ruled out:
 
 - Reading declarations and variables from tokens. See the findings above.
