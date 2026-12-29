@@ -1,6 +1,6 @@
 ---
 title: Investigate coverage from forcibly terminated children
-status: todo
+status: done
 type: task
 parent: rpl-n4trbd
 blocked_by:
@@ -8,14 +8,15 @@ blocked_by:
   - rpl-f17z88
 discovered_from: rpl-2p5mw3
 created_at: 2026-12-24T21:49:14Z
+closed_at: 2026-12-29T23:00:35Z
 ---
 
 Proposal 5 would use continuous LLVM profiles to keep coverage when a child dies before flushing. Mara still needs explicit rules until the evidence justifies a change.
 
-See [ADR-CANDIDATES](../docs/product.mara.md), [RISK-LOST-CHILD](../docs/collection.mara.md).
+See [ADR-CANDIDATES](../../docs/product.mara.md), [RISK-LOST-CHILD](../../docs/collection.mara.md).
 
-- [ ] Compare normal and continuous profiles for a controlled interruption on Linux x86-64 and ARM64.
-- [ ] Check attribution and completeness against a normal exit. Report the cost and which cases still need rules.
+- Not needed: compare normal and continuous profiles for a controlled interruption on Linux x86-64 and ARM64.
+- Not needed: check attribution and completeness against a normal exit. Report the cost and which cases still need rules.
 
 ## Added on 2026-12-25
 
@@ -33,14 +34,14 @@ Rules select Mara's slow daemon and signal tests for every edit to the sources o
 
 - [x] Take the comparison table of rpl-f17z88 and its times for each test. For steps whose change does not affect these tests, find out how much longer the selection takes with them than without them. Tests run in parallel, so a sum of their durations overstates that. Run a few steps both ways if the table does not settle it.
 - [x] Measure `library_daemon` the same way in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`. Report it apart from the others.
-- [ ] If the cost is little, tell the maintainer and stop here. The two tasks at the top are then not needed.
-- [ ] Otherwise do the two tasks at the top and bring the maintainer a recommendation before Ripple changes.
+- [x] If the cost is little, tell the maintainer and stop here. The two tasks at the top are then not needed.
+- Not needed: otherwise do the two tasks at the top and bring the maintainer a recommendation before Ripple changes.
 
 rpl-63hwft and rpl-8a2nde, on the Node addon, wait until after the first release. A Vitest worker is therefore no case to compare here.
 
 ## Cost of the rules, measured on 2026-12-29
 
-**The cost is little.** On a 32-thread machine the rules for killed children add less than a second to a selected run. On Mara's CI, `library_daemon` adds an estimated 3 s to runs of 174 to 267 s. By the maintainer's rule the work stops here, and the two tasks at the top about continuous profiles are not needed. This issue stays open until the lead has told the maintainer.
+**The cost is little.** On a 32-thread machine the rules for killed children add less than a second to a selected run. On Mara's CI, `library_daemon` adds an estimated 3 s to runs of 174 to 267 s. By the maintainer's rule the work stops here, and the two tasks at the top about continuous profiles are not needed. The lead told the maintainer on 2026-12-30.
 
 ### Daemon and signal tests
 
@@ -82,3 +83,11 @@ The test takes 8.4 to 8.7 s inside the selection, but other tests set the length
 - ARM64, and the measured effect on a CI runner.
 
 Logs, filters and the timing script: `~/Work/local/experiments/2026-12-29-ripple-library-daemon-cost`.
+
+## Summary of Changes
+
+The rules that always select Mara's tests of killed children cost less than a second for each selected run on a 32-thread machine. The maintainer had asked to stop in that case, so continuous LLVM profiles were not tried and the rules stay. No code changed.
+
+Look again if a selection without `browser_limits` and `library_parity` becomes possible, because `library_daemon` (6.9 s) could then set the length of the run, or if CI runs these tests in more of its short jobs.
+
+Proof: the tables above. Logs, filters and the timing script are in `~/Work/local/experiments/2026-12-29-ripple-library-daemon-cost`.
