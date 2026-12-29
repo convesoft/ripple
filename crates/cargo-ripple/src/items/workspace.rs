@@ -175,6 +175,12 @@ impl WorkspaceSnapshot {
         })
     }
 
+    /// Whether the absolute path is an input.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        let path = path.strip_prefix(&self.root).ok().and_then(SourcePath::new);
+        path.is_some_and(|path| self.inputs.contains_key(&path))
+    }
+
     /// Digest each file at or below these paths that is no input. A path is relative to the root,
     /// and no link to a directory is followed. A file that cannot be read counts as absent, since
     /// the build could not read it either. If a path itself is a directory, it gets a digest that

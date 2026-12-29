@@ -1,5 +1,8 @@
 //! Runs while `generated` and `expanded` compile.
 
+#[path = "../../origin/src/step.rs"]
+pub mod step;
+
 pub fn key() -> u8 {
     1
 }

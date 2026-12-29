@@ -1,4 +1,4 @@
-//! The rows of format version 3. Any change to them needs a new
+//! The rows of format version 4. Any change to them needs a new
 //! [`FORMAT_VERSION`](crate::baseline::FORMAT_VERSION).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,8 +25,8 @@ use crate::nextest::{TestBinaryId, TestId};
 ///   neither for any other file.
 /// - `script`: a path that the build scripts of a package read. `unlisted` holds such a file if it is
 ///   no input, and each directory that a script names.
-/// - `compiled`: one package that compiles a file which is no Rust file, or compiles through a
-///   symbolic link, by its directory. `link` holds the target of each such link and
+/// - `compiled`: one package that compiles a file, by its directory. The file is no Rust file, a
+///   symbolic link, or a Rust file that another package than the nearest one compiles. `link` holds the target of each such link and
 ///   whether Rust lies behind it.
 /// - `item`: one definition that a test ran. The hash is null if no definition is known.
 const SCHEMA: &str = "

@@ -229,6 +229,11 @@ impl Compared {
         }))
     }
 
+    /// The inputs that the comparison used.
+    pub fn current(&self) -> &WorkspaceSnapshot {
+        &self.now
+    }
+
     /// The inputs and the context that the comparison used.
     pub fn into_current(self) -> (WorkspaceSnapshot, Context) {
         (self.now, self.fit.inputs.context)
