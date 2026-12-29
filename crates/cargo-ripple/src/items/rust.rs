@@ -453,7 +453,7 @@ impl<'ast> Visit<'ast> for LocalDeclarations {
         ];
         for token in tokens.clone() {
             match token {
-                TokenTree::Ident(word) => self.0 |= WORDS.iter().any(|known| word == known),
+                TokenTree::Ident(word) => self.0 |= WORDS.iter().any(|known| word.unraw() == known),
                 TokenTree::Group(group) => self.visit_token_stream(&group.stream()),
                 _ => {}
             }

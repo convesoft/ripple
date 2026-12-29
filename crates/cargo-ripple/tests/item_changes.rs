@@ -480,6 +480,7 @@ fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
         "macro_rules! define { () => { #[track_caller] fn here() {} } }",
         "#!/usr/bin/env don't\n#[track_caller] fn here() {}",
         "#!/usr/bin/env run /*\n#[track_caller] fn there() {} use there as here; // */",
+        "#!/* reason */[allow(unused)] use there as here;\n#[track_caller] fn there() {}",
         "\u{feff}#![allow(unused)] #[track_caller] fn r#here() {}",
         "#[track_caller] fn there() {} pub use there as here;",
         // The second import uses the name from the first.
@@ -690,6 +691,10 @@ fn edits_that_reach_past_runtime_coverage_say_why() {
         // Other code can read the static by its symbol.
         (
             "fn f() { #[unsafe(no_mangle)] static N: u8 = 1; }",
+            Reach::LocalDeclaration,
+        ),
+        (
+            "fn f() { #[unsafe(r#no_mangle)] static N: u8 = 1; }",
             Reach::LocalDeclaration,
         ),
     ] {
