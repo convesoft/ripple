@@ -17,7 +17,7 @@ Seen on 2026-12-29 with 243aa98 in Mara's replay playground (branch `playground/
 
 `install` already replaces the plan and the link to the wrapper if they differ. The links to `runtime` and `built` files hold absolute targets in the old worktree. `links.json` records them, and `reserve` removes the recorded links before a build.
 
-- [ ] Measure the first `collect --full` in a new worktree now, and with a copied build directory that Ripple finds. Close this if the gain is small.
+- [ ] Measure the first `collect --full` in a new worktree of the playground that `AGENTS.md` describes, now and with a copied build directory that Ripple finds. Close this if the gain is small.
 - [ ] Name the directory without the path of the workspace. Look at the other absolute paths in the plan too, `external_roots` and `instrumented_externals`. Different plans at one path must still get different directories.
 - [ ] Show that Cargo reuses the instrumented dependencies although the wrapper then has another path.
 - [ ] Test a copied build directory through the built binary: the collection uses no file of the old worktree, neither a declared `runtime` file nor a program that a test finds through `CARGO_MANIFEST_DIR`, and changes nothing there.
