@@ -24,3 +24,5 @@ Seen on 2026-12-29 with 243aa98 in Mara's replay playground (branch `playground/
 - [ ] Say in the docs how to copy the directory safely while no collection or Cargo build runs in it.
 
 See [REQ-INSTRUMENTATION, ADR-RUNTIME-LINKS](../docs/collection.mara.md) and [REQ-PATH-BASE](../docs/baseline.mara.md).
+
+The investigation rpl-q9az3t does the first task, and its recommendation covers this issue too. The other tasks wait for that.

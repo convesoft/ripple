@@ -2,8 +2,10 @@
 title: Investigate coverage from forcibly terminated children
 status: todo
 type: task
+parent: rpl-n4trbd
 blocked_by:
   - rpl-v91569
+  - rpl-f17z88
 discovered_from: rpl-2p5mw3
 created_at: 2026-12-24T21:49:14Z
 ---
@@ -22,3 +24,16 @@ The maintainer said on 2026-12-25, in a Mara thread, that Mara's signal tests ar
 Mara has two kinds of test that depend on this. Eight tests end `mara` by a signal and are selected by a name rule. The host test `library_daemon` ends daemons with `SIGKILL`, so its processes write no profile.
 
 rpl-63hwft is a draft that would check whether a Vitest worker that loads a `cdylib` in Node exits normally and writes a profile. If it runs and the worker is killed first, add that worker as a case to compare here.
+
+## Added on 2026-12-29
+
+The maintainer put this issue into the epic rpl-n4trbd as an investigation. It can run beside rpl-d7k4qh and rpl-q9az3t.
+
+Rules select Mara's slow daemon and signal tests for every edit to the sources of the engine or the CLI. First find out what that costs.
+
+- [ ] Take the comparison table of rpl-f17z88. For each step, add up the run time of these tests where the change does not affect them, and compare it with the run time of the whole selection.
+- [ ] Measure `library_daemon` in a disposable copy of Mara, because the commands of the playground leave out `mara::hosts`.
+- [ ] If the cost is little, tell the maintainer and stop here. The two tasks at the top are then not needed.
+- [ ] Otherwise do the two tasks at the top and bring the maintainer a recommendation before Ripple changes.
+
+rpl-63hwft and rpl-8a2nde, on the Node addon, wait until after the first release. A Vitest worker is therefore no case to compare here.

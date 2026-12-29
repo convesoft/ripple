@@ -20,7 +20,8 @@ An ordinary commit in Mara makes Ripple select nearly the whole suite. Ripple na
 3. If it is, rpl-699fr0 builds it into the selection. That touches `selection.rs` and the baseline format, so do it after the known misses in `reference_selection/corpus.toml`, or agree on the order with their lead.
 4. rpl-x5vw0q is independent and can be done at any time.
 5. The order of tests and the refresh after a run come next. They gain more once selections are small.
-6. rpl-ybj4e8 (coverage of killed children) and rpl-14tydt (file tracing) stay as they are. They mostly replace path rules.
+6. rpl-ybj4e8 (coverage of killed children) is an investigation beside step 5. The maintainer added it on 2026-12-29. It first uses the table of rpl-f17z88 to measure what the rules for these tests cost, and stops there if that is little.
+7. rpl-14tydt (file tracing) stays as it is. It mostly replaces path rules.
 
 Not in scope: predicting from past results which tests to skip. It conflicts with GOAL-TRUST.
 
