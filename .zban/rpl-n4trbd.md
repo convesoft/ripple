@@ -11,7 +11,7 @@ An ordinary commit in Mara makes Ripple select nearly the whole suite. Ripple na
 
 - Mara's replay playground, step 2: 764 of 764 tests selected. Step 90: 782 of 1,015. Most of them have the reason `uncertain-change` alone. Both runs used 243aa98 and passed.
 - In the last 100 commits of Mara that change production Rust code, about 77 change something outside a function body or add a function, and 61 add one. This is a rough text match on the diffs and no run of Ripple.
-- The five Mara edits in rpl-4j4zz0 changed existing code and selected 10 to 263 tests, so they do not show this.
+- The five Mara edits in rpl-4j4zz0 changed existing code and selected 16 to 266 tests, so they do not show this.
 
 ## Plan
 
@@ -29,8 +29,8 @@ Not in scope: predicting from past results which tests to skip. It conflicts wit
 The branch `playground/ripple-replay` of Mara replays 428 commits, 100 of them numbered steps that change production code. It is on GitHub, at 921c1f36. Never merge it. Its `playground/README.md` explains the commands. The central clone `~/Work/github.com/convesoft/mara-playground` holds its builds. Do not work there, but add a worktree:
 
 ```sh
-git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach DIR
-cd DIR && dev setup
+git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach "$DIR"   # an absolute path
+cd "$DIR" && dev setup
 dev step 90 before && dev baseline
 dev step 90 && dev select
 ```

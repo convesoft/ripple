@@ -27,7 +27,7 @@ The [background](../docs/background.mara.md) rejects static analysis as a replac
 Throwaway code outside `crates/`. Use about 10 steps of the playground that the epic describes, spread over the range, with step 2 and step 90 among them.
 
 - [ ] For each step, record what Ripple selects now and what the comparison would select.
-- [ ] Decide which build to compare. The instrumented build matches the coverage but must then be compiled for each selection. The ordinary build is there anyway but must be kept or hashed at collection. Report the time and disk use of the choice.
+- [ ] Decide which build to compare. The instrumented build matches the coverage but must then be compiled for each selection. The ordinary build must be kept or hashed at collection, and compiled for it first if it is missing: `collect --full` in a clean checkout leaves no `target/debug`. Report the time and disk use of the choice.
 - [ ] Compare two builds of the same source first. They must show no difference. Look at symbol names, crate hashes, codegen units and absolute paths.
 - [ ] Handle line numbers in panic messages and in `line!()`, which change with every shift. Do not hide a line that a test can observe.
 - [ ] Look for tests that it would leave out wrongly. Run the edits of `reference_selection`, and new ones that add a function, change a constant, a `static`, an import, a type's layout and a trait implementation, and remove an implementation. Confirm each with a full run that shows which tests fail.

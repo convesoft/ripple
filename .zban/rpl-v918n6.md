@@ -23,8 +23,8 @@ Use the branch [`playground/ripple-replay`](https://github.com/convesoft/mara/tr
 
 ```sh
 dev build && export PATH="$PWD/target/debug:$PATH"
-git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach <dir>
-cd <dir> && dev setup
+git -C ~/Work/github.com/convesoft/mara-playground worktree add --detach "$DIR"   # an absolute path
+cd "$DIR" && dev setup
 dev step 90 before && dev baseline   # collect with the build under test
 dev step 90 && dev select            # then `dev test` shows what fails
 ```
