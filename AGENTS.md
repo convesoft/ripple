@@ -2,7 +2,7 @@
 
 ## Project
 
-Ripple will select affected tests for Rust workspaces that use cargo-nextest. The [cargo-ripple package](crates/cargo-ripple/) holds the library and the command. The [Node API](packages/ripple/) starts the packaged command.
+Ripple selects the tests that a change affects in Rust workspaces that use cargo-nextest. It is not released yet. The [cargo-ripple package](crates/cargo-ripple/) holds the library and the command. The [Node API](packages/ripple/) starts the packaged command.
 
 Use `$increment` for each issue, from grounding through merge. This file takes precedence. Start with the [docs index](docs/index.mara.md). The [background](docs/background.mara.md) explains why Mara and nx-rust need a replacement for cargo-affected.
 
@@ -72,7 +72,7 @@ For approved work, you may push the issue branch, open a PR, and enable auto-mer
 
 1. Run `pnpm run checks`. Open a PR to `main` with a Conventional Commit title. Use the [template](.github/pull_request_template.md) to record the change, verification, Mara IDs, and zban issue.
 2. Have another agent or the lead review the pushed commit against the issue and its Mara items. Use `$increment` to choose the review. Treat `.github/workflows/` as sensitive. Exempt: a pull request that changes only `.zban/`, unless it adds an issue or changes the scope of one.
-3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat checks and review.
+3. Address findings and resolve review conversations. Enable squash auto-merge for the reviewed commit. If [Ripple checks](.github/workflows/ci.yml) already passed, squash-merge it directly. Disable auto-merge before pushing edits, then repeat the checks. The lead reads a fix that stays within the findings. Get another independent review when it changes the risk or goes beyond them.
 4. Follow the PR through merge and check the CI run on `main`. If the combined changes break `main`, prioritize a fix or revert through a new PR.
 
 ## Delegation
