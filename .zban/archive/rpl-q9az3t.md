@@ -19,7 +19,7 @@ Skipping a test only because it passed is not safe. An edit can make it reach co
 - [x] Compare the options: a documented workflow with `collect --diff`, an opt-in refresh after a run, or no change.
 - [x] Ask the maintainer before a run writes to the baseline. REQ-READ-ONLY and ADR-EXPLICIT-COLLECTION now rule that out. The maintainer agreed on 2026-12-29 that `run` stays read-only.
 
-See [REQ-READ-ONLY, ADR-REFRESH-POINT](../docs/baseline.mara.md) and [ADR-EXPLICIT-COLLECTION, REQ-DIFF-COLLECTION](../docs/collection.mara.md).
+See [REQ-READ-ONLY, ADR-REFRESH-POINT](../../docs/baseline.mara.md) and [ADR-EXPLICIT-COLLECTION, REQ-DIFF-COLLECTION](../../docs/collection.mara.md).
 
 ## The flow to aim for
 
@@ -72,7 +72,7 @@ The first edit inside a function selected 173 tests, 149 of them as `changed-fil
 - The edits inside a function are artificial. They stand for the small selections that the epic aims for.
 - `collect --diff` refuses uncommitted edits, so it does not cover the cycle before a commit.
 
-The last task stays open. It applies only if the maintainer wants a run that writes. Scripts, logs, and data: `~/Work/local/experiments/2026-12-29-ripple-worktree-baseline`.
+Scripts, logs, and data: `~/Work/local/experiments/2026-12-29-ripple-worktree-baseline`.
 
 ## Summary of Changes
 
