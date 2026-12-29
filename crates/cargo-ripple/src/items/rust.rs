@@ -7,6 +7,7 @@ use std::ops::Range;
 use proc_macro2::{Delimiter, Group, Ident, Spacing, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use sha2::{Digest, Sha256};
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
@@ -15,7 +16,7 @@ use syn::{
     TraitItem, Visibility,
 };
 
-use super::names::WorkspaceNames;
+use super::names::{Uses, WorkspaceNames};
 use super::{ItemHash, ItemId, SourceItem, SourcePath};
 
 /// One Rust file. A file that does not parse keeps its content digest, so an edit still shows.
@@ -59,7 +60,8 @@ pub struct Function {
 /// Why an edit to a function can affect code that never executes it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Reach {
-    /// A `const fn` or a procedural macro can run during compilation.
+    /// A `const fn` or a procedural macro can run during compilation. So can a call that reports
+    /// its position in the signature, or in a function with a local declaration.
     CompileTime,
     /// An attribute macro on the function or around it can generate other code.
     AttributeMacro,
@@ -347,11 +349,18 @@ impl Extract<'_> {
 
         let span = byte_span(&tokens, self.offset);
         let mut fingerprint = Fingerprint::of(tokens.clone(), in_macro);
-        if self.names.reports_caller(|uses| {
+        let reports_caller = self.names.reports_caller(|uses| {
             uses.visit_signature(signature);
             uses.visit_block(block);
-        }) {
+        });
+        if reports_caller {
             fingerprint.positions.observe_all(&tokens);
+        }
+        // Without a run of the function, other code can observe a length in the types of the
+        // signature, or a constant of a local `impl`. The name of the function is no such call.
+        let in_types = |uses: &mut Uses| visit::visit_signature(uses, signature);
+        if (reports_caller && local.0) || self.names.reports_caller(in_types) {
+            reach.insert(Reach::CompileTime);
         }
         let id = ItemId {
             source: self.path.clone(),
@@ -715,9 +724,10 @@ pub(super) fn is_attribute(before: &[TokenTree], group: &Group) -> bool {
 }
 
 /// Whether an attribute is `name`, or a `cfg_attr` that can expand to it.
-fn can_apply(meta: &Meta, name: &str) -> bool {
-    meta.path().is_ident(name)
-        || (meta.path().is_ident("cfg_attr")
+pub(super) fn can_apply(meta: &Meta, name: &str) -> bool {
+    let is = |name| matches!(meta.path().get_ident(), Some(ident) if ident.unraw() == name);
+    is(name)
+        || (is("cfg_attr")
             && arguments(meta).map_or(true, |arguments| {
                 arguments.iter().skip(1).any(|meta| can_apply(meta, name))
             }))

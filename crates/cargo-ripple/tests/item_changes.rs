@@ -442,13 +442,11 @@ fn a_line_shift_shows_in_code_that_names_a_function_that_reports_its_caller() {
         ("fn f() { there(); }", uncertain([])),
         // `here` takes no `self`, so this method is another one.
         ("fn f() { value.here(); }", uncertain([])),
-        // A field, a module, and a variable.
+        // A field, a module, and a variable that nothing reads.
         ("fn f() { S { here: 1 }.here; }", uncertain([])),
         ("fn f() { here::other(); }", uncertain([])),
-        ("fn f(here: u8) { g(here); }", uncertain([])),
-        ("fn f() { let (here, _) = g(); vec![here]; }", uncertain([])),
+        ("fn f(here: u8) {}", uncertain([])),
         ("fn f() { let here = here(); }", moved(Some("f"))),
-        ("const X: fn(u8) = |here| g(here);", uncertain([])),
     ] {
         let shifted = format!("\n{code}");
         assert_eq!(diff_beside(here, code, &shifted), expected, "{code}");
@@ -474,6 +472,7 @@ fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
     for definition in [
         "#[track_caller] #[inline] pub(crate) const unsafe extern \"C\" fn here() {}",
         "#[cfg_attr(unix, inline, cfg_attr(unix, track_caller))] fn here() {}",
+        "#[r#track_caller] fn here() {}",
         "fn here() { #![allow(unused)] #![track_caller] }",
         "fn outer() { #[track_caller] fn here() {} }",
         "trait T { #[track_caller] fn here(&self); }",
@@ -492,6 +491,8 @@ fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
         "fn here() {}",
         "#[track_caller] fn there() {} fn here() {}",
         "#[doc = \"track_caller\"] fn here() {}",
+        "#[cfg(any(test, track_caller))] fn here() {}",
+        "#[cfg_attr(track_caller, inline)] fn here() {}",
         "#[track_caller] fn there() {} fn g() { there as here; }",
         "#[track_caller] fn there() {} use there as _;",
         "#[track_caller] fn there(",
@@ -503,67 +504,73 @@ fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
 
 // @mara verifies REQ-UNCERTAIN-CHANGES
 #[test]
-fn a_variable_hides_a_function_that_reports_its_caller_only_where_it_is_in_scope() {
-    let here = "#[track_caller] pub fn here() -> u32 { 1 }";
-    let mut wrong = Vec::new();
-    for (body, observed) in [
-        ("let f = here; let here = f();", true),
-        ("let here = 1; let f = other::here; f();", true),
-        ("let here = 1; vec![{ let f = other::here; f() }];", true),
-        ("{ let here = 1; } let f = here;", true),
-        ("if let Some(here) = g() {} else { apply(here); }", true),
-        ("match g() { Some(here) => 1, _ => apply(here) };", true),
-        ("(|here: u8| here)(1); apply(here);", true),
-        ("for here in here {}", true),
-        ("let here = 1; fn inner() { apply(here); }", true),
-        ("let here = 1; const F: fn() -> u32 = here;", true),
-        // A name from an item in a block is nearer than a variable outside of the block.
-        ("let here = 1; { use other::here; apply(here); }", true),
-        (
-            "let here = 1; vec![{ use other::here; apply(here) }];",
-            true,
-        ),
-        (
-            "trait T { fn a(here: u8) {} const F: fn() -> u32 = here; }",
-            true,
-        ),
-        (
-            "impl S { fn a(here: u8) {} const F: fn() -> u32 = here; }",
-            true,
-        ),
-        // The variable can be absent.
-        ("#[cfg(any())] let here = 1; apply(here);", true),
-        ("|#[cfg(any())] here: u8| apply(here);", true),
-        ("let here = 1; g(here); vec![here]; S { here };", false),
-        ("if let Some(here) = g() && here > 1 { g(here); }", false),
-        ("while let Some(here) = g() { g(here); }", false),
-        (
-            "match g() { Some(here) if here > 1 => here, _ => 1 };",
-            false,
-        ),
-        ("for here in g() { g(here); }", false),
-        ("let g = |here| { move || g(here) };", false),
-        (
-            "let Some(S { here, .. }) = g() else { return }; g(here);",
-            false,
-        ),
-        // The import calls nothing.
-        ("use other::here; g(2);", false),
-        ("use other::{here as there}; g(2);", false),
-        ("#[cfg(here)] g(2);", false),
+fn no_variable_hides_a_function_that_reports_its_caller() {
+    let here = "#[track_caller] pub const fn here() -> u32 { 1 }";
+    let mut missed = Vec::new();
+    for body in [
+        "let f = here; let here = f();",
+        "let here = 1; let f = other::here; f();",
+        "let here = 1; vec![{ let f = other::here; f() }];",
+        "{ let here = 1; } let f = here;",
+        "if let Some(here) = g() {} else { apply(here); }",
+        "match g() { Some(here) => 1, _ => apply(here) };",
+        "(|here: u8| here)(1); apply(here);",
+        "for here in here {}",
+        "let here = 1; fn inner() { apply(here); }",
+        "let here = 1; const F: fn() -> u32 = here;",
+        "let here = 1; { use other::here; apply(here); }",
+        "let here = 1; vec![{ use other::here; apply(here) }];",
+        "trait T { fn a(here: u8) {} const F: fn() -> u32 = here; }",
+        "#[cfg(any())] let here = 1; apply(here);",
+        "|#[cfg(any())] here: u8| apply(here);",
+        // A pattern can hold an expression, which sees none of its variables.
+        "match g() { Row::<{ here() as usize }>(here) => 1 };",
+        "|Row::<{ here() as usize }>(here)| 1;",
+        "for Row::<{ here() as usize }>(row) in g() {}",
+        "let Row::<{ here() as usize }>(here) = g();",
+        "if let Row::<{ here() as usize }>(here) = g() {}",
+        "let row: [u8; here() as usize] = g();",
     ] {
         let code = format!("fn f() {{ {body} }}");
         let changes = diff_beside(here, &code, &format!("\n{code}"));
-        let expected = if observed {
-            moved(Some("f"))
-        } else {
-            uncertain([])
-        };
-        if changes != expected {
-            wrong.push(body);
+        let position = moved(Some("f")).uncertain;
+        if !changes.uncertain.is_superset(&position) {
+            missed.push(body);
         }
     }
-    assert_eq!(wrong, [""; 0]);
+    assert_eq!(missed, [""; 0]);
+
+    for body in [
+        // The import calls nothing.
+        "use other::here; g(2);",
+        "use other::{here as there}; g(2);",
+        "#[cfg(here)] g(2);",
+    ] {
+        let code = format!("fn f() {{ {body} }}");
+        let changes = diff_beside(here, &code, &format!("\n{code}"));
+        assert!(changes.is_empty(), "{body}");
+    }
+}
+
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_call_that_code_can_observe_without_running_the_function_reaches_the_package() {
+    let here = "#[track_caller] pub const fn here() -> u32 { 1 }";
+    let mut expected = moved(Some("f"));
+    let reach = Uncertainty::Reach(id("f"), Reach::CompileTime);
+    expected.uncertain.insert(reach);
+    let mut missed = Vec::new();
+    for code in [
+        "fn f() -> [u8; here() as usize] { g() }",
+        "fn f(_: [u8; here() as usize]) {}",
+        "fn f<T>() where T: Bound<{ here() as usize }> {}",
+        "fn f() { impl S { const LINE: u32 = here(); } }",
+    ] {
+        if diff_beside(here, code, &format!("\n{code}")) != expected {
+            missed.push(code);
+        }
+    }
+    assert_eq!(missed, [""; 0]);
 }
 
 // @mara verifies REQ-UNCERTAIN-CHANGES

@@ -308,7 +308,8 @@ fn git_listing(
 
 impl Input {
     /// The bytes behind a path and their kind: `l` for the target of a link that leads to no
-    /// regular file, `x` for an executable file, and `f` for any other file. `None` when no file or link exists there.
+    /// regular file, `x` for an executable file, and `f` for any other file. `None` when no file or
+    /// link exists there.
     fn content(file: &Path) -> Result<Option<(u8, Vec<u8>)>, SnapshotError> {
         let absent = |error: &io::Error| {
             matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)

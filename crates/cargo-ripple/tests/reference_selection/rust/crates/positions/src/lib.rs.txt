@@ -6,4 +6,8 @@ mod calls;
 #[cfg(test)]
 mod constants;
 #[cfg(test)]
+mod patterns;
+#[cfg(test)]
+mod signature;
+#[cfg(test)]
 mod syntax;

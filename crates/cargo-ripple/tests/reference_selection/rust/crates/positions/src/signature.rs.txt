@@ -1,0 +1,14 @@
+use tracked::constant::constant;
+
+fn uncalled() -> [u8; constant() as usize] {
+    Default::default()
+}
+
+fn length<const N: usize>(_: fn() -> [u8; N]) -> usize {
+    N
+}
+
+#[test]
+fn reads_a_signature() {
+    assert_eq!(length(uncalled), 3);
+}

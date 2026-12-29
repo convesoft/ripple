@@ -114,6 +114,20 @@ replace = "use tracked::syntax"
 with = "\nuse tracked::syntax"
 
 [[edit]]
+name = "line shift under #[track_caller] in patterns"
+workspace = "rust"
+file = "crates/positions/src/patterns.rs"
+replace = "use tracked::constant"
+with = "\nuse tracked::constant"
+
+[[edit]]
+name = "line shift under #[track_caller] in the signature of an uncalled function"
+workspace = "rust"
+file = "crates/positions/src/signature.rs"
+replace = "use tracked::constant"
+with = "\nuse tracked::constant"
+
+[[edit]]
 name = "line shift under ? that calls #[track_caller]"
 workspace = "rust"
 file = "crates/converted/src/lib.rs"
