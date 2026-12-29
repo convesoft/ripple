@@ -52,18 +52,23 @@ impl LocalPackages {
     }
 
     /// The directories of the packages whose compilation can call this Rust file as part of a
-    /// library: those with a build dependency that reaches its package through normal dependencies,
-    /// and those with a procedural macro that does.
+    /// library: those with a build dependency that reaches the package nearest above the file, or
+    /// one of those in `compiled`, through normal dependencies, and those with a procedural macro
+    /// that does. `compiled` holds the directories of the packages known to compile the file.
     // @mara implements ADR-CHANGE-EFFECTS
-    pub fn calling(&self, path: &SourcePath) -> BTreeSet<&Path> {
-        let is_rust = path.as_path().extension() == Some("rs".as_ref());
-        let library = self.directory_of(path).filter(|_| is_rust);
-        let Some(library) = library else {
+    pub fn calling<'a>(
+        &'a self,
+        path: &SourcePath,
+        compiled: &BTreeSet<&'a Path>,
+    ) -> BTreeSet<&'a Path> {
+        // Any other file can be data. An edit to one reaches all dependents of these packages.
+        if path.as_path().extension() != Some("rs".as_ref()) {
             return BTreeSet::new();
-        };
+        }
         let mut callers = BTreeSet::new();
         let mut reached = BTreeSet::new();
-        let mut pending = vec![library];
+        let mut pending: Vec<_> = compiled.iter().copied().collect();
+        pending.extend(self.directory_of(path));
         while let Some(library) = pending.pop() {
             if !reached.insert(library) {
                 continue;

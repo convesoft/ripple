@@ -458,10 +458,12 @@ A build script can read a file below the root that no listing holds, such as one
 
 Ripple leaves out the target directory of the request as [REQ-WORKSPACE-CHANGES](selection.mara.md#01MAN06ZBG5DTM75EK74RT8V5W) describes. The directory can lack a cache mark, for example if only the baseline was restored into it. It can also hold sources, since `--target-dir` accepts any directory. So a collection keeps the inputs there that the previous baseline lists. Ignore rules and cache marks still apply to them. In Git, such a file that is untracked makes the checkout differ from its commit.
 
+An input there counts like any other source. The collection maps hits in it and records the packages that compile it.
+
 Ripple cannot tell any other untracked file there from a build output, even if the compiler reads it. A build script can write a file there that the crate includes. Two limits follow:
 
 - Without Git, a source file inside the target directory is an input only if an earlier baseline lists it. A first collection with the target directory pointed at a directory of sources misses them. Keep sources out of the target directory or track them in Git.
-- If a link inside the target directory is retargeted, the change goes unnoticed. A source reached through a link below an output directory, or a link that leads into one, is not followed.
+- If a link inside the target directory that is no input is retargeted, the change goes unnoticed. If a link leads to a file there that is no input, the baseline does not record which packages compile through the link.
 
 Cargo can reuse a binary after a symbolic link leads to another file, even if that file is newer than the last build. The hits would then belong to the old file. So before each build in its private directory, a collection deletes the outputs of every compilation there that read a file through a link, if that link changed after the compiler started. The change time of the link shows this. It also deletes those of each package that compiled through a link whose target differs from the one in the previous baseline. Cargo compiles what lacks an output, and then its dependents. The ordinary target directory stays untouched. Two limits follow:
 

@@ -122,7 +122,6 @@ workspace = "files"
 file = "crates/lender/src/code.rs"
 replace = "= 1"
 with = "= 2"
-known-miss = { issue = "rpl-1b88wc", tests = ["borrower compiles_by_include", "borrower compiles_by_path"] }
 
 [[edit]]
 name = "function in a Rust file that another package reads with include_str!"
@@ -182,6 +181,13 @@ workspace = "compile"
 file = "crates/generator/src/lib.rs"
 replace = "    1\n"
 with = "    2\n"
+
+[[edit]]
+name = "function in a Rust file of another package that a build script and a procedural macro call"
+workspace = "compile"
+file = "crates/origin/src/step.rs"
+replace = "    0\n"
+with = "    1\n"
 
 # Files that tests read, and the configuration
 

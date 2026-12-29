@@ -1,5 +1,5 @@
-//! Runs `cargo ripple` on disposable workspaces that compile files without the extension `rs`, or
-//! read them in a build script.
+//! Runs `cargo ripple` on disposable workspaces that compile files without the extension `rs` or Rust
+//! files of another package, or read files in a build script.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -768,4 +768,351 @@ fn a_silenced_file_selects_nothing_whatever_part_of_the_build_reads_it() {
         }
         assert_eq!(project.ripple(&["select"])["silenced"], json!([]));
     }
+}
+
+const FOREIGN: &str = "shared/src/code.rs";
+/// Tests of a package that compiles [`FOREIGN`] as the module `code`, named after the package.
+const FOREIGN_TESTS: &str = "const TWICE: u8 = code::twice(1);\n\
+    #[test] fn NAME_limit() { assert_eq!(code::LIMIT, 1); }\n\
+    #[test] fn NAME_twice() { assert_eq!(TWICE, 2); }\n\
+    #[test] fn NAME_calls() { assert_eq!(code::called(), 1); }\n";
+
+/// `included` and `pathed` compile a Rust file of `shared` and one outside every package, without a
+/// dependency on `shared`. `user` depends on `included`, `scripted` has a build script that names
+/// the file of `shared`, and `other` has no part in this.
+fn foreign(filterset: Option<&str>) -> Project {
+    let project = Project::new();
+    let workspace = "[workspace]\nmembers = [\"shared\", \"included\", \"pathed\", \"user\", \
+                     \"scripted\", \"other\"]\nresolver = \"3\"\n";
+    let rules = filterset.map(|filterset| rules("workspace", &[("shared/**", filterset)]));
+    project.write(
+        "ws/Cargo.toml",
+        &(workspace.to_owned() + &rules.unwrap_or_default()),
+    );
+    let tests = |name| FOREIGN_TESTS.replace("NAME", name);
+    let included = "pub mod code { include!(\"../../shared/src/code.rs\"); }\n\
+                    mod loose { include!(\"../../loose.rs\"); }\n\
+                    #[test] fn included_loose() { assert_eq!(loose::called() + loose::N, 2); }\n";
+    let pathed = "#[path = \"../../shared/src/code.rs\"]\nmod code;\n\
+                  #[path = \"../../loose.rs\"]\nmod loose;\n\
+                  #[test] fn pathed_loose() { assert_eq!(loose::N, 1); }\n";
+    for (package, dependencies, library) in [
+        (
+            "shared",
+            "",
+            "pub mod code;\n#[test] fn own() {}\n".to_owned(),
+        ),
+        ("included", "", included.to_owned() + &tests("included")),
+        ("pathed", "", pathed.to_owned() + &tests("pathed")),
+        (
+            "user",
+            "included = { path = \"../included\" }\n",
+            "#[test] fn user() { assert_eq!(included::code::LIMIT, 1); }\n".to_owned(),
+        ),
+        ("scripted", "", "#[test] fn scripted() {}\n".to_owned()),
+        ("other", "", "#[test] fn other() {}\n".to_owned()),
+    ] {
+        project.write(
+            &format!("ws/{package}/Cargo.toml"),
+            &manifest(package, dependencies),
+        );
+        project.write(&format!("ws/{package}/src/lib.rs"), &library);
+    }
+    let script = "fn main() { println!(\"cargo:rerun-if-changed=../shared/src/code.rs\"); }\n";
+    project.write("ws/scripted/build.rs", script);
+    let code = "pub const LIMIT: u8 = 1;\n\
+                pub const fn twice(value: u8) -> u8 { value * 2 }\n\
+                pub fn called() -> u8 { 1 }\n";
+    project.write(&format!("ws/{FOREIGN}"), code);
+    let loose = "pub const N: u8 = 1;\npub fn called() -> u8 { 1 }\n";
+    project.write("ws/loose.rs", loose);
+    project
+}
+
+/// What an edit to [`FOREIGN`] selects if a hit need not name the changed code.
+fn every_foreign() -> Option<BTreeSet<String>> {
+    set(&[
+        "included_calls",
+        "included_limit",
+        "included_loose",
+        "included_twice",
+        "own",
+        "pathed_calls",
+        "pathed_limit",
+        "pathed_loose",
+        "pathed_twice",
+        "scripted",
+        "user",
+    ])
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+// @mara verifies REQ-ITEM-CHANGES
+#[test]
+fn a_rust_file_of_another_package_selects_every_package_that_compiles_it() {
+    let project = foreign(None);
+    project.collect();
+    let after = |before, after| {
+        project.edit(FOREIGN, before, after);
+        let (selected, failing) = (project.selected(), project.failing());
+        project.edit(FOREIGN, after, before);
+        let selected = selected.unwrap();
+        assert!(failing.is_subset(&selected), "{failing:?} {selected:?}");
+        Some(selected)
+    };
+    let every = every_foreign();
+    assert_eq!(after("LIMIT: u8 = 1", "LIMIT: u8 = 2"), every);
+    assert_eq!(after("value * 2", "value * 3"), every);
+    let added = "pub fn added() {}\npub const LIMIT";
+    assert_eq!(after("pub const LIMIT", added), every);
+
+    // Hits name this function. The build script adds only its own package.
+    let callers = set(&["included_calls", "pathed_calls", "scripted"]);
+    assert_eq!(after("{ 1 }", "{ 2 }"), callers);
+
+    // No package bounds a constant outside every package.
+    let loose = |before, after| project.selected_after("loose.rs", before, after);
+    assert_eq!(loose("N: u8 = 1", "N: u8 = 2"), None);
+    assert_eq!(loose("{ 1 }", "{ 2 }"), set(&["included_loose"]));
+
+    project.edit(FOREIGN, "LIMIT: u8 = 1", "LIMIT: u8 = 1 + 0");
+    project.ripple(&["collect", "--diff"]);
+    assert_eq!(project.selected(), set(&[]));
+    assert_eq!(after("1 + 0", "2 + 0"), every);
+}
+
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-INPUT-RULES
+#[test]
+fn no_rule_silences_a_rust_file_that_another_package_compiles() {
+    for (filterset, added) in [("none()", None), ("test(=other)", Some("other"))] {
+        let project = foreign(Some(filterset));
+        project.collect();
+        let mut every = every_foreign().unwrap();
+        every.extend(added.map(str::to_owned));
+        // The rule keeps out the script, which only names the file.
+        if added.is_none() {
+            every.remove("scripted");
+        }
+        project.edit(FOREIGN, "LIMIT: u8 = 1", "LIMIT: u8 = 2");
+        assert_eq!(project.selected(), Some(every), "{filterset}");
+    }
+}
+
+/// Code that runs during compilation leaves no hit, whatever package holds its file.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_function_that_a_procedural_macro_of_another_package_compiles_selects_its_users() {
+    let project = Project::new();
+    let members = "[\"shared\", \"maker\", \"user\", \"other\"]";
+    let workspace = format!("[workspace]\nmembers = {members}\nresolver = \"3\"\n");
+    project.write("ws/Cargo.toml", &workspace);
+    let maker = manifest("maker", "") + "\n[lib]\nproc-macro = true\n";
+    let on_maker = manifest("user", "maker = { path = \"../maker\" }\n");
+    let user = "#[test] fn user() { assert_eq!(maker::value!(), 1); }\n";
+    for (package, manifest, library) in [
+        (
+            "shared",
+            manifest("shared", ""),
+            "pub mod code;\n\
+             #[test] fn calls() { assert!(code::value() > 0); }\n\
+             #[test] fn idles() {}\n",
+        ),
+        (
+            "maker",
+            maker,
+            "#[path = \"../../shared/src/code.rs\"]\nmod code;\n\
+             #[proc_macro]\n\
+             pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n\
+                 code::value().to_string().parse().unwrap()\n\
+             }\n",
+        ),
+        ("user", on_maker, user),
+        ("other", manifest("other", ""), "#[test] fn other() {}\n"),
+    ] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest);
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    project.write(&format!("ws/{FOREIGN}"), "pub fn value() -> u8 { 1 }\n");
+    project.collect();
+    project.edit(FOREIGN, "{ 1 }", "{ 2 }");
+    assert_eq!(project.failing(), ["user".to_owned()].into());
+    // A hit names the function for `calls`.
+    assert_eq!(project.selected(), set(&["calls", "user"]));
+}
+
+/// `bridge` compiles a file of `shared` and one outside every package. The build script of `built`
+/// and the procedural macro `maker` call it.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_function_of_another_package_that_a_library_runs_at_compile_time_selects_its_callers() {
+    let project = Project::new();
+    let members = "[\"shared\", \"bridge\", \"built\", \"maker\", \"user\", \"other\"]";
+    let workspace = format!("[workspace]\nmembers = {members}\nresolver = \"3\"\n");
+    project.write("ws/Cargo.toml", &workspace);
+    let on_bridge = "bridge = { path = \"../bridge\" }\n";
+    let built = manifest("built", "") + "\n[build-dependencies]\n" + on_bridge;
+    let maker = manifest("maker", on_bridge) + "\n[lib]\nproc-macro = true\n";
+    let on_maker = manifest("user", "maker = { path = \"../maker\" }\n");
+    for (package, manifest, library) in [
+        (
+            "shared",
+            manifest("shared", ""),
+            "pub mod code;\n\
+             #[test] fn shared_calls() { assert!(code::value() > 0); }\n\
+             #[test] fn shared_idles() {}\n",
+        ),
+        (
+            "bridge",
+            manifest("bridge", ""),
+            "#[path = \"../../shared/src/code.rs\"]\npub mod code;\n\
+             #[path = \"../../loose.rs\"]\npub mod loose;\n\
+             pub fn sum() -> u8 { code::value() + loose::value() }\n\
+             #[test] fn bridge_calls() { assert!(sum() > 0); }\n\
+             #[test] fn bridge_idles() {}\n",
+        ),
+        (
+            "built",
+            built,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
+             #[test] fn built() { assert_eq!(SUM, 2); }\n",
+        ),
+        (
+            "maker",
+            maker,
+            "#[proc_macro]\n\
+             pub fn sum(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n\
+                 bridge::sum().to_string().parse().unwrap()\n\
+             }\n",
+        ),
+        (
+            "user",
+            on_maker,
+            "#[test] fn user() { assert_eq!(maker::sum!(), 2); }\n",
+        ),
+        ("other", manifest("other", ""), "#[test] fn other() {}\n"),
+    ] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest);
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    let script = "fn main() {\n\
+                      println!(\"cargo::rerun-if-changed=build.rs\");\n\
+                      let made = format!(\"const SUM: u8 = {};\", bridge::sum());\n\
+                      let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+                      std::fs::write(out + \"/made.rs\", made).unwrap();\n\
+                  }\n";
+    project.write("ws/built/build.rs", script);
+    for file in [FOREIGN, "loose.rs"] {
+        project.write(&format!("ws/{file}"), "pub fn value() -> u8 { 1 }\n");
+    }
+    project.collect();
+    // Hits name the function for every test that runs it.
+    let callers = ["bridge_calls", "built", "shared_calls", "user"];
+    for (file, expected) in [
+        (FOREIGN, &callers[..]),
+        ("loose.rs", &["bridge_calls", "built", "user"]),
+    ] {
+        project.edit(file, "{ 1 }", "{ 2 }");
+        let failing = ["built".to_owned(), "user".to_owned()].into();
+        assert_eq!(project.failing(), failing, "{file}");
+        assert_eq!(project.selected(), set(expected), "{file}");
+        project.edit(file, "{ 2 }", "{ 1 }");
+        let comment = "// Why.\npub fn value";
+        let selected = project.selected_after(file, "pub fn value", comment);
+        assert_eq!(selected, set(&[]), "{file}");
+    }
+}
+
+/// Git tracks files and a link in the target directory. `read` compiles them beside a file that its
+/// build script generates there.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-WORKSPACE-CHANGES
+#[test]
+fn a_tracked_file_in_the_target_directory_selects_every_package_that_compiles_it() {
+    let project = Project::new();
+    let workspace = "[workspace]\nmembers = [\"hold\", \"read\", \"other\"]\nresolver = \"3\"\n";
+    project.write("ws/Cargo.toml", workspace);
+    let config = "[build]\ntarget-dir = \"hold/target\"\n";
+    project.write("ws/.cargo/config.toml", config);
+    let read = "mod included { include!(\"../../hold/target/manual.rs\"); }\n\
+                #[path = \"../../hold/target/pathed.rs\"]\nmod pathed;\n\
+                mod fragment { include!(\"../../alias/defs.in\"); }\n\
+                mod linked { include!(\"../../hold/target/link.in\"); }\n\
+                mod generated { include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\")); }\n\
+                #[test] fn included() { assert_eq!(included::X, 1); }\n\
+                #[test] fn pathed() { assert_eq!(pathed::X, 1); }\n\
+                #[test] fn fragment() { assert_eq!(fragment::N, 1); }\n\
+                #[test] fn linked() { assert_eq!(linked::N, 1); }\n\
+                #[test] fn calls() { assert_eq!(fragment::one() + pathed::one(), 2); }\n\
+                #[test] fn generated() { assert_eq!(generated::G, 1); }\n";
+    for (package, library) in [
+        ("hold", "#[test] fn hold() {}\n"),
+        ("read", read),
+        ("other", "#[test] fn other() {}\n"),
+    ] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest(package, ""));
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    let script = "fn main() {\n\
+                      println!(\"cargo:rerun-if-changed=build.rs\");\n\
+                      let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+                      std::fs::write(out + \"/made.rs\", \"pub const G: u8 = 1;\").unwrap();\n\
+                  }\n";
+    project.write("ws/read/build.rs", script);
+    project.write("ws/hold/target/manual.rs", "pub const X: u8 = 1;\n");
+    let pathed = "pub const X: u8 = 1;\npub fn one() -> u8 { 1 }\n";
+    project.write("ws/hold/target/pathed.rs", pathed);
+    project.write("ws/hold/target/defs.in", DEFS);
+    project.write("ws/hold/one.in", DEFS);
+    project.write("ws/hold/two.in", DEFS);
+    project.link("../one.in", "hold/target/link.in");
+    project.link("hold/target", "alias");
+    project.commit();
+    let tracked = ["manual.rs", "pathed.rs", "defs.in", "link.in"];
+    let tracked = tracked.map(|name| format!("hold/target/{name}"));
+    let mut add = vec!["add", "--force"];
+    add.extend(tracked.iter().map(String::as_str));
+    git(&project.base.join("ws"), &add);
+    project.collect();
+    assert_eq!(project.selected(), set(&[]));
+
+    let of_read = [
+        "calls",
+        "fragment",
+        "generated",
+        "included",
+        "linked",
+        "pathed",
+    ];
+    let every = set(&[&of_read[..], &["hold"]].concat());
+    for (path, before, after, failing) in [
+        (
+            "hold/target/manual.rs",
+            "X: u8 = 1",
+            "X: u8 = 2",
+            "included",
+        ),
+        ("hold/target/pathed.rs", "X: u8 = 1", "X: u8 = 2", "pathed"),
+        ("hold/target/defs.in", "N: u8 = 1", "N: u8 = 2", "fragment"),
+        ("hold/one.in", "N: u8 = 1", "N: u8 = 2", "linked"),
+    ] {
+        project.edit(path, before, after);
+        assert_eq!(project.failing(), [failing.to_owned()].into(), "{path}");
+        assert_eq!(project.selected(), every, "{path}");
+        project.edit(path, after, before);
+    }
+    let selected = project.selected_after("hold/target/pathed.rs", "{ 1 }", "{ 2 }");
+    assert_eq!(selected, set(&["calls"]));
+    project.link("../two.in", "hold/target/link.in");
+    assert_eq!(project.selected(), every);
+
+    // A refresh keeps the record, and what the script generated never becomes an input.
+    project.ripple(&["collect", "--diff"]);
+    assert_eq!(project.selected(), set(&[]));
+    let path = "hold/target/manual.rs";
+    let selected = project.selected_after(path, "X: u8 = 1", "X: u8 = 2");
+    assert_eq!(selected, every);
 }
