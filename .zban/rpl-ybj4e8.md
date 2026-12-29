@@ -57,7 +57,7 @@ Run by run, the selection without the rules was at most 0.6 s shorter. At step 4
 
 ### `library_daemon`
 
-Measured in a disposable copy of Mara at 922eb80b, with debug builds, nextest's default profile and `dev exec --exclusive`. The selection is the 445 tests that cargo-affected chose on CI for Mara's pull request 410 (job 160529846035), a change to the sources of the CLI. It holds all ten tests of `mara::hosts`. All tests passed in every run.
+Measured in a disposable copy of Mara at 922eb80b, with debug builds, nextest's default profile and `dev exec --exclusive`. The selection is the 445 tests that cargo-affected chose on CI for Mara's pull request 410 (job 160529846035), a change to one source file of the CLI and to tests. It holds all ten tests of `mara::hosts`. All tests passed in every run.
 
 | Run | `library_daemon` alone | Selection with it (445 tests) | Selection without it (444 tests) | Difference |
 | --- | --- | --- | --- | --- |
@@ -67,7 +67,7 @@ Measured in a disposable copy of Mara at 922eb80b, with debug builds, nextest's 
 
 The test takes 8.4 to 8.7 s inside the selection, but other tests set the length of the run: `browser_limits` and `library_parity` take 18 to 20 s and end last.
 
-**On CI** only four tests of this kind run at once. In eight affected runs on x64 from 2026-12-25 and 2026-12-26, `library_daemon` took 11.1 to 13.7 s of runs of 174 to 267 s. Replaying the logged durations with the slots of the profile `ci-affected` gives the logged length within 2%, and 2.8 to 3.4 s less without the test. That is an estimate from logs, not a measured run.
+**On CI** only four tests of this kind run at once. In eight affected runs on x64 from 2026-12-26, `library_daemon` took 11.1 to 13.7 s of runs of 174 to 267 s. Replaying the logged durations with the slots of the profile `ci-affected` gives the logged length within 2%, and 2.8 to 3.4 s less without the test. That is an estimate from logs, not a measured run.
 
 ### When the test is selected
 
