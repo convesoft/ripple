@@ -6,7 +6,7 @@ NX_DAEMON = "false"
 NX_USE_LOCAL = "true"
 
 [setup]
-run = "pnpm install --frozen-lockfile"
+run = ["pnpm install --frozen-lockfile", "scripts/copy-builds.sh"]
 
 # The Node tests pack and inspect the command, so `dev checks` also needs npm, strip and tar.
 [doctor]
