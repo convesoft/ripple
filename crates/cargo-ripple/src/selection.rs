@@ -445,26 +445,16 @@ impl<'a> Edit<'a> {
         let compiled = baseline.compiled.get(self.path).into_iter().flatten();
         let compiled: BTreeSet<_> = compiled.map(PathBuf::as_path).collect();
         // Such code leaves no hit in any test.
-        let mut running = BTreeSet::new();
+        let (mut running, mut calling) = (BTreeSet::new(), BTreeSet::new());
         if self.code_differs() {
             running.extend(packages.compiling_with(self.path));
-            // Any other file can be data, and it reaches these packages without this.
-            if self.change.rust().is_some() {
-                let is_macro = |directory: &&Path| {
-                    let package = packages.0.get(*directory);
-                    package.is_some_and(|package| package.proc_macro)
-                };
-                running.extend(compiled.iter().copied().filter(is_macro));
-            }
+            calling = packages.calling(self.path, &compiled);
         }
         BuildEvidence {
             compiled,
             running,
             reading: self.readers(false),
-            calling: match self.code_differs() {
-                true => packages.calling(self.path),
-                false => BTreeSet::new(),
-            },
+            calling,
         }
     }
 

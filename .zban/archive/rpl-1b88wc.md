@@ -22,7 +22,7 @@ This follows from the code and the ADR. No run has reproduced it yet.
 An edit with a package-level cause to a Rust file now also selects each package that compiles the file, and its dependents. Such causes are code outside every function, a `const fn`, and an added function. The baseline table `compiled` records every compiling package of a Rust file if one of them is not the package nearest above it. The database format is version 4.
 
 - A function that hits can name stays with the tests that recorded it, also if a build script reads the file.
-- If a package with a `proc-macro` target compiles the file, any change to its code counts, because functions that run during compilation leave no hit. The new test failed on `main` as well.
+- If a library that a build script or a procedural macro calls compiles the file, or a package with a `proc-macro` target does so itself, any change to its code also selects the package of the script or the macro and its dependents. Functions that run during compilation leave no hit. `LocalPackages::calling` starts from the recorded packages for this. Every other test still needs a hit.
 - No rule silences such a file. A file outside every package still needs the full suite.
 
 Proof: before the fix, the three new tests in `included_sources` whose names contain `another_package` failed. With the fix they pass, and `reference_selection` failed only on the stale `known-miss` of "constant in a Rust file that another package compiles". The key is gone.
@@ -32,3 +32,12 @@ Notes for the open issues: a recorded package can compile the file or read it wi
 Ruled out: bounding a Rust file outside every package by the recorded packages, because that would narrow a full suite and this issue closes a miss.
 
 Mara: ADR-CHANGE-EFFECTS, ADR-BASELINE-VALUE, REQ-UNCERTAIN-CHANGES, REQ-INPUT-RULES, REQ-ITEM-CHANGES
+
+## After the review
+
+- The review found that a file which Git tracks below Cargo's output directory lost the packages that compile it. The build now learns from the collection which files there are inputs and keeps their packages. The test `a_tracked_file_in_the_target_directory_selects_every_package_that_compiles_it` covers files, a link in that directory, and a link that leads into it.
+- `rpl-d90dkr` and this issue left a gap together: a library that a build script or a procedural macro calls compiles a Rust file of a third package. The test `a_function_of_another_package_that_a_library_runs_at_compile_time_selects_its_callers` and a new edit in the corpus of `reference_selection` failed before the fix.
+
+Limit: the baseline does not record which packages compile through a link that leads to an untracked file below the output directory. ADR-COLLECTION-INPUTS names it.
+
+Ruled out: selecting every recorded package after an edit to a function that a procedural macro compiles. The other packages have hits that name the function.

@@ -939,9 +939,91 @@ fn a_function_that_a_procedural_macro_of_another_package_compiles_selects_its_us
     project.collect();
     project.edit(FOREIGN, "{ 1 }", "{ 2 }");
     assert_eq!(project.failing(), ["user".to_owned()].into());
-    let selected = project.selected().unwrap();
-    assert!(selected.contains("user"), "{selected:?}");
-    assert!(!selected.contains("other"), "{selected:?}");
+    // A hit names the function for `calls`.
+    assert_eq!(project.selected(), set(&["calls", "user"]));
+}
+
+/// `bridge` compiles a file of `shared` and one outside every package. The build script of `built`
+/// and the procedural macro `maker` call it.
+// @mara verifies ADR-CHANGE-EFFECTS
+// @mara verifies REQ-UNCERTAIN-CHANGES
+#[test]
+fn a_function_of_another_package_that_a_library_runs_at_compile_time_selects_its_callers() {
+    let project = Project::new();
+    let members = "[\"shared\", \"bridge\", \"built\", \"maker\", \"user\", \"other\"]";
+    let workspace = format!("[workspace]\nmembers = {members}\nresolver = \"3\"\n");
+    project.write("ws/Cargo.toml", &workspace);
+    let on_bridge = "bridge = { path = \"../bridge\" }\n";
+    let built = manifest("built", "") + "\n[build-dependencies]\n" + on_bridge;
+    let maker = manifest("maker", on_bridge) + "\n[lib]\nproc-macro = true\n";
+    let on_maker = manifest("user", "maker = { path = \"../maker\" }\n");
+    for (package, manifest, library) in [
+        (
+            "shared",
+            manifest("shared", ""),
+            "pub mod code;\n\
+             #[test] fn shared_calls() { assert!(code::value() > 0); }\n\
+             #[test] fn shared_idles() {}\n",
+        ),
+        (
+            "bridge",
+            manifest("bridge", ""),
+            "#[path = \"../../shared/src/code.rs\"]\npub mod code;\n\
+             #[path = \"../../loose.rs\"]\npub mod loose;\n\
+             pub fn sum() -> u8 { code::value() + loose::value() }\n\
+             #[test] fn bridge_calls() { assert!(sum() > 0); }\n\
+             #[test] fn bridge_idles() {}\n",
+        ),
+        (
+            "built",
+            built,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
+             #[test] fn built() { assert_eq!(SUM, 2); }\n",
+        ),
+        (
+            "maker",
+            maker,
+            "#[proc_macro]\n\
+             pub fn sum(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n\
+                 bridge::sum().to_string().parse().unwrap()\n\
+             }\n",
+        ),
+        (
+            "user",
+            on_maker,
+            "#[test] fn user() { assert_eq!(maker::sum!(), 2); }\n",
+        ),
+        ("other", manifest("other", ""), "#[test] fn other() {}\n"),
+    ] {
+        project.write(&format!("ws/{package}/Cargo.toml"), &manifest);
+        project.write(&format!("ws/{package}/src/lib.rs"), library);
+    }
+    let script = "fn main() {\n\
+                      println!(\"cargo::rerun-if-changed=build.rs\");\n\
+                      let made = format!(\"const SUM: u8 = {};\", bridge::sum());\n\
+                      let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+                      std::fs::write(out + \"/made.rs\", made).unwrap();\n\
+                  }\n";
+    project.write("ws/built/build.rs", script);
+    for file in [FOREIGN, "loose.rs"] {
+        project.write(&format!("ws/{file}"), "pub fn value() -> u8 { 1 }\n");
+    }
+    project.collect();
+    // Hits name the function for every test that runs it.
+    let callers = ["bridge_calls", "built", "shared_calls", "user"];
+    for (file, expected) in [
+        (FOREIGN, &callers[..]),
+        ("loose.rs", &["bridge_calls", "built", "user"]),
+    ] {
+        project.edit(file, "{ 1 }", "{ 2 }");
+        let failing = ["built".to_owned(), "user".to_owned()].into();
+        assert_eq!(project.failing(), failing, "{file}");
+        assert_eq!(project.selected(), set(expected), "{file}");
+        project.edit(file, "{ 2 }", "{ 1 }");
+        let comment = "// Why.\npub fn value";
+        let selected = project.selected_after(file, "pub fn value", comment);
+        assert_eq!(selected, set(&[]), "{file}");
+    }
 }
 
 /// Git tracks files and a link in the target directory. `read` compiles them beside a file that its
