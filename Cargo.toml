@@ -15,3 +15,8 @@ testRunner = "nextest"
 # Tests hash the executable many times. Unoptimized, each time takes about a second.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Panics and backtraces still name files and lines. A debugger shows no variables: for that, build
+# with CARGO_PROFILE_DEV_DEBUG=2. Full debug information doubles the size of target/.
+[profile.dev]
+debug = "line-tables-only"
