@@ -195,18 +195,22 @@ fn place_of(keys: &[&str], config: &Json) -> Option<Place> {
             "build",
             "rustc" | "rustc-wrapper" | "rustc-workspace-wrapper",
         ]
-        | ["target" | "host", .., "linker"] => Some(Place::Program),
-        ["target" | "host", .., "runner"] => Some(Place::Command),
+        | ["target" | "host", _, "linker"]
+        | ["host", "linker"] => Some(Place::Program),
+        // `target.<triple>.<links>` can hold any field, and scripts get it as given.
+        ["target" | "host", _, "runner"] | ["host", "runner"] => Some(Place::Command),
         _ => None,
     }
 }
 
 fn place_of_variable(name: &str) -> Option<Place> {
+    // Any other variable, such as `CARGO_ENV_APP_LINKER`, can hold text that a script gets as given.
+    let is_target = name.starts_with("CARGO_TARGET_") || name.starts_with("CARGO_HOST_");
     match name.strip_prefix("CARGO_BUILD_").unwrap_or(name) {
         "TARGET" => Some(Place::Specification),
         "RUSTC" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" => Some(Place::Program),
-        _ if name.ends_with("_LINKER") => Some(Place::Program),
-        _ if name.ends_with("_RUNNER") => Some(Place::Command),
+        _ if is_target && name.ends_with("_LINKER") => Some(Place::Program),
+        _ if is_target && name.ends_with("_RUNNER") => Some(Place::Command),
         _ => None,
     }
 }

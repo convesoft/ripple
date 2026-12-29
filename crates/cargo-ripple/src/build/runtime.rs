@@ -84,19 +84,12 @@ impl BuildConfig {
                 return Ok(Some(own));
             }
         }
-        // The next build would delete it.
-        if self.starts_empty {
-            let mut emptied = [TARGET, BUILD].map(|name| self.root.join(name)).into_iter();
-            return Ok(emptied.find(|own| real(path).starts_with(real(own))));
-        }
         Ok(None)
     }
 
     /// Wait for every other collection in this build directory, then remove the links of the last
-    /// one. Cargo could otherwise write through them. Then delete the output of earlier builds if
-    /// this one starts empty. Drop the result after the tests have ended.
+    /// one. Cargo could otherwise write through them. Drop the result after the tests have ended.
     // @mara implements ADR-RUNTIME-LINKS
-    // @mara implements ADR-CONTEXT-INPUTS
     pub(crate) fn reserve(&self) -> io::Result<Reserved<'_>> {
         let path = self.root.join(LOCK_NAME);
         let lock = File::options()
@@ -123,16 +116,6 @@ impl BuildConfig {
             thread::sleep(Duration::from_millis(100));
         }
         self.remove_links()?;
-        if self.starts_empty {
-            for own in [TARGET, BUILD].map(|name| self.root.join(name)) {
-                match fs::remove_dir_all(&own) {
-                    Err(error) if error.kind() != ErrorKind::NotFound => {
-                        return Err(cannot("empty", &own)(error));
-                    }
-                    _ => {}
-                }
-            }
-        }
         Ok(Reserved {
             config: self,
             _lock: lock,

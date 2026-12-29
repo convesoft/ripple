@@ -52,7 +52,7 @@ let value = std::fs::read_to_string(&name).unwrap();
 
 A changed value of a variable that a local build script names with `rerun-if-env-changed` makes the baseline incompatible. No path changed, and the script can then read a file that the baseline does not know, so nothing narrower is safe. The context holds each name as `build-env:<name>`, with a digest of the value or `unset`. `ScriptInputs::add` collects the names from the output that Cargo keeps. `status`, `select`, `run`, and `collect --diff` compare the names in the baseline with the environment now, and each collection replaces them. The database format did not change.
 
-Every source of the value counts, as the last section says. The first two versions compared the value that Cargo gives the script.
+Every source of the value counts, as the section on the second review says. The first two versions compared the value that Cargo gives the script.
 
 Proof: `pnpm run checks` passed. `reference_selection` first failed on the stale `known-miss` key of "variable that a build script names", and passes without it. `build_scripts` covers both forms, unset, empty and unchanged values, a refresh, a comparison with real Cargo, and that no output and no baseline holds the value.
 
@@ -70,7 +70,7 @@ Mara items: ADR-CONTEXT-INPUTS, REQ-CONTEXT, ADR-CHANGE-EFFECTS
 
 ## Fixes after the first review
 
-The last section replaces the first two fixes and the directories of the third.
+The section on the second review replaces the first two fixes. The one on the third review removes the private directories of the third.
 
 A review found three ways to miss a change. Real runs of Cargo 1.100.0 and its source (`EnvConfigValue::resolve`, `LocalFingerprint::from_env`) confirmed how Cargo behaves.
 
@@ -95,13 +95,23 @@ The second review found another missed test: Cargo keeps the exact spelling of `
 - The text `<root>/a` in a value no longer looks like a path below the root, in every input. Two checkouts still agree.
 - A `CARGO_ENV_*` value that is not UTF-8 no longer looks like the text that stood for it.
 - A collection also refuses a named variable that is not UTF-8 if a forced entry wins over it.
-- Each set of names of variables that are not UTF-8 had left another build directory. All builds of one instrumentation plan with such a variable now share one, and each collection empties it under its lock before the build. An interrupted collection therefore leaves nothing to reuse.
 
-Tests in `build_scripts` that failed before: `a_variable_counts_as_changed_whenever_cargo_runs_the_script_again`, `a_variable_in_place_of_an_entry_hides_no_change`, `a_replacement_that_is_not_utf8_differs_from_its_text_form`, `builds_with_values_that_are_not_utf8_share_one_directory_and_reuse_nothing`, and the last case of `no_evidence_is_collected_under_a_value_that_is_not_utf8`. `the_text_of_the_placeholder_differs_from_a_path_below_the_root` guards the digests.
+Tests in `build_scripts` that failed before: `a_variable_counts_as_changed_whenever_cargo_runs_the_script_again`, `a_variable_in_place_of_an_entry_hides_no_change`, `a_replacement_that_is_not_utf8_differs_from_its_text_form`, and the last case of `no_evidence_is_collected_under_a_value_that_is_not_utf8`. `the_text_of_the_placeholder_differs_from_a_path_below_the_root` guards the digests.
 
 The first of them no longer demands that Ripple agrees with Cargo when nothing changed for the script. It demands that every rerun of Cargo is noticed.
 
 Ruled out:
 
 - Matching each named variable with its entries and `CARGO_ENV_*` variables. The inputs above hold all of them anyway, and a wrong match loses tests.
-- Recording the set of names and emptying the directory only if it differs. It saves time only in a rare environment, and an interrupted collection could leave the record wrong.
+
+## No second build directory after the third review
+
+The third review found one more missed test and two ways to delete files of the user.
+
+- `CARGO_ENV_APP_LINKER="sub/tool"` and `"$PWD/sub/tool"` had one digest, because every variable that ends with `_LINKER` or `_RUNNER` counted as a program path. Now only the `CARGO_TARGET_*` and `CARGO_HOST_*` variables do. The table of settings had the same slip for `target.<triple>.<links>.linker` and `runner`, which Cargo passes to dependent scripts as given. `a_name_that_ends_like_a_program_setting_holds_no_path` covers all four and failed for each before.
+- The emptied directory `build-<hash>-not-utf8` followed a link at its own place, and could delete a baseline placed inside it. The directory, the emptying, and the refusals that protected it are gone. Ripple deletes nothing new.
+- A collection still stops before any test if a script names a variable that is not UTF-8. The refusal now names the private build directory and says to delete it before the next collection. `no_evidence_is_collected_under_a_value_that_is_not_utf8` follows that advice. `a_variable_that_no_script_names_changes_nothing_if_it_is_not_utf8` covers the other variables.
+
+Limit: a refused, interrupted, or failed collection under such a value leaves output that Cargo reuses once the variable is unset, as in Cargo's own target directory. ADR-CONTEXT-INPUTS records it.
+
+Ruled out: a private directory for these builds. It must be emptied before each build, which deletes what a link or a baseline placed there leads to.

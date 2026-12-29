@@ -33,9 +33,6 @@ pub struct BuildOptions {
 pub struct BuildConfig {
     options: BuildOptions,
     pub(super) root: PathBuf,
-    /// Whether a variable has a value that is not UTF-8. Cargo takes it for unset and would reuse
-    /// what a script made from another value, so [`Self::reserve`] empties the build directory.
-    pub(super) starts_empty: bool,
     pub(super) plan: Plan,
     /// By Cargo package ID.
     pub(super) packages: HashMap<String, Package>,
@@ -92,8 +89,7 @@ impl BuildConfig {
     /// Read the dependency graph and set up the build directory. Nothing is compiled.
     ///
     /// Each distinct plan gets its own directory. Cargo cannot see a change in the wrapper's
-    /// choices and would otherwise reuse crates built under the previous plan. All builds of a plan
-    /// that start empty share a second one.
+    /// choices and would otherwise reuse crates built under the previous plan.
     // @mara implements REQ-INSTRUMENTATION
     pub fn prepare(mut options: BuildOptions) -> io::Result<Self> {
         options.directory = options.directory.canonicalize()?;
@@ -117,14 +113,10 @@ impl BuildConfig {
         let content = serde_json::to_vec_pretty(&plan)?;
         let mut hasher = DefaultHasher::new();
         content.hash(&mut hasher);
-        // @mara implements ADR-CONTEXT-INPUTS
-        let mut values = options.environment.values();
-        let starts_empty = values.any(|value| value.to_str().is_none());
-        let suffix = if starts_empty { "-not-utf8" } else { "" };
         let root = metadata
             .target_directory
             .join("ripple")
-            .join(format!("build-{:016x}{suffix}", hasher.finish()));
+            .join(format!("build-{:016x}", hasher.finish()));
         create_target(&metadata.target_directory)?;
         install(&root, &content, &options.ripple)?;
 
@@ -145,7 +137,6 @@ impl BuildConfig {
                 .collect(),
             options,
             root,
-            starts_empty,
             plan,
         })
     }
@@ -198,6 +189,11 @@ impl BuildConfig {
                 .collect(),
             filter_args: filter_args.to_vec(),
         }
+    }
+
+    /// The private directory that holds this build.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.root
     }
 
     pub(crate) fn workspace_root(&self) -> &Path {

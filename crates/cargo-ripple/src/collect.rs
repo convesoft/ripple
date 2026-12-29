@@ -267,8 +267,9 @@ enum Stop {
     NoBaseline(PathBuf),
     Rule(RuleError),
     Hidden(BTreeSet<TestId>),
-    /// Build scripts name these variables, and their values are not UTF-8.
-    NotUtf8(BTreeSet<String>),
+    /// Build scripts name these variables, and their values are not UTF-8. The private build
+    /// directory holds what the scripts made from them.
+    NotUtf8(BTreeSet<String>, PathBuf),
 }
 
 impl From<decision::Stop> for Stop {
@@ -507,7 +508,7 @@ fn replace(
             value.is_some_and(|value| value.to_str().is_none())
         });
         if !unclear.is_empty() {
-            return Err(Stop::NotUtf8(unclear));
+            return Err(Stop::NotUtf8(unclear, config.directory().into()));
         }
         let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();
@@ -809,15 +810,20 @@ impl Stop {
                 format!("cannot find out the current inputs: {error}"),
                 "Correct the named tool or file, then collect again",
             ),
-            Self::NotUtf8(names) => (
-                Cause::UnknownInputs,
-                format!(
+            Self::NotUtf8(names, directory) => {
+                let reason = format!(
                     "build scripts name variables whose values are not UTF-8, and Cargo does not \
                      notice when such a value changes: {}",
                     listed(names.iter().map(|name| format!("`{name}`")))
-                ),
-                "Unset each of them or give it a value in UTF-8, then collect again",
-            ),
+                );
+                let recovery = format!(
+                    "Unset each of them or give it a value in UTF-8. Delete the private build \
+                     directory {}, because Cargo could reuse what the scripts made from the old \
+                     values. Then collect again",
+                    directory.display()
+                );
+                return (Cause::UnknownInputs, reason, recovery);
+            }
             Self::Build(error) => (
                 Cause::BuildFailed,
                 error.to_string(),

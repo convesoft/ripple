@@ -858,10 +858,15 @@ fn a_replacement_that_is_not_utf8_differs_from_its_text_form() {
 #[test]
 fn no_evidence_is_collected_under_a_value_that_is_not_utf8() {
     let app = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
-               #[test] fn reads() { assert_eq!(KEY, 1); }\n";
+               #[test] fn reads() {\n\
+                   std::fs::write(\"../target/ran\", \"\").unwrap();\n\
+                   assert_eq!(KEY, 1);\n\
+               }\n";
     let mut project = prepared(FROM_KEY, "", &[("app/src/lib.rs", app)]);
     project.commit();
+    let ran = project.root().join("target/ran");
     let not_utf8 = OsStr::from_bytes(b"\xff");
+    // Returns the private build directory.
     let refused = |project: &Project, mode: &str, previous: &str| {
         let output = project.run(&["collect", mode, "--json"]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -869,23 +874,32 @@ fn no_evidence_is_collected_under_a_value_that_is_not_utf8() {
         assert_eq!(report["cause"], "unknown-inputs", "{report}");
         let failure = &report["failure"];
         assert_eq!(failure["previous_baseline"], previous, "{report}");
-        for text in ["reason", "recovery"] {
-            let text = failure[text].as_str().unwrap();
-            assert!(text.contains("UTF-8"), "{text}");
-        }
         assert!(failure["reason"].as_str().unwrap().contains("`KEY`"));
+        assert!(!ran.exists());
+        let [build] = &builds(project)[..] else {
+            panic!("more than one build directory");
+        };
+        let recovery = failure["recovery"].as_str().unwrap();
+        assert!(recovery.contains(build.to_str().unwrap()), "{recovery}");
+        build.clone()
     };
     project.set("KEY", Some(not_utf8));
-    refused(&project, "--full", "absent");
+    let build = refused(&project, "--full", "absent");
 
     // The script ran for the refused collection. Its code would fail the test here.
+    fs::remove_dir_all(build).unwrap();
     project.set("KEY", None::<&str>);
     let report = project.collect("--full");
     let baseline = report["baseline"].as_str().unwrap();
     let stored = fs::read(baseline).unwrap();
+    fs::remove_file(&ran).unwrap();
 
     project.set("KEY", Some(not_utf8));
     assert_eq!(project.differing(), [KEY_INPUT]);
+    let output = project.run(&["run", "--json"]);
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["selection"], "full-suite", "{report}");
+    fs::remove_file(&ran).unwrap();
     for mode in ["--diff", "--full"] {
         refused(&project, mode, "intact");
         assert!(fs::read(baseline).unwrap() == stored);
@@ -911,55 +925,61 @@ fn builds(project: &Project) -> Vec<PathBuf> {
     builds.collect()
 }
 
-/// Cargo does not notice such a value, so no build may reuse what an earlier one left.
 // @mara verifies ADR-CONTEXT-INPUTS
-// @mara verifies REQ-PUBLISH-BASELINE
 #[test]
-fn builds_with_values_that_are_not_utf8_share_one_directory_and_reuse_nothing() {
-    let app = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
-               #[test] fn reads() { assert_eq!(KEY, 1); }\n";
-    let mut project = prepared(FROM_KEY, "", &[("app/src/lib.rs", app)]);
+fn a_variable_that_no_script_names_changes_nothing_if_it_is_not_utf8() {
+    let mut project = prepared(FROM_KEY, "", &[]);
     project.commit();
     project.collect("--full");
-    let usual = builds(&project);
-    assert_eq!(usual.len(), 1);
+    let before = builds(&project);
+    project.set("UNRELATED", Some(OsStr::from_bytes(b"\xff")));
+    assert!(project.differing().is_empty());
+    assert!(project.selected().is_empty());
+    project.collect("--full");
+    assert_eq!(builds(&project), before);
+    project.set("UNRELATED", None::<&str>);
+    assert!(project.differing().is_empty());
+}
 
-    // The refused collection leaves the output of a script that saw the value, as does one that is
-    // interrupted. The code would fail the test below.
-    let not_utf8 = OsStr::from_bytes(b"\xff");
-    project.set("KEY", Some(not_utf8));
-    assert!(!project.run(&["collect", "--full"]).status.success());
-    project.set("KEY", None::<&str>);
-    let mut apart = builds(&project);
-    apart.retain(|build| *build != usual[0]);
-    assert_eq!(apart.len(), 1);
-
-    // Ripple empties its own directories and follows no link out of them.
-    project.write("kept/file", "");
-    symlink(project.base.join("kept"), apart[0].join("target/link")).unwrap();
-    fs::write(apart[0].join("notes"), "").unwrap();
-    for name in ["UNRELATED", "UNRELATED2", "UNRELATED3"] {
-        project.set(name, Some(not_utf8));
+/// Cargo passes both to the scripts as they are, although the names end like those of programs.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_name_that_ends_like_a_program_setting_holds_no_path() {
+    let mut unnoticed = Vec::new();
+    for (name, before) in [("APP_LINKER", "sub/tool"), ("APP_RUNNER", "sub/tool arg")] {
+        let script = FROM_KEY.replace("\"KEY", &format!("\"{name}"));
+        let script = script.replace("=KEY", &format!("={name}"));
+        let entry = format!("[env]\n{name} = \"original\"\n");
+        let mut project = prepared(&script, "", &[(".cargo/config.toml", &entry)]);
+        project.commit();
+        let after = format!("{}/{before}", project.root().display());
+        let replacement = format!("CARGO_ENV_{name}");
+        project.set(&replacement, Some(before));
         project.collect("--full");
-        project.set(name, None::<&str>);
-        assert_eq!(builds(&project).len(), 2, "{name}");
-    }
-    assert!(!apart[0].join("target/link").exists());
-    assert!(project.base.join("kept/file").exists());
-    assert!(apart[0].join("notes").exists());
+        assert!(project.differing().is_empty());
+        project.set(&replacement, Some(&after));
+        if project.differing().is_empty() {
+            unnoticed.push(replacement.clone());
+        }
+        project.set(&replacement, None::<&str>);
 
-    // A baseline there would be lost with the next build.
-    project.set("UNRELATED", Some(not_utf8));
-    let baseline = apart[0].join("target/own.sqlite");
-    let output = project.run(&[
-        "collect",
-        "--full",
-        "--baseline",
-        baseline.to_str().unwrap(),
-    ]);
-    assert!(!output.status.success());
-    let printed = String::from_utf8(output.stderr).unwrap();
-    assert!(printed.contains("belongs to Ripple"), "{printed}");
+        // An entry for a `links` name passes its fields on to the dependents of that package.
+        let field = if name == "APP_LINKER" {
+            "linker"
+        } else {
+            "runner"
+        };
+        let table = |value: &str| format!("[target.any.native]\n{field} = \"{value}\"\n");
+        project.write_input(".cargo/config.toml", &table(before));
+        project.commit();
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.write_input(".cargo/config.toml", &table(&after));
+        if project.differing().is_empty() {
+            unnoticed.push(format!("target.any.native.{field}"));
+        }
+    }
+    assert!(unnoticed.is_empty(), "{unnoticed:?}");
 }
 
 // @mara verifies ADR-CONTEXT-INPUTS

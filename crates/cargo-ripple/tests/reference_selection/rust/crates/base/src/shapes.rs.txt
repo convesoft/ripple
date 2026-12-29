@@ -12,8 +12,3 @@ impl Size for Square {}
 fn sizes() {
     assert_eq!(Square.size(), 1);
 }
-
-/// The body decides the size of the hidden return type.
-pub fn hidden() -> impl std::fmt::Display {
-    1u8
-}
