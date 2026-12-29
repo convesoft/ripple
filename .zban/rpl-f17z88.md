@@ -75,15 +75,36 @@ The maintainer corrected this comparison. The prototype is decided by comparing 
 
 Scripts, raw data, the list of tests per step and tool (`lists/`), the sample (`data/sample.txt`) and all JUnit files: `~/Work/local/experiments/2026-12-29-ripple-compiled-code`. `table.py`, `lists.py`, `suspects.py` and `sample.py` print the tables again. Measured with Ripple 362230d, cargo-affected 0.4.1 (c21ef98) and Rust 1.100.0 on Linux x86-64. Ripple's misses were checked again with `main` at 61b69e4.
 
-### Recommendation
+### Recommendation, corrected after the review of pull request 74
 
-Build it, as rpl-699fr0, but not for the sake of a faster local run. The maintainer decides.
+**Do not build the narrowing.** The first version of this section recommended it. An independent review then found failing tests that the prototype drops and `main` selects. The rule under "Decide" says to stop if an omission cannot be ruled out. The maintainer decides.
 
-- **Better than Ripple today.** At the 8 steps that it can narrow, it selects 3,747 tests instead of 6,354 (41% fewer). None of the dropped tests that were examined can be affected.
-- **It finds tests that Ripple leaves out.** In the fixtures it fixes every miss that is open on `main`: rpl-h9046p, rpl-r45g29, rpl-2q5gf8, rpl-1zfnmr and rpl-xa88h9. For this the comparison must run on every selection, not only where the source comparison says `packages`.
-- **The run gets shorter less often than the counts suggest.** Alone on this 32-thread machine it saved about 7 s at 2 of 4 steps and nothing at the other 2, because a few long tests set the time.
-- **It depends on rustc internals.** It reads the objects of incremental compilation and recognizes x86-64 calls. Everything else must keep the present effect.
-- **No dropped test that the change can affect was found.** That is no proof. A first version left out `local reads` (a `thread_local!`), and only the corpus showed it.
+Failing tests that `main` selects and the prototype leaves out, each reproduced in a small workspace with a full nextest run:
+
+| Change | Why the comparison misses it |
+| --- | --- |
+| `static INDEX: (&str, u32, u32) = ("lib.rs", 7, 11)`, the 7 becomes 8 | It has the layout of a panic position, which the tool ignores |
+| A constant, with `incremental = false` for its package, or `CARGO_INCREMENTAL=0` before and after or only after the edit | Objects are missing or old, and the tool reports no difference |
+| A constant in a source file that a test reads when it runs | Compiled code shows no use of it |
+| A constant in a module that `build.rs` imports, whose value a test reads from `OUT_DIR` | The cause `compile-time` is dropped, because the file is not named `build.rs` |
+| A blank line above `pub const OBS: fn() -> u32 = || 4u32.observe();` with a `#[track_caller]` method | A method on a primitive type counts as one of the standard library |
+| One of three `#[no_mangle] static VERSION` with the values 1, 1, 2 in independent crates | The set of hashes stays the same |
+| A `static` with `link_section = ".group_metadata"` | The tool skips sections that start with `.group` |
+
+Some of these are faults of throwaway code. A real one could fix them, but needs a fallback for each case that it cannot explain, and each fallback costs part of the gain:
+
+| Policy, at the 8 steps | Tests | Fewer than Ripple |
+| --- | --- | --- |
+| Ripple today | 6,354 | |
+| As the prototype measured it | 3,747 | 41.0% |
+| Replacing only the three causes that the proposed decision names | 4,535 | 28.6% |
+| Also keeping whole steps with symbols that nothing refers to (the review's estimate) | 5,016 | 21.1% |
+
+With the second policy, steps 82 and 90 gain nothing. Of the four timed steps, only step 42 then gets faster, by about 7 s, against 1.5 to 2 s more for each selection and 10 to 17 s more for a collection.
+
+What stays true: the prototype adds the tests of all five open misses, and it selected all 22 failing tests of nine newer edits of the corpus. A comparison that only adds tests would be safe, but keeps the dependence on rustc internals and the cost, and makes no selection smaller. Each open miss has its own issue.
+
+**To revisit this**, start with the experiment folder and the table above. The first questions are whether rustc offers a stable way to compare functions, and whether the wait for the tests, not their number, has become the problem.
 
 ### What was compared
 
@@ -175,6 +196,8 @@ The prototype adds 0.5 to 0.6 s for the hashes and 0.9 to 1.2 s for the comparis
 
 ### Which build to compare
 
+Correction from the review: a collection also needs the coverage map (2.1 s) and the hashes (2.8 s), so with a current `target/debug` it takes 9.8 to 17.4 s longer, not 5 to 12 s. `main` already builds the tests in `select` when the selection is bounded.
+
 The ordinary one, hashed at collection.
 
 | | Ordinary build | Instrumented build |
@@ -189,6 +212,8 @@ Two builds of the same source in one directory: no difference in 79,177 function
 
 ### What the comparison cannot see
 
+The prototype does not fall back in these cases, although the text below says that they keep the present effect. See the misses above.
+
 These keep the present effect:
 
 - Files that a test or program reads when it runs, configuration, setup scripts and environment variables.
@@ -199,7 +224,9 @@ These keep the present effect:
 
 Not tried: optimized builds, other processors, macOS, and tests with coverage gaps beyond those that Ripple already selects.
 
-### rpl-x5vw0q: solved
+### rpl-x5vw0q: solved only in the measured cases
+
+The review found a closure in a constant that observes its line through a `#[track_caller]` method, and the comparison misses it. So the issue stays open on its own.
 
 If compiled code decides, `changed-file` is no longer needed for a closure in a constant.
 
@@ -213,9 +240,9 @@ The edit of `hidden` from `1u8` to `1u16` selects `size_of_hidden_type`. The tes
 
 ### For rpl-ybj4e8
 
-The path rules for killed daemons and `mara::programs interrupt::` select 8 tests at each of the timed steps. Together they last 16 s at step 2 and 10 s at the others, the longest 3.7 s. At step 2 six of them are selected without the rules too. Leaving them out made the run at most 0.6 s shorter at the four timed steps, so there is little to gain.
+The path rules for killed daemons and `mara::programs interrupt::` select 8 tests at each of the timed steps. Together they last 16 s at step 2 and 10 s at the others, the longest 3.7 s. At step 2 six of them are selected without the rules too. Leaving them out made the run at most 0.6 s shorter at the four timed steps, so there is little to gain. At step 42 that run also left out eleven documentation tests, so it shows an upper limit.
 
-### Proposed decision for selection.mara.md
+### Proposed decision for selection.mara.md (withdrawn after the review)
 
 > **Compare compiled code to find what a change affects**
 >
@@ -227,7 +254,7 @@ The path rules for killed daemons and `mara::programs interrupt::` select 8 test
 >
 > A position counts unless a function of the standard library that cannot pass it on receives it. `?` and `into()` can pass it on.
 
-### Corrected sentence for background.mara.md
+### Corrected sentence for background.mara.md (withdrawn after the review)
 
 > Static analysis is no replacement for coverage here: it stops at a started process, and most of Mara's tests start `mara`. It has another use. Comparing the compiled functions before and after a change tells what changed, and coverage still tells which tests ran it. rpl-f17z88 measured this: at 8 replayed commits of Mara it selected 41% fewer tests than the comparison of the source.
 
