@@ -71,6 +71,14 @@ replace = "impl Size for Square {}"
 with = "impl Size for Square {\n    fn size(&self) -> u8 {\n        2\n    }\n}"
 
 [[edit]]
+name = "hidden return type"
+workspace = "rust"
+file = "crates/base/src/shapes.rs"
+replace = "    1u8"
+with = "    1u16"
+known-miss = { issue = "rpl-h9046p", tests = ["user hidden_type"] }
+
+[[edit]]
 name = "thread_local! variable"
 workspace = "rust"
 file = "crates/local/src/lib.rs"
