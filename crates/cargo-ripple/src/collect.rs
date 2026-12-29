@@ -267,6 +267,9 @@ enum Stop {
     NoBaseline(PathBuf),
     Rule(RuleError),
     Hidden(BTreeSet<TestId>),
+    /// Build scripts name these variables, and their values are not UTF-8. The private build
+    /// directory holds what the scripts made from them.
+    NotUtf8(BTreeSet<String>, PathBuf),
 }
 
 impl From<decision::Stop> for Stop {
@@ -465,7 +468,10 @@ fn replace(
         let snapshot = WorkspaceSnapshot::capture_with(root, known, Some(&own), &outputs);
         snapshot.map_err(Stop::Checkout)
     };
-    let current = || Context::current(nextest, workspace, &base.root).map_err(Stop::Context);
+    let current = |script_variables: &BTreeSet<String>| {
+        let context = Context::current(nextest, workspace, &base.root, script_variables);
+        context.map_err(Stop::Context)
+    };
     // Call this once the inputs are read. An edit since the first look would otherwise count as
     // part of the commit.
     let require_unmoved = || {
@@ -494,6 +500,16 @@ fn replace(
         config.discard_relinked(&relinked).map_err(Stop::Setup)?;
         let output = config.build_with(&parts.build, &is_input);
         let output = output.map_err(Stop::Build)?;
+        // Cargo does not notice when such a value changes, so a baseline could not describe it.
+        // @mara implements ADR-CONTEXT-INPUTS
+        let mut unclear = output.script_variables.clone();
+        unclear.retain(|name| {
+            let value = nextest.variable(name);
+            value.is_some_and(|value| value.to_str().is_none())
+        });
+        if !unclear.is_empty() {
+            return Err(Stop::NotUtf8(unclear, config.directory().into()));
+        }
         let declared = workspace.configuration.linked_paths(&base.root);
         let requested = nextest.option_values("--target-dir").pop();
         let requested = requested.map(|path| nextest.working_directory.join(path));
@@ -517,7 +533,7 @@ fn replace(
     // The context holds the package, target, and feature options, and the manifests and the lockfile
     // that give them their meaning. Only an equal one proves that this request builds the same.
     let mut same_build = false;
-    let (snapshot, context) = match basis.map(|basis| (basis, compare(basis))) {
+    let (snapshot, mut context) = match basis.map(|basis| (basis, compare(basis))) {
         Some((basis, compared)) => match compared? {
             Ok(compared) => {
                 same_build = true;
@@ -544,7 +560,7 @@ fn replace(
         None => {
             let snapshot = capture(None)?;
             require_unmoved()?;
-            (snapshot, current()?)
+            (snapshot, current(&BTreeSet::new())?)
         }
     };
     let suite = match suite {
@@ -596,7 +612,11 @@ fn replace(
 
     // The hits describe the files that the build and the tests read.
     // @mara implements ADR-COLLECTION-INPUTS
-    let (after, now) = (capture(Some(&snapshot))?, current()?);
+    let (after, now) = (
+        capture(Some(&snapshot))?,
+        current(&output.script_variables)?,
+    );
+    context.take_script_variables(&now);
     let differences = context.differences(&now);
     let paths = match snapshot.changes_to(&after) {
         Ok(changes) => changes.keys().map(|path| path.as_path().into()).collect(),
@@ -790,6 +810,20 @@ impl Stop {
                 format!("cannot find out the current inputs: {error}"),
                 "Correct the named tool or file, then collect again",
             ),
+            Self::NotUtf8(names, directory) => {
+                let reason = format!(
+                    "build scripts name variables whose values are not UTF-8, and Cargo does not \
+                     notice when such a value changes: {}",
+                    listed(names.iter().map(|name| format!("`{name}`")))
+                );
+                let recovery = format!(
+                    "Unset each of them or give it a value in UTF-8. Delete the private build \
+                     directory {}, because Cargo could reuse what the scripts made from the old \
+                     values. Then collect again",
+                    directory.display()
+                );
+                return (Cause::UnknownInputs, reason, recovery);
+            }
             Self::Build(error) => (
                 Cause::BuildFailed,
                 error.to_string(),

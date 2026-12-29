@@ -1,10 +1,12 @@
 //! What a change to a file that a build script reads selects, through the real Cargo and nextest.
 //! `app` includes the code that its script generates, `user` depends on `app`, and `one` stands
-//! alone.
+//! alone. At the end, the same for a variable that a script names.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value as Json;
@@ -540,4 +542,504 @@ fn only_none_silences_the_files_of_git_that_a_script_names() {
         project.commit();
         assert_eq!(project.selected(), expected);
     }
+}
+
+/// A script that generates code from `KEY` and names it for Cargo.
+const FROM_KEY: &str = "fn main() {
+    println!(\"cargo::rerun-if-changed=build.rs\");
+    println!(\"cargo::rerun-if-env-changed=KEY\");
+    let key = std::env::var_os(\"KEY\");
+    generate(&key.map_or(1, |key| key.len() + 2).to_string());
+}
+";
+
+const KEY_INPUT: &str = "build-env:KEY";
+
+impl Project {
+    /// Set the variable for every later command. `None` removes it.
+    fn set(&mut self, name: &str, value: Option<impl AsRef<OsStr>>) {
+        match value {
+            Some(value) => self
+                .environment
+                .insert(name.into(), value.as_ref().to_owned()),
+            None => self.environment.remove(OsStr::new(name)),
+        };
+    }
+
+    /// The names of the inputs that make the baseline incompatible. `status` and `select` agree.
+    fn differing(&self) -> Vec<String> {
+        let output = self.run(&["status", "--json"]);
+        let status: Json = serde_json::from_slice(&output.stdout).unwrap();
+        let names = |report: &Json| -> Vec<_> {
+            let reasons = report["reasons"].as_array().into_iter().flatten();
+            let names = reasons.map(|reason| reason["input"].as_str().unwrap().to_owned());
+            names.collect()
+        };
+        let differing = names(&status);
+        let fits = differing.is_empty();
+        let state = if fits { "usable" } else { "incompatible" };
+        assert_eq!(status["state"], state, "{status}");
+        let output = self.run(&["select", "--json"]);
+        let selection: Json = serde_json::from_slice(&output.stdout).unwrap();
+        let answer = if fits { "tests" } else { "full-suite" };
+        assert_eq!(selection["selection"], answer, "{selection}");
+        differing
+    }
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_changed_variable_that_a_script_names_makes_the_baseline_incompatible() {
+    let mut project = prepared(FROM_KEY, "", &[]);
+    project.commit();
+    let not_utf8 = OsStr::from_bytes(b"\xff");
+    let other = OsStr::from_bytes(b"\xfe");
+    let values = [None, Some(OsStr::new("")), Some(OsStr::new("a"))];
+    let values = values.into_iter().chain([Some(not_utf8), Some(other)]);
+    let values: Vec<_> = values.collect();
+    // An unset variable differs from an empty one, whichever the baseline holds.
+    for collected in &values[..2] {
+        project.set("KEY", *collected);
+        project.collect("--full");
+        for value in &values {
+            project.set("KEY", *value);
+            let expected: &[_] = if value == collected {
+                &[]
+            } else {
+                &[KEY_INPUT]
+            };
+            assert_eq!(project.differing(), expected, "{collected:?} {value:?}");
+        }
+        project.set("KEY", *collected);
+        assert!(project.selected().is_empty());
+    }
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies REQ-CONTEXT
+#[test]
+fn a_variable_that_names_the_file_to_read_makes_the_baseline_incompatible() {
+    let script = "fn main() {\n\
+                      println!(\"cargo::rerun-if-env-changed=INPUT_NAME\");\n\
+                      let name = std::env::var(\"INPUT_NAME\").unwrap();\n\
+                      println!(\"cargo::rerun-if-changed={name}\");\n\
+                      generate(&std::fs::read_to_string(&name).unwrap());\n\
+                  }\n";
+    let files = [("app/a.hidden", "1"), ("app/b.hidden", "2")];
+    let mut project = prepared(script, "*.hidden", &files);
+    project.commit();
+    project.set("INPUT_NAME", Some("a.hidden"));
+    project.collect("--full");
+    assert!(project.selected().is_empty());
+
+    project.set("INPUT_NAME", Some("b.hidden"));
+    assert_eq!(project.differing(), ["build-env:INPUT_NAME"]);
+}
+
+/// Cargo itself says whether it sees another value: it then runs the script again.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_variable_counts_as_changed_whenever_cargo_runs_the_script_again() {
+    const NAMES: [&str; 11] = [
+        "KEY",
+        "PLAIN",
+        "FORCED",
+        "RELATIVE",
+        "FORCED_RELATIVE",
+        // Cargo keeps the spelling of these.
+        "lower",
+        "A-B",
+        "A.B",
+        // Cargo sets it for the script only.
+        "TARGET",
+        // Ripple changes these for its own build.
+        "LLVM_PROFILE_FILE",
+        "RUSTC_WRAPPER",
+    ];
+    let named = NAMES.map(|name| format!("println!(\"cargo::rerun-if-env-changed={name}\");\n"));
+    let script = format!("fn main() {{\n{}generate(\"1\");\n}}\n", named.concat());
+    let configuration = "[env]\n\
+                         PLAIN = \"1\"\n\
+                         FORCED = { value = \"1\", force = true }\n\
+                         RELATIVE = { value = \"a\", relative = true }\n\
+                         FORCED_RELATIVE = { value = \"a\", relative = true, force = true }\n\
+                         lower = { value = \"1\", force = true }\n\
+                         A-B = { value = \"1\", force = true }\n\
+                         \"A.B\" = { value = \"1\", force = true }\n";
+    let mut project = prepared(&script, "", &[(".cargo/config.toml", configuration)]);
+    project.commit();
+    let wrapper = project.base.join("wrapper");
+    fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    project.set("RUSTC_WRAPPER", Some(&wrapper));
+    for name in ["TARGET", "LLVM_PROFILE_FILE"] {
+        project.set(name, None::<&str>);
+    }
+    // These replace the entries and drop their `force`.
+    for name in ["lower", "A-B", "A.B"] {
+        project.set(&format!("CARGO_ENV_{name}"), Some("other"));
+    }
+    project.collect("--full");
+    assert!(project.differing().is_empty());
+
+    let build = |project: &Project| {
+        let mut command = Command::new("cargo");
+        command.args(["build", "-v", "-p", "app"]);
+        let command = command.current_dir(project.root()).env_clear();
+        let output = command.envs(&project.environment).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // The name has hyphens or underscores, depending on the version of Cargo.
+        let printed = String::from_utf8(output.stderr).unwrap().replace('-', "_");
+        printed.contains("/build_script_build`")
+    };
+    build(&project);
+    let below_root = project.root().join("a").into_os_string().into_string();
+    let below_root = below_root.unwrap();
+    let mut runs_again = Vec::new();
+    for (name, value) in [
+        ("KEY", "1"),
+        ("PLAIN", "1"),
+        ("PLAIN", "2"),
+        ("FORCED", "2"),
+        ("RELATIVE", &below_root),
+        // How Ripple writes the root elsewhere, but the script sees this text.
+        ("RELATIVE", "<root>/a"),
+        ("FORCED_RELATIVE", "<root>/a"),
+        ("TARGET", "other"),
+        ("lower", "2"),
+        ("A-B", "2"),
+        ("A.B", "2"),
+        ("CARGO_ENV_KEY", "b"),
+        ("CARGO_ENV_PLAIN", "b"),
+        ("CARGO_ENV_FORCED", "b"),
+        ("CARGO_ENV_lower", "b"),
+        ("CARGO_ENV_A-B", "b"),
+        ("CARGO_ENV_A.B", "b"),
+    ] {
+        let before = project.environment.get(OsStr::new(name)).cloned();
+        project.set(name, Some(value));
+        if build(&project) {
+            runs_again.push(format!("{name}={value}"));
+            assert!(!project.differing().is_empty(), "{name}={value}");
+        }
+        project.set(name, before);
+        build(&project);
+    }
+    assert_eq!(
+        runs_again,
+        [
+            "KEY=1",
+            "PLAIN=2",
+            "RELATIVE=<root>/a",
+            "TARGET=other",
+            "lower=2",
+            "A-B=2",
+            "A.B=2",
+            "CARGO_ENV_PLAIN=b",
+            "CARGO_ENV_FORCED=b",
+            "CARGO_ENV_lower=b",
+            "CARGO_ENV_A-B=b",
+            "CARGO_ENV_A.B=b",
+        ]
+    );
+}
+
+/// `<root>` stands for the reported root in a stored value, and a script tells the two apart.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_text_of_the_placeholder_differs_from_a_path_below_the_root() {
+    let entry = |value: &str| format!("[env]\nKEY = \"{value}\"\n");
+    let files = [(".cargo/config.toml", &*entry("<root>/a"))];
+    let mut project = prepared(FROM_KEY, "", &files);
+    project.commit();
+    project.collect("--full");
+    let below_root = project.root().join("a").into_os_string().into_string();
+    let below_root = below_root.unwrap();
+    project.write_input(".cargo/config.toml", &entry(&below_root));
+    assert!(!project.differing().is_empty());
+
+    project.write_input(".cargo/config.toml", &entry("<root>/a"));
+    for name in ["KEY", "CARGO_ENV_KEY"] {
+        project.set(name, Some("<root>/a"));
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.set(name, Some(&below_root));
+        assert!(!project.differing().is_empty(), "{name}");
+        project.set(name, None::<&str>);
+    }
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_relative_entry_that_a_script_names_agrees_in_two_checkouts() {
+    let configuration = "[env]\nKEY = { value = \"a\", relative = true }\n";
+    let mut project = prepared(FROM_KEY, "", &[(".cargo/config.toml", configuration)]);
+    project.commit();
+    let report = project.collect("--full");
+    let baseline = report["baseline"].as_str().unwrap();
+    let other = project.base.join("other");
+    git(
+        &project.base,
+        &["clone", "-q", "ws", other.to_str().unwrap()],
+    );
+    fs::copy(project.root().join("Cargo.lock"), other.join("Cargo.lock")).unwrap();
+    let state_in = |project: &Project, directory: &Path, baseline: &str| {
+        let mut command = Command::new(RIPPLE);
+        command.args(["ripple", "status", "--json", "--baseline", baseline]);
+        let command = command.current_dir(directory).env_clear();
+        let output = command.envs(&project.environment).output().unwrap();
+        let status: Json = serde_json::from_slice(&output.stdout).unwrap();
+        status["state"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(state_in(&project, &other, baseline), "usable");
+    // This path lies in the first checkout.
+    project.set("KEY", Some(project.root().join("a")));
+    assert_eq!(state_in(&project, &other, baseline), "incompatible");
+
+    // So does the value of the process agree, if it lies below the root of each checkout.
+    let report = project.collect("--full");
+    let baseline = report["baseline"].as_str().unwrap();
+    assert_eq!(state_in(&project, &project.root(), baseline), "usable");
+    project.set("KEY", Some(other.join("a")));
+    assert_eq!(state_in(&project, &other, baseline), "usable");
+}
+
+/// Cargo reads `CARGO_ENV_<name>` in place of an entry of the `[env]` table, without `force`.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_variable_in_place_of_an_entry_hides_no_change() {
+    for (name, entry, before, after) in [
+        ("KEY", "\"1\"", None, "1"),
+        ("KEY", "{ value = \"1\", force = true }", Some("a"), "b"),
+        // Cargo keeps the spelling of the key.
+        ("lower", "{ value = \"1\", force = true }", Some("a"), "b"),
+        ("A-B", "{ value = \"1\", force = true }", Some("a"), "b"),
+        ("A.B", "{ value = \"1\", force = true }", Some("a"), "b"),
+    ] {
+        let configuration = format!("[env]\n\"{name}\" = {entry}\n");
+        let script = FROM_KEY.replace("=KEY", &format!("={name}"));
+        let script = script.replace("\"KEY", &format!("\"{name}"));
+        let mut project = prepared(&script, "", &[(".cargo/config.toml", &configuration)]);
+        project.commit();
+        project.set(&format!("CARGO_ENV_{name}"), Some("other"));
+        project.set(name, before);
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.set(name, Some(after));
+        assert_eq!(project.differing(), [format!("build-env:{name}")]);
+
+        // Cargo takes this one for unset, so a refresh would keep the evidence.
+        project.set(name, Some(OsStr::from_bytes(b"\xff")));
+        let output = project.run(&["collect", "--diff", "--json"]);
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["cause"], "unknown-inputs", "{name}: {report}");
+    }
+}
+
+/// The text form of a value that is not UTF-8 is also the text of another value.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_replacement_that_is_not_utf8_differs_from_its_text_form() {
+    let files = [(".cargo/config.toml", "[env]\nKEY = \"1\"\n")];
+    let mut project = prepared(FROM_KEY, "", &files);
+    project.commit();
+    project.set("CARGO_ENV_KEY", Some(OsStr::from_bytes(b"\xff")));
+    project.collect("--full");
+    assert!(project.differing().is_empty());
+    project.set("CARGO_ENV_KEY", Some("\"\\xFF\""));
+    assert_eq!(project.differing(), ["cargo-configuration"]);
+}
+
+/// Cargo takes such a value for an unset variable, so it reuses what the script made without one,
+/// and the other way round.
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies REQ-PUBLISH-BASELINE
+#[test]
+fn no_evidence_is_collected_under_a_value_that_is_not_utf8() {
+    let app = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\
+               #[test] fn reads() {\n\
+                   std::fs::write(\"../target/ran\", \"\").unwrap();\n\
+                   assert_eq!(KEY, 1);\n\
+               }\n";
+    let mut project = prepared(FROM_KEY, "", &[("app/src/lib.rs", app)]);
+    project.commit();
+    let ran = project.root().join("target/ran");
+    let not_utf8 = OsStr::from_bytes(b"\xff");
+    // Returns the private build directory.
+    let refused = |project: &Project, mode: &str, previous: &str| {
+        let output = project.run(&["collect", mode, "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["cause"], "unknown-inputs", "{report}");
+        let failure = &report["failure"];
+        assert_eq!(failure["previous_baseline"], previous, "{report}");
+        assert!(failure["reason"].as_str().unwrap().contains("`KEY`"));
+        assert!(!ran.exists());
+        let [build] = &builds(project)[..] else {
+            panic!("more than one build directory");
+        };
+        let recovery = failure["recovery"].as_str().unwrap();
+        assert!(recovery.contains(build.to_str().unwrap()), "{recovery}");
+        build.clone()
+    };
+    project.set("KEY", Some(not_utf8));
+    let build = refused(&project, "--full", "absent");
+
+    // The script ran for the refused collection. Its code would fail the test here.
+    fs::remove_dir_all(build).unwrap();
+    project.set("KEY", None::<&str>);
+    let report = project.collect("--full");
+    let baseline = report["baseline"].as_str().unwrap();
+    let stored = fs::read(baseline).unwrap();
+    fs::remove_file(&ran).unwrap();
+
+    project.set("KEY", Some(not_utf8));
+    assert_eq!(project.differing(), [KEY_INPUT]);
+    let output = project.run(&["run", "--json"]);
+    let report: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["selection"], "full-suite", "{report}");
+    fs::remove_file(&ran).unwrap();
+    for mode in ["--diff", "--full"] {
+        refused(&project, mode, "intact");
+        assert!(fs::read(baseline).unwrap() == stored);
+    }
+    project.set("KEY", None::<&str>);
+    assert!(project.selected().is_empty());
+
+    // Ripple does not work out that the script sees the entry here.
+    let configuration = "[env]\nKEY = { value = \"\", force = true }\n";
+    project.write_input(".cargo/config.toml", configuration);
+    project.commit();
+    project.set("KEY", Some(not_utf8));
+    refused(&project, "--full", "intact");
+}
+
+/// The private directories that hold instrumented builds.
+fn builds(project: &Project) -> Vec<PathBuf> {
+    let entries = fs::read_dir(project.root().join("target/ripple")).unwrap();
+    let builds = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with("build-")
+    });
+    builds.collect()
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_variable_that_no_script_names_changes_nothing_if_it_is_not_utf8() {
+    let mut project = prepared(FROM_KEY, "", &[]);
+    project.commit();
+    project.collect("--full");
+    let before = builds(&project);
+    project.set("UNRELATED", Some(OsStr::from_bytes(b"\xff")));
+    assert!(project.differing().is_empty());
+    assert!(project.selected().is_empty());
+    project.collect("--full");
+    assert_eq!(builds(&project), before);
+    project.set("UNRELATED", None::<&str>);
+    assert!(project.differing().is_empty());
+}
+
+/// Cargo passes both to the scripts as they are, although the names end like those of programs.
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn a_name_that_ends_like_a_program_setting_holds_no_path() {
+    let mut unnoticed = Vec::new();
+    for (name, before) in [("APP_LINKER", "sub/tool"), ("APP_RUNNER", "sub/tool arg")] {
+        let script = FROM_KEY.replace("\"KEY", &format!("\"{name}"));
+        let script = script.replace("=KEY", &format!("={name}"));
+        let entry = format!("[env]\n{name} = \"original\"\n");
+        let mut project = prepared(&script, "", &[(".cargo/config.toml", &entry)]);
+        project.commit();
+        let after = format!("{}/{before}", project.root().display());
+        let replacement = format!("CARGO_ENV_{name}");
+        project.set(&replacement, Some(before));
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.set(&replacement, Some(&after));
+        if project.differing().is_empty() {
+            unnoticed.push(replacement.clone());
+        }
+        project.set(&replacement, None::<&str>);
+
+        // An entry for a `links` name passes its fields on to the dependents of that package.
+        let field = if name == "APP_LINKER" {
+            "linker"
+        } else {
+            "runner"
+        };
+        let table = |value: &str| format!("[target.any.native]\n{field} = \"{value}\"\n");
+        project.write_input(".cargo/config.toml", &table(before));
+        project.commit();
+        project.collect("--full");
+        assert!(project.differing().is_empty());
+        project.write_input(".cargo/config.toml", &table(&after));
+        if project.differing().is_empty() {
+            unnoticed.push(format!("target.any.native.{field}"));
+        }
+    }
+    assert!(unnoticed.is_empty(), "{unnoticed:?}");
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+// @mara verifies REQ-DIFF-COLLECTION
+#[test]
+fn a_refresh_records_the_variables_that_the_scripts_name_now() {
+    let mut project = prepared(FROM_KEY, "", &[]);
+    project.commit();
+    project.collect("--full");
+
+    // Cargo does not run the script again here.
+    project.write_input(
+        "one/src/lib.rs",
+        &ONE.replace("value() > 0", "value() > 0u8"),
+    );
+    project.commit();
+    project.collect("--diff");
+    project.set("KEY", Some("a"));
+    assert_eq!(project.differing(), [KEY_INPUT]);
+
+    let report = project.collect("--diff");
+    assert_eq!(report["reasons"][0]["input"], KEY_INPUT, "{report}");
+    assert!(project.differing().is_empty());
+
+    let script = format!("{FROM_KEY}{GENERATE}").replace("=KEY", "=OTHER");
+    project.write_input("app/build.rs", &script);
+    project.commit();
+    project.collect("--diff");
+    project.set("KEY", None::<&str>);
+    assert!(project.differing().is_empty());
+    project.set("OTHER", Some(""));
+    assert_eq!(project.differing(), ["build-env:OTHER"]);
+}
+
+// @mara verifies ADR-CONTEXT-INPUTS
+#[test]
+fn the_value_of_a_variable_that_a_script_names_stays_secret() {
+    const SECRETS: [&str; 2] = ["first-secret-4711", "second-secret-4711"];
+    let mut project = prepared(FROM_KEY, "", &[]);
+    project.commit();
+    let mut printed = Vec::new();
+    let mut run = |project: &Project, args: &[&str]| {
+        let output = project.run(args);
+        assert!(matches!(output.status.code(), Some(0 | 4)), "{output:?}");
+        printed.extend([output.stdout, output.stderr].concat());
+    };
+    project.set("KEY", Some(SECRETS[0]));
+    run(&project, &["collect", "--full"]);
+    project.set("KEY", Some(SECRETS[1]));
+    for command in ["status", "select"] {
+        run(&project, &[command]);
+        run(&project, &[command, "--json"]);
+    }
+    run(&project, &["collect", "--diff"]);
+    let baseline = project.report()["baseline"].as_str().unwrap().to_owned();
+    printed.extend(fs::read(baseline).unwrap());
+    let holds = |text: &str| {
+        let mut parts = printed.windows(text.len());
+        parts.any(|part| part == text.as_bytes())
+    };
+    assert!(holds(KEY_INPUT));
+    assert!(SECRETS.iter().all(|secret| !holds(secret)));
 }

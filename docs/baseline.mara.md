@@ -43,7 +43,7 @@ Resolve stored paths, path rules, and changed paths against the same reported ro
 | Status | Accepted |
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 
-Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
+Compare the collector build, instrumentation mode, toolchain, nextest version, and target. Check manifests, the lockfile, selected packages, enabled features, effective compiler flags, Cargo and nextest profiles, the variables that local build scripts name for Cargo, and declared environment and runtime inputs. Report which inputs differ. An incompatible context prevents both narrowing and incremental reuse.
 
 For example, Mara declares `TMPDIR` and the Soufflé executable as inputs. A change to the number of test threads or retries alone preserves compatibility unless the caller declares it as an input.
 
@@ -177,7 +177,7 @@ These cases stay unnoticed:
 
 - Someone disguises user code as the standard library on purpose, for example with a toolchain whose compiler is a script that renames paths.
 - A build script generates code from an input that a rule with the filterset `none()` silences, and `select` names it.
-- A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit. `rpl-1zfnmr` and `rpl-5pmrm6` track this for every test.
+- A build script generates code from an input that [ADR-CHANGE-EFFECTS](selection.mara.md#01MAPPBZ8F4CDDH67B12DZZ5MC) names as a limit, or from a variable that only the script of a registry or Git dependency names. `rpl-1zfnmr` and `rpl-cebm7m` track this for every test.
 - An edit changes a constant in an included file without the extension `rs`, or a symbolic link then leads to another such file. No test has hits under the changed path, and every path rule that matches it has the filterset `none()`. The rules then silence the path, and `select` names it.
 - A refresh runs a test again, and the test reuses what a program of another package left earlier. `rpl-0y4z4e` tracks this for every test.
 
@@ -224,17 +224,17 @@ A writer names the identity it started from, or states that there was no baselin
 | Contributes to | [GOAL-TRUST](product.mara.md#01MAN06650NNJJYQSNCCFY5PRB) |
 | Justifies | [REQ-CONTEXT](#01MAN0892BGT3V8GBS6Q82RV8S) |
 
-The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own. So does a file declared under `built`, with the text value `declared`, because Ripple does not compare the file itself.
+The context maps the name of an input to its value. Ripple defines the names for the collector build, instrumentation mode, toolchain, nextest version, target, manifests, lockfile, packages, features, compiler flags, Cargo profile, nextest profile, other options, and the rest of Cargo's configuration. A declared environment variable or runtime file adds a name of its own. So does a file declared under `built`, with the text value `declared`, because Ripple does not compare the file itself. A variable that a build script of a local package names with `rerun-if-env-changed` has the name `build-env:<name>`, apart from a declared `env:<name>`.
 
 Store a value as text only if Ripple knows the option or setting by name and knows that it holds no secret. These are the tool versions, host, target, packages, features, and the names of the Cargo and nextest profiles. So are the compiler, wrapper, and linker settings, which name one program each, and the known sources of compiler flags, which must hold no secret. Everything else is a digest:
 
-- The content of a file, and every declared environment value.
+- The content of a file, and the value of every variable that is declared or that a build script names.
 - The value of an option that Ripple does not know, with the word after it, and every `--config` argument.
 - The command of a runner, every setting of a Cargo profile, and every other Cargo setting or variable.
 
 The name of the option, setting, or variable stays readable, so a mismatch says what changed. Do not put a secret in a name. When `cargo metadata` or `cargo config get` fails for a request with `--config`, Cargo's message can repeat the argument. The error then holds the command and its exit status, and asks the user to run the command to see the message.
 
-Record what decides an input without resolving it. A value lists every option, variable, and setting that can influence the input, each as given. Any change to one of them is a mismatch, even if the setting has no effect. Cargo and nextest answer what they can, such as the merged configuration, the default members, and the path dependencies. The packages are an input because Cargo unifies the features of the packages it builds together. They include the directory of the current manifest, because resolver 1 also enables features through that package. The reported root appears as `<root>`, so equal checkouts in two places agree. A relative path of a program or an `[env]` entry follows the directory it starts from, and otherwise stays as given. Removing `..` could name another file, because the directory before it can be a symbolic link.
+Record what decides an input without resolving it. A value lists every option, variable, and setting that can influence the input, each as given. Any change to one of them is a mismatch, even if the setting has no effect. Cargo and nextest answer what they can, such as the merged configuration, the default members, and the path dependencies. The packages are an input because Cargo unifies the features of the packages it builds together. They include the directory of the current manifest, because resolver 1 also enables features through that package. The reported root appears as `<root>`, so equal checkouts in two places agree. A relative path of a program or an `[env]` entry follows the directory it starts from, and otherwise stays as given. Only a setting that Cargo reads as a path counts as one. The end of a name such as `CARGO_ENV_APP_LINKER` does not make it one. Removing `..` could name another file, because the directory before it can be a symbolic link.
 
 Include by default and exclude by name. An option of the request that Ripple does not know goes into `options`. So does every `--config` argument, with the content of the file it names and of the files that one includes. The merged configuration does not show whether `--config` or a file set a value, but a variable overrides only the file. A Cargo setting that no other input holds goes into `cargo-configuration`, whether a file, `--config`, or a `CARGO_*` variable sets it. An empty table is a setting too, since it can replace a build script. The code keeps one list of options and one of settings that change neither what a test compiles nor how it runs, such as retries, test filters, and colors. For profiles, overrides, and setup scripts, the code also lists the settings of nextest's JUnit report that nextest reads there and that change no result, such as the path. Any other JUnit setting counts, also in a tool configuration. One is `flaky-fail-status`, because it can make the report show a failed test as passed, and Ripple reads results from the report. The order in which a file defines its setup scripts counts, because nextest starts them in that order and a script can depend on an earlier one. This includes the old table name `[script.<name>]`, and tool configurations count in the order of their options. The order of the keys in any other table does not count, because nextest does not observe it. The address of a registry is on the list of settings, because the checksums in the lockfile fix the content of each registry crate. A replaced source counts, since it can hold another revision of a Git dependency, which has no checksum. A request for tests from an earlier build, such as `--archive-file`, is an error, because its options and files do not describe that build.
 
@@ -242,9 +242,24 @@ The context covers the build request, the tool versions, the configuration of Ca
 
 - For a wrapper, linker, or runner, record which program the setting names and the directory a relative path starts from, but not the content. A compiler wrapper at an absolute path outside the reported root counts by its file name alone. A compiler cache has another place on each machine, and its full path would keep a copied baseline from being reused. Two programs of one name outside the root therefore look equal. A path that reaches the root through a link is inside it. A wrapper that a `--config` argument sets counts as given, like every such argument. The same holds for a script of nextest. Inside the reported root, a change to the program is a change to the workspace, which [REQ-INPUT-RULES](selection.mara.md#01MAN06ZC0V1V70D1DP820SEM9) and [REQ-UNCERTAIN-CHANGES](selection.mara.md#01MAN06ZC8GHAHRNZH1DWM83SG) handle. Outside the root, the user declares the program under `runtime`.
 - The configuration of a nextest setup script is an input. A value that the script computes when it runs is not.
-- The user declares any other variable that a test or a build script reads under `environment`.
+- The user declares any other variable that a test or a build script reads under `environment`. This includes one that a build script reads without naming it, and one that only the script of a registry or Git dependency names.
 
 Only `cargo -Zunstable-options config get` shows the merged configuration, and Cargo can change that command. If it fails or its answer is not a table, the inputs are unknown. `status` then reports an `error`, never `usable`.
+
+Only a build shows which variables the build scripts name. A collection takes the names from the output that Cargo keeps of each script, also of one that did not run again. Every other command compares the variables that the baseline names. A changed value makes the baseline incompatible instead of selecting the package of the script. No path changed, and the script can then read a file that the baseline does not know.
+
+Every source that can decide what the script sees counts, whichever one Cargo picks:
+
+- `build-env:<name>` holds a digest of the variable of the process, or the text `unset`, so an unset variable differs from an empty one.
+- `cargo-configuration` and `options` hold every entry of Cargo's `[env]` table with its `force` and `relative`, and every `CARGO_ENV_*` variable. Ripple does not work out which of them belongs to which variable. Its rules for that, such as the exact spelling of a key, are easy to get wrong.
+- A change to one source makes the baseline incompatible, even if the script sees the same value. That only costs time. The variable of the process counts although a forced entry wins, and so does one such as `TARGET`, which Cargo sets for the script itself.
+- A path below the reported root appears as `<root>`, as in every input. A `<root` that the value itself holds is stored as `<root-text`, so the text `<root>/a` differs from the path. A `CARGO_ENV_*` value that is not UTF-8 is stored by its bytes, apart from every text.
+- Cargo and rustup set some variables for a subcommand, such as `CARGO` and `RUSTUP_TOOLCHAIN`. If a script names one, `cargo ripple` and a direct start of `cargo-ripple` can see two values. The baseline then does not fit, which only costs time.
+- Ripple sees the variables that it gets itself. If `CARGO` names a wrapper that sets or changes such a variable, Cargo sees another value, and a change to it goes unnoticed. Declare the variable that the wrapper takes the value from under `environment`, or set the value before Ripple starts.
+
+Cargo takes a value that is not UTF-8 for an unset variable, but the script sees it. Cargo can then reuse what the script made from another value. So no baseline describes a build whose scripts name such a variable, also if an entry wins over it. `status`, `select`, and `run` find the baseline incompatible, with the text value `not UTF-8`. A collection stops after the build and before any test, with the cause `unknown-inputs`, and keeps the stored baseline. Such a variable that no script names changes nothing.
+
+One limit remains. A collection under such a value leaves the output of the script in the private build directory, whether it is refused, interrupted, or fails to build. Once the variable is unset, Cargo reuses that output, as it does in its own target directory, and the next baseline can then describe the wrong code. Ripple deletes nothing by itself. The refusal names the directory and says to delete it before the next collection. After an interrupted or failed build, the user must know to do the same with the `build-*` directories in `target/ripple`.
 
 Two contexts are compatible when the maps are equal. The comparison returns each name whose value differs or exists on one side only. The database and the status report hold a list of names and values, so a new input changes neither format. A baseline collected before the input existed lacks the name and counts as incompatible. The thread count and retries have no name unless the caller declares one.
 
@@ -254,6 +269,8 @@ Digest each manifest after parsing it and removing its `metadata` tables. Cargo 
 - One digest of all inputs could not say which input differs.
 - Working out which setting wins would repeat the rules of Cargo and nextest. A wrong guess reports `usable` for a build that runs other code, and tests are lost without notice.
 - A list of the options and settings that count would ignore each one it lacks, with the same result.
+- Working out the value that a build script sees failed three times: on `relative`, on `CARGO_ENV_*`, and on the spelling of keys. Each time Ripple left out a failing test.
+- A private directory of its own for builds with a variable that is not UTF-8 must be emptied before each build. That deletes what a link or a baseline placed there leads to, and compiles everything again, for a rare environment.
 
 ---
 
