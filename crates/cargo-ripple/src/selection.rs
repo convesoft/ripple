@@ -82,8 +82,9 @@ pub struct PathEffect<'a> {
     pub covering: BTreeSet<&'a TestId>,
     /// Every program that those tests ran.
     pub programs: BTreeSet<&'a ArtifactId>,
-    /// Whether the change is uncertain only because build scripts read the path. The tests that ran
-    /// code in it then need no other reason than what they recorded.
+    /// Whether the change is uncertain only because build scripts read the path, or because the
+    /// compilation of other packages can call its code. The tests that ran code in it then need no
+    /// other reason than what they recorded.
     pub only_scripts: bool,
     /// Whether the path is a link that leads elsewhere now. Hits name only the file behind it.
     pub relinked: bool,
@@ -353,11 +354,16 @@ struct BuildEvidence<'a> {
     running: BTreeSet<&'a Path>,
     /// A build script of theirs reads the file.
     reading: BTreeSet<&'a Path>,
+    /// Their build script or procedural macro can call the file as part of a library.
+    calling: BTreeSet<&'a Path>,
 }
 
 impl BuildEvidence<'_> {
     fn is_empty(&self) -> bool {
-        self.compiled.is_empty() && self.running.is_empty() && self.reading.is_empty()
+        self.compiled.is_empty()
+            && self.running.is_empty()
+            && self.reading.is_empty()
+            && self.calling.is_empty()
     }
 }
 
@@ -445,6 +451,10 @@ impl<'a> Edit<'a> {
             compiled: compiled.map(PathBuf::as_path).collect(),
             running: running.into_iter().flatten().collect(),
             reading: self.readers(false),
+            calling: match self.code_differs() {
+                true => packages.calling(self.path),
+                false => BTreeSet::new(),
+            },
         }
     }
 
@@ -492,8 +502,10 @@ impl<'a> Edit<'a> {
         // Hits show that the file is code, and the build shows which packages compile it.
         let known =
             self.has_hits && is_compiled && causes == BTreeSet::from([Cause::OutsideFunctions]);
-        let readers = evidence.reading;
-        // Without another cause, the change reaches only the packages of these scripts.
+        let mut readers = evidence.reading;
+        readers.extend(evidence.calling);
+        // Without another cause, the change reaches only these packages. Any other package that
+        // depends on a library recorded its functions.
         let only_scripts = causes.is_empty() && !readers.is_empty();
         let is_bounded = only_scripts || known || directory.is_some();
         if !only_scripts {
