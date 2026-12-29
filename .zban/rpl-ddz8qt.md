@@ -10,7 +10,7 @@ A new worktree can copy the baseline and select from it at once. It cannot reuse
 
 `BuildConfig` in `crates/cargo-ripple/src/build/config.rs` names the build directory `target/ripple/build-<hash>`, where the hash covers the serialized `Plan`. The plan holds `workspace_root`, an absolute path. The same workspace at another path therefore gets another directory, and a copy under the old name is never used.
 
-Seen on 2026-12-29 with 243aa98 in Mara's replay playground (local branch `playground/ripple-replay`, step 42):
+Seen on 2026-12-29 with 243aa98 in Mara's replay playground (branch `playground/ripple-replay`, step 42):
 
 - After `collect --full`, `target/ripple` takes 3.9 GB. `baseline.sqlite` is 3.5 MB of it and works in another worktree.
 - With a copy of the ordinary `target/debug`, the first test build in a new worktree took 10 to 11 s and compiled 6 crates, against 49 to 51 s and 195 crates without it. The gain for the instrumented build was not measured.

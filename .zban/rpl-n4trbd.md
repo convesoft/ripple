@@ -25,10 +25,11 @@ Not in scope: predicting from past results which tests to skip. It conflicts wit
 
 ## The playground
 
-The branch `playground/ripple-replay` of Mara replays 428 commits, 100 of them numbered steps that change production code. It exists only in the maintainer's local clone `~/Work/github.com/convesoft/mara`, at 921c1f36. Its `playground/README.md` explains the commands. Do not build in that checkout. Add a worktree:
+The branch `playground/ripple-replay` of Mara replays 428 commits, 100 of them numbered steps that change production code. It is on GitHub, at 921c1f36. Never merge it. Its `playground/README.md` explains the commands. Do not build in the maintainer's checkout of Mara. Add a worktree, here from a clone at `MARA`:
 
 ```sh
-git -C ~/Work/github.com/convesoft/mara worktree add --detach DIR playground/ripple-replay
+git -C MARA fetch origin playground/ripple-replay:playground/ripple-replay
+git -C MARA worktree add --detach DIR playground/ripple-replay
 cd DIR
 dev step 90 before && dev baseline
 dev step 90 && dev select
