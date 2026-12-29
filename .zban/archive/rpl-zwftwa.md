@@ -18,7 +18,7 @@ See [ADR-ITEM-HASHES, REQ-UNCERTAIN-CHANGES](../docs/selection.mara.md).
 
 ## Summary of Changes
 
-Calls to a `#[track_caller]` function of the workspace count as observing a position. `src/items/names.rs` gathers the marked names, and the imports that rename them, from all Rust files before `WorkspaceSnapshot::capture` parses any file. `RustSource::parse_in` then gives code that uses such a name an explicit position over all of its tokens. The stored format is unchanged. A baseline from before this change holds no such position, so a file selects more tests at its first edit and never fewer.
+Calls to a `#[track_caller]` function of the workspace count as observing a position. `src/items/names.rs` gathers the marked names, and the imports that rename them, from all Rust files before `WorkspaceSnapshot::capture` parses any file. It reads declarations, receivers, imports, and uses from the syntax tree, and keeps track of the variables in scope. It scans tokens only in macros and in code that syn does not parse. `RustSource::parse_in` then gives code that uses such a name an explicit position over all of its tokens. The stored format is unchanged. A baseline from before this change holds no such position, so a file selects more tests at its first edit and never fewer.
 
 Items: ADR-ITEM-HASHES (extended), REQ-UNCERTAIN-CHANGES, ADR-CHANGE-EFFECTS.
 
@@ -30,10 +30,14 @@ Measured with Rust 1.100.0:
 - An inner attribute `#![track_caller]` works, and so does the attribute on only the trait's declaration or only an implementation.
 - `?`, `into()`, and operators report the caller through a marked method without naming it. This is `rpl-r45g29`.
 
-Cost in a copy of Mara at 1647e40a: 592 of 3,996 functions gain a position (491 in test files), and 1 file outside its functions. Reading the names took about 0.1 s for 294 files.
+Cost in a copy of Mara at 1647e40a: 583 of 3,996 functions gain a position (484 in test files), and 1 file outside its functions. Reading the names took about 0.22 s for 294 files in a release build, because files with the word `as` are parsed twice.
+
+The review of pull request 61 found five missed calls and one needless selection. All came from guessing the syntax from tokens: a later variable of the same name, `as/* comment */`, braces in the generics before `&self`, a return type `fn()` before `#![track_caller]`, two Unicode spellings of one name, and an unused import in a function. The same class also held a variable of another scope (`else`, another arm, a nested item, a block with its own import), a variable that `cfg` removes, and `#[cfg(here)]`. `item_changes` tests each, and the edit "line shift under #[track_caller] behind unusual syntax" compares the review's cases with a full run.
 
 Ruled out:
 
+- Reading declarations and variables from tokens. See the findings above.
+- Keeping the syntax trees of all files to parse each file once. It would save the second parse, but hold every tree in memory.
 - Counting the name wherever it stands. 1,117 functions and 14 files gained a position, mostly through variables, fields, and methods such as `str::replace`.
 - Hashing only the position of the name. It misses `let f = here;` with a call on a later line, and `<S as T>::here()` broken before the name.
 - Counting imports and declarations. Neither calls anything, and a shift would select the package.

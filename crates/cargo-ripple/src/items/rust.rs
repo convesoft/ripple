@@ -11,11 +11,11 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{
-    Attribute, Block, Expr, FnArg, ImplItem, Item, Meta, PatIdent, ReceiverKind, Signature, Token,
+    Attribute, Block, Expr, FnArg, ImplItem, Item, Macro, Meta, ReceiverKind, Signature, Token,
     TraitItem, Visibility,
 };
 
-use super::names::{WorkspaceNames, name};
+use super::names::WorkspaceNames;
 use super::{ItemHash, ItemId, SourceItem, SourcePath};
 
 /// One Rust file. A file that does not parse keeps its content digest, so an edit still shows.
@@ -150,51 +150,46 @@ struct OutsideCalls<'a> {
 }
 
 impl<'ast> Visit<'ast> for OutsideCalls<'_> {
+    /// Ripple treats an attribute that can run code apart.
+    fn visit_attribute(&mut self, _: &'ast Attribute) {}
+
+    /// Only an unknown macro stands here outside an expression. Its positions count already.
+    fn visit_macro(&mut self, _: &'ast Macro) {}
+
+    /// Code that the parser does not know.
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        if self
+            .names
+            .reports_caller(|uses| uses.visit_token_stream(tokens))
+        {
+            self.positions.observe_all(tokens);
+        }
+    }
+
     fn visit_expr(&mut self, expression: &'ast Expr) {
-        self.positions
-            .observe_calls(self.names, expression, |variables| {
-                variables.visit_expr(expression);
-            });
+        if self
+            .names
+            .reports_caller(|uses| uses.visit_expr(expression))
+        {
+            self.positions.observe_all(expression);
+        }
     }
 }
 
 impl Positions {
-    /// Count where every token of this code is if it uses a function that reports its caller.
-    /// `visit` must show the same code to the visitor.
+    /// Count where every token of code is that uses a function that reports its caller.
     ///
     /// The name alone does not tell what the function reports. A path can begin on an earlier
     /// line, and `let f = here;` leaves the call to a later one. A function pointer reports the
     /// definition, which names the function too.
     // @mara implements REQ-UNCERTAIN-CHANGES
-    fn observe_calls(
-        &mut self,
-        names: &WorkspaceNames,
-        code: &impl ToTokens,
-        visit: impl FnOnce(&mut Variables),
-    ) {
-        if names.is_empty() {
-            return;
-        }
-        let mut variables = Variables::default();
-        visit(&mut variables);
-        let code = code.to_token_stream();
-        if names.reports_caller(code.clone(), &variables.0) {
-            let everywhere = Fingerprint::of(code, true).positions.opaque;
-            let hash = Sha256::new_with_prefix(self.explicit.take().unwrap_or_default())
-                .chain_update(everywhere.unwrap_or_default());
-            self.explicit = Some(hash.finalize().to_vec());
-        }
-    }
-}
-
-/// The names of the parameters and local variables in some code.
-#[derive(Default)]
-struct Variables(BTreeSet<String>);
-
-impl<'ast> Visit<'ast> for Variables {
-    fn visit_pat_ident(&mut self, variable: &'ast PatIdent) {
-        self.0.insert(name(&variable.ident));
-        visit::visit_pat_ident(self, variable);
+    fn observe_all(&mut self, code: &impl ToTokens) {
+        let everywhere = Fingerprint::of(code.to_token_stream(), true)
+            .positions
+            .opaque;
+        let hash = Sha256::new_with_prefix(self.explicit.take().unwrap_or_default())
+            .chain_update(everywhere.unwrap_or_default());
+        self.explicit = Some(hash.finalize().to_vec());
     }
 }
 
@@ -352,11 +347,12 @@ impl Extract<'_> {
 
         let span = byte_span(&tokens, self.offset);
         let mut fingerprint = Fingerprint::of(tokens.clone(), in_macro);
-        let positions = &mut fingerprint.positions;
-        positions.observe_calls(self.names, &tokens, |variables| {
-            variables.visit_signature(signature);
-            variables.visit_block(block);
-        });
+        if self.names.reports_caller(|uses| {
+            uses.visit_signature(signature);
+            uses.visit_block(block);
+        }) {
+            fingerprint.positions.observe_all(&tokens);
+        }
         let id = ItemId {
             source: self.path.clone(),
             qualified_name: format!("{}{}", scope.name, signature.ident),

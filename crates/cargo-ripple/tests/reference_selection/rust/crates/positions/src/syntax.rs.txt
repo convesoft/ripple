@@ -1,0 +1,47 @@
+use tracked::syntax;
+
+#[test]
+fn variable_of_the_same_name() {
+    let f = tracked::here;
+    let here = f();
+    assert_eq!(here, 6);
+}
+
+#[test]
+fn import_in_a_block() {
+    let here = 15;
+    let line = {
+        use tracked::here;
+        let f = here; f()
+    };
+    assert_eq!(line, here);
+}
+
+#[test]
+fn comment_in_a_rename() {
+    assert_eq!(syntax::exposed(), 22);
+}
+
+#[test]
+fn braces_in_generics() {
+    assert_eq!(syntax::X.tricky(0u32), 27);
+}
+
+#[test]
+fn function_type_as_return_type() {
+    // The function compares this line.
+    let f = syntax::make();
+    assert!(f());
+}
+
+#[test]
+fn normalized_name() {
+    assert_eq!(syntax::café(), 39);
+}
+
+#[test]
+fn import_without_use() {
+    #[allow(unused_imports)]
+    use tracked::here;
+    assert_eq!(1 + 1, 2);
+}

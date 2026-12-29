@@ -99,6 +99,13 @@ replace = "use tracked::constant"
 with = "\nuse tracked::constant"
 
 [[edit]]
+name = "line shift under #[track_caller] behind unusual syntax"
+workspace = "rust"
+file = "crates/positions/src/syntax.rs"
+replace = "use tracked::syntax"
+with = "\nuse tracked::syntax"
+
+[[edit]]
 name = "line shift under ? that calls #[track_caller]"
 workspace = "rust"
 file = "crates/converted/src/lib.rs"

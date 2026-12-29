@@ -1,0 +1,30 @@
+use std::panic::Location;
+
+pub use crate::here as/* public name */ exposed;
+
+pub trait Bound<const N: usize> {}
+
+impl Bound<2> for u32 {}
+
+pub struct X;
+
+impl X {
+    #[track_caller]
+    pub fn tricky<T: Bound<{ 1 + 1 }>>(&self, _: T) -> u32 {
+        Location::caller().line()
+    }
+}
+
+pub fn make() -> fn() -> bool {
+    #![track_caller]
+    if Location::caller().line() == 33 {
+        || true
+    } else {
+        || false
+    }
+}
+
+#[track_caller]
+pub fn café() -> u32 {
+    Location::caller().line()
+}

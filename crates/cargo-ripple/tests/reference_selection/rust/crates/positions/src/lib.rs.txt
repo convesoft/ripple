@@ -1,7 +1,9 @@
-//! Calls the `#[track_caller]` function of `tracked`. The two files keep the constants apart, since
+//! Calls the `#[track_caller]` function of `tracked`. The files keep the constants apart, since
 //! an edit that moves one of them selects the whole package.
 
 #[cfg(test)]
 mod calls;
 #[cfg(test)]
 mod constants;
+#[cfg(test)]
+mod syntax;
