@@ -29,7 +29,7 @@ use crate::nextest::TestId;
 use crate::report::listed;
 
 /// The version of the database format. It covers this model and how the identity is computed.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 // @mara implements ADR-BASELINE-VALUE
 #[derive(Clone, Debug)]
@@ -43,9 +43,10 @@ pub struct Baseline {
     pub inputs: BTreeMap<SourcePath, Input>,
     /// What the build scripts read at the last successful refresh.
     pub scripts: BuildScripts,
-    /// Every input that the last refresh compiled and that Ripple does not parse as Rust, with the
-    /// directories of the packages that compile it, as in [`LocalPackages`]. A symbolic link on the
-    /// way to a compiled file counts as one.
+    /// Inputs that the last refresh compiled, with the directories of the packages that compile
+    /// them, as in [`LocalPackages`]. It holds every input that is no Rust file, every symbolic link
+    /// on the way to a compiled file, and each Rust file that another package than the nearest one
+    /// compiles. The compiler does not tell source from the text of `include_str!`.
     ///
     /// [`LocalPackages`]: crate::config::LocalPackages
     pub compiled: BTreeMap<SourcePath, BTreeSet<PathBuf>>,
