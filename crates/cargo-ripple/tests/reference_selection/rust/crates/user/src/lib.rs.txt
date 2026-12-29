@@ -19,3 +19,12 @@ fn step() {
 fn increments() {
     assert_eq!(base::arithmetic::increment(2), 3);
 }
+
+/// Never calls `hidden`, but sees the type that its body chooses.
+#[test]
+fn hidden_type() {
+    fn size<T>(_: fn() -> T) -> usize {
+        size_of::<T>()
+    }
+    assert_eq!(size(base::shapes::hidden), 1);
+}

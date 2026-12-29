@@ -493,10 +493,12 @@ fn replace(
     let relinked = relinked.filter_map(|package| base.root.join(package).canonicalize().ok());
     let relinked = relinked.collect();
     let mut built = None;
-    let mut list = || {
+    let mut list = |snapshot: &WorkspaceSnapshot| {
+        let is_input = |path: &Path| snapshot.holds(path);
         let reserved = config.reserve().map_err(Stop::Setup)?;
         config.discard_relinked(&relinked).map_err(Stop::Setup)?;
-        let output = config.build(&parts.build).map_err(Stop::Build)?;
+        let output = config.build_with(&parts.build, &is_input);
+        let output = output.map_err(Stop::Build)?;
         // Cargo does not notice when such a value changes, so a baseline could not describe it.
         // @mara implements ADR-CONTEXT-INPUTS
         let mut unclear = output.script_variables.clone();
@@ -535,8 +537,8 @@ fn replace(
             Ok(compared) => {
                 same_build = true;
                 require_unmoved()?;
-                let (changes, answer) =
-                    compared.select(basis, Judged::Stored, &mut suite, &mut list);
+                let list = || list(compared.current());
+                let (changes, answer) = compared.select(basis, Judged::Stored, &mut suite, list);
                 let effects = changes.iter().map(|(path, effect)| (*path, effect));
                 findings.silenced = Silenced::among(effects);
                 // A failure can still follow, and its report names these paths too.
@@ -562,7 +564,7 @@ fn replace(
     };
     let suite = match suite {
         Some(suite) => suite,
-        None => list()?,
+        None => list(&snapshot)?,
     };
     // Another collection can change the build directory once `_reserved` goes out of scope.
     let (mut output, _reserved) = built.expect("a listing builds the suite first");
@@ -572,14 +574,11 @@ fn replace(
     // An edit to a source that Git ignores goes unnoticed, as does one to a link that leads there.
     // @mara implements ADR-BASELINE-VALUE
     let below = |path: &Path| SourcePath::new(path.strip_prefix(&snapshot.root).ok()?);
-    let is_input = |path: SourcePath| snapshot.inputs.contains_key(&path);
-    output.traceable &= output
-        .sources
-        .iter()
-        .all(|source| below(source).is_some_and(is_input));
+    let mut sources = output.sources.iter();
+    output.traceable &= sources.all(|source| snapshot.holds(source));
     // A link above the root leads to the whole checkout.
     let mut links = output.compiled_by.keys().filter_map(|path| below(path));
-    output.traceable &= links.all(is_input);
+    output.traceable &= links.all(|path| snapshot.inputs.contains_key(&path));
     // @mara implements ADR-CHANGE-EFFECTS
     let compiled = output.compiled_by.iter().filter_map(|(source, packages)| {
         let path = below(source)?;

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cargo_ripple::PackageName;
 use cargo_ripple::baseline::{
@@ -1115,7 +1115,10 @@ fn a_package_that_replaces_another_reaches_every_local_package() {
 /// The packages whose compilation can call `<library>/src/lib.rs`.
 fn callers(current: &CurrentInputs, library: &str) -> String {
     let file = path(&format!("{library}/src/lib.rs"));
-    let found = current.packages.calling(&file).into_iter();
+    let found = current
+        .packages
+        .calling(&file, &BTreeSet::new())
+        .into_iter();
     let names: Vec<_> = found.map(|path| path.to_str().unwrap()).collect();
     names.join(" ")
 }
@@ -1179,7 +1182,17 @@ fn cargo_names_the_libraries_that_run_at_compile_time() {
     ] {
         assert_eq!(callers(&current, library), expected, "{library}");
     }
-    assert!(current.packages.calling(&path("lib/notes.txt")).is_empty());
+    // Any package that compiles the file can hold it as part of its library.
+    let calling = |file: &str, compiled: &str| {
+        let compiled = [Path::new(compiled)].into();
+        let found = current.packages.calling(&path(file), &compiled).into_iter();
+        found.map(Path::to_owned).collect::<Vec<_>>()
+    };
+    let [a, macros] = ["a", "macros"].map(PathBuf::from);
+    assert_eq!(calling("user/src/lib.rs", "deep"), [a.clone()]);
+    assert_eq!(calling("lib/src/lib.rs", "macros"), [a, macros.clone()]);
+    assert_eq!(calling("loose.rs", "parse"), [macros]);
+    assert!(calling("lib/notes.txt", "deep").is_empty());
 }
 
 // @mara verifies ADR-CHANGE-EFFECTS

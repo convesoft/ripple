@@ -1,0 +1,9 @@
+mod step;
+
+#[test]
+fn is_zero() {
+    assert_eq!(step::step() / 2, 0);
+}
+
+#[test]
+fn idles() {}
