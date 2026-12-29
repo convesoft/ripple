@@ -2,9 +2,16 @@
 title: Leave out tests whose closure in a constant did not change
 status: todo
 type: bug
-parent: rpl-9ybw0t
+parent: rpl-n4trbd
+blocked_by:
+  - rpl-f17z88
+  - rpl-f2xs4w
+  - rpl-d90dkr
+  - rpl-1b88wc
+  - rpl-zwftwa
+  - rpl-5pmrm6
 related:
-  - rpl-n4trbd
+  - rpl-699fr0
 discovered_from: rpl-4j4zz0
 created_at: 2026-12-25T17:36:46Z
 ---
@@ -26,3 +33,5 @@ After a collection, an edit to the body of `unrelated` selects both tests.
 
 - [ ] Decide whether hits outside every function should count only if something outside the functions differs.
 - [ ] If so, keep the tests of a closure in a constant selected when the constant changes or when a line shift can alter it.
+
+The maintainer put this into the epic rpl-n4trbd on 2026-12-29. It changes how selection works, so do it after the pull requests 58 to 62 have landed. If the prototype rpl-f17z88 shows that comparing compiled code would solve it too, fold it into rpl-699fr0 instead: move the example and the tasks there and cancel this. If the maintainer then does not approve rpl-699fr0, do it here.
