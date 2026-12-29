@@ -15,7 +15,16 @@ A baseline records which Rust items each test exercised, their hashes, and the b
 
 For example, start with `cargo ripple collect --full` and edit `search`. If you use `cargo ripple run` twice, both runs select the tests for that edit. Neither run records new coverage. After you commit the change, use `cargo ripple collect --diff` to refresh the affected tests.
 
-Mara can collect in its main checkout and copy the baseline to worktrees. CI can collect nightly for each architecture and let pull requests reuse that work. Automatic collection would add instrumentation and writes to the edit cycle. Revisit an opt-in mode after measuring its cost for standalone users.
+Mara can collect in its main checkout and copy the baseline to worktrees. CI can collect nightly for each architecture and let pull requests reuse that work. A copied baseline works in the worktree at once. The first collection there still builds every dependency again, in the build directory that Ripple keeps for coverage.
+
+Use `collect --diff` in place of `run` on a committed edit, and not as an extra step after it. It needs a checkout without uncommitted changes. When it accepts the update, it runs the tests that `run` would select, and the next selection starts from this commit. Choose it in these cases:
+
+- `status` or `select` reports the baseline as incompatible, for example after a change to `Cargo.lock`. Each `run` then takes the full suite until you collect again. `collect --diff` takes it once. If the change also deleted a test that the baseline holds, `collect --diff` refuses before it runs anything, and you need `collect --full`.
+- Several small edits follow on one branch, and the tests that each `run` repeats take longer than reading their coverage.
+
+For an ordinary commit, `run` is faster. A refresh reads the coverage of each test that ran, and it stores nothing if a test fails.
+
+`run` does not refresh the baseline, not even as an option. An ordinary run records no coverage, so its tests would have to run again to count. In Mara on 2026-12-29, `run` and then `collect --diff` for five small edits took 249 s, `collect --diff` alone 157 s, and `run` alone 117 s.
 
 ---
 

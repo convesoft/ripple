@@ -191,6 +191,11 @@ impl BuildConfig {
         }
     }
 
+    /// The private directory that holds this build.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn workspace_root(&self) -> &Path {
         &self.plan.workspace_root
     }

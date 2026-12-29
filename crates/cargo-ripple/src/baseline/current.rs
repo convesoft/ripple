@@ -64,8 +64,10 @@ impl Context {
         nextest: &Nextest,
         workspace: &Workspace,
         root: &Path,
+        script_variables: &BTreeSet<String>,
     ) -> Result<Self, ContextError> {
-        CurrentInputs::read(nextest, workspace, root).map(|current| current.context)
+        CurrentInputs::read(nextest, workspace, root, script_variables)
+            .map(|current| current.context)
     }
 }
 
@@ -74,6 +76,9 @@ impl CurrentInputs {
     ///
     /// Pass the user's own request, since an instrumented build adds options of its own. `root` is
     /// the reported root. A missing lockfile is an input too, and a build creates it.
+    ///
+    /// Nothing here builds, so `script_variables` holds the names that the build scripts gave in the
+    /// build to compare with.
     // @mara implements REQ-CONTEXT
     // @mara implements ADR-CONTEXT-INPUTS
     // @mara implements ADR-CHANGE-EFFECTS
@@ -81,6 +86,7 @@ impl CurrentInputs {
         nextest: &Nextest,
         workspace: &Workspace,
         root: &Path,
+        script_variables: &BTreeSet<String>,
     ) -> Result<Self, ContextError> {
         nextest.require_own_build()?;
         let mut request = Request {
@@ -121,6 +127,10 @@ impl CurrentInputs {
         for name in &workspace.configuration.environment {
             let value = request.environment(name);
             inputs.insert(InputName::Environment(name.clone()), value);
+        }
+        for name in script_variables {
+            let value = request.script_environment(name);
+            inputs.insert(InputName::ScriptEnvironment(name.clone()), value);
         }
         for name in &workspace.configuration.runtime {
             let value = request.runtime(name)?;
@@ -540,10 +550,23 @@ impl Request<'_> {
         let given = self.nextest.variable(name);
         let given = given.map(|value| Value::digest_of(value.as_encoded_bytes()));
         let Some((_, entry)) = self.settings.variable(name) else {
-            return given.unwrap_or_else(|| Value::Text("unset".into()));
+            return given.unwrap_or_else(unset);
         };
         let given = given.map(|digest| digest.to_string());
         digest_of(self.portable(json!([given, entry])))
+    }
+
+    /// The variable of the process. An entry of the `[env]` table or a `CARGO_ENV_*` variable can
+    /// win over it, but [`InputName::CargoConfiguration`] and [`InputName::Options`] hold every one
+    /// of them. A change to any source therefore counts, whichever one Cargo picks.
+    // @mara implements ADR-CONTEXT-INPUTS
+    fn script_environment(&self, name: &str) -> Value {
+        match self.nextest.variable(name) {
+            None => unset(),
+            // Cargo cannot compare it. No baseline holds this text.
+            Some(value) if value.to_str().is_none() => Value::Text("not UTF-8".into()),
+            Some(value) => self.digest(text_of(&value).into()),
+        }
     }
 
     /// The content of a declared program or file. This does not note the file, since a change of
@@ -621,10 +644,11 @@ impl Request<'_> {
     }
 
     /// Replace the reported root in every string, so equal checkouts in two places agree.
+    /// A `<root` that the text itself holds gets another form, so no two values look equal.
     fn portable(&self, value: Json) -> Json {
         match value {
             Json::String(text) => match self.root.to_str() {
-                Some(root) => replace_root(&text, root).into(),
+                Some(root) => replace_root(&text.replace("<root", "<root-text"), root).into(),
                 None => text.into(),
             },
             Json::Array(values) => values
@@ -809,6 +833,10 @@ fn packages_below(mut pending: Vec<PathBuf>) -> Vec<PathBuf> {
 fn is_program(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
         && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+}
+
+fn unset() -> Value {
+    Value::Text("unset".into())
 }
 
 fn missing() -> Value {

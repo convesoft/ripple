@@ -78,8 +78,9 @@ impl Place {
             None => Workspace::read(nextest).map_err(FitError::Workspace)?,
         };
         let base = PathBase::of(&workspace.root).map_err(FitError::Checkout)?;
-        let inputs =
-            CurrentInputs::read(nextest, &workspace, &base.root).map_err(FitError::Context)?;
+        let variables = context.script_variables();
+        let inputs = CurrentInputs::read(nextest, &workspace, &base.root, &variables);
+        let inputs = inputs.map_err(FitError::Context)?;
         let differences = Differences {
             path_base: (path_base != base.workspace).then(|| PathBaseMismatch {
                 before: path_base.into(),
