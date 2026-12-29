@@ -5,7 +5,8 @@
 # fails: Cargo then builds everything here. The file system shares the disk blocks where it can.
 set -euo pipefail
 
-here=$(git rev-parse --show-toplevel)
+# Without Git, as in an extracted archive, there is no main checkout.
+here=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 main=${DEV_MAIN_CHECKOUT:-}
 from=$main/target/debug
 note() { echo "copy-builds: $*" >&2; }
@@ -15,6 +16,11 @@ if [[ ! -e $from/.cargo-build-lock ]]; then
     note "$main has no debug build to copy"
     exit 0
 fi
+# A copied link would let builds here write into the build of the main checkout.
+if [[ -L $from ]]; then
+    note "$from is a symbolic link, so nothing was copied"
+    exit 0
+fi
 # Cargo's own lock, held until the script ends: a build in progress has half-written files.
 if ! exec {lock}<"$from/.cargo-build-lock" || ! flock --shared --nonblock "$lock"; then
     note "Cargo builds in $main, so nothing was copied"
@@ -22,7 +28,8 @@ if ! exec {lock}<"$from/.cargo-build-lock" || ! flock --shared --nonblock "$lock
 fi
 
 new=''
-trap '[[ -z $new ]] || rm -rf "$new" || true' EXIT
+# A copied folder can be read-only, which would stop `rm`.
+trap '[[ -z $new ]] || { chmod -R u+rwX "$new"; rm -rf "$new"; } || true' EXIT
 copy() {
     mkdir -p "$here/target" && new=$(mktemp -d "$here/target/copy.XXXXXX") || return 1
     cp -a --reflink=auto "$from" "$new/debug" || return 1

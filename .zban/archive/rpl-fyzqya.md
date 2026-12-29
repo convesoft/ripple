@@ -27,7 +27,7 @@ A new worktree took 12.6 s for its first test build, and 7.3 to 7.7 s with a cop
 
 - `.cargo/config.toml` limits LLD to 4 threads on Linux, and `Cargo.toml` keeps only line tables in debug builds.
 - `dev setup` runs `scripts/copy-builds.sh`, which copies `target/debug` of the main checkout under the lock of Cargo and then renews the times of the sources. Without that, a build of other code in the main checkout counted as current in the worktree: a marker compiled only in the main checkout was in the program of the worktree. With it, the marker was gone after the next build.
-- It copies nothing without a debug build in the main checkout, while Cargo builds there, in the main checkout itself, or if the worktree already has a build. Each case was run by hand in disposable clones. No automated test covers the script.
+- It copies nothing without a debug build in the main checkout, while Cargo builds there, in the main checkout itself, if the worktree already has a build, if `target/debug` of the main checkout is a symbolic link (builds in the worktree would write through it), or without Git. A failed copy leaves nothing behind, also after a read-only folder. Each case was run by hand in disposable clones. No automated test covers the script.
 - Not copied: the instrumented build of the coverage baseline, whose folder name depends on the path of the workspace.
 
 `dev checks` passed on this change: 378 Rust tests and 29 Node tests.
