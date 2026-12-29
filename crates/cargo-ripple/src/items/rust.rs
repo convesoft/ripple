@@ -357,7 +357,7 @@ impl Extract<'_> {
             fingerprint.positions.observe_all(&tokens);
         }
         // Without a run of the function, other code can observe a length in the types of the
-        // signature, or a constant of a local `impl`. The name of the function is no such call.
+        // signature, or a local declaration. The name of the function is no such call.
         let in_types = |uses: &mut Uses| visit::visit_signature(uses, signature);
         if (reports_caller && local.0) || self.names.reports_caller(in_types) {
             reach.insert(Reach::CompileTime);
@@ -427,12 +427,37 @@ fn byte_span(tokens: &TokenStream, offset: usize) -> Range<usize> {
     start + offset..end + offset
 }
 
+/// Finds what a function body declares that other code can use without running the function.
 struct LocalDeclarations(bool);
 
 impl<'ast> Visit<'ast> for LocalDeclarations {
     fn visit_item(&mut self, item: &'ast Item) {
         self.0 |= matches!(item, Item::Impl(_) | Item::Macro(_) | Item::ForeignMod(_));
         visit::visit_item(self, item);
+    }
+
+    /// Other code can read a static by its symbol.
+    fn visit_attribute(&mut self, attribute: &'ast Attribute) {
+        self.visit_token_stream(&attribute.to_token_stream());
+    }
+
+    /// A macro can pass a declaration in its arguments on unchanged.
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        const WORDS: [&str; 6] = [
+            "impl",
+            "extern",
+            "macro_rules",
+            "no_mangle",
+            "export_name",
+            "link_section",
+        ];
+        for token in tokens.clone() {
+            match token {
+                TokenTree::Ident(word) => self.0 |= WORDS.iter().any(|known| word == known),
+                TokenTree::Group(group) => self.visit_token_stream(&group.stream()),
+                _ => {}
+            }
+        }
     }
 }
 

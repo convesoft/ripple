@@ -128,6 +128,13 @@ replace = "use tracked::constant"
 with = "\nuse tracked::constant"
 
 [[edit]]
+name = "line shift under #[track_caller] in an impl that a macro passes on"
+workspace = "rust"
+file = "crates/positions/src/passed_on.rs"
+replace = "use tracked::constant"
+with = "\nuse tracked::constant"
+
+[[edit]]
 name = "line shift under ? that calls #[track_caller]"
 workspace = "rust"
 file = "crates/converted/src/lib.rs"

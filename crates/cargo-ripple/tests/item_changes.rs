@@ -479,6 +479,7 @@ fn every_way_to_mark_a_function_that_reports_its_caller_counts() {
         "impl T for S { #[track_caller] fn here(&self) {} }",
         "macro_rules! define { () => { #[track_caller] fn here() {} } }",
         "#!/usr/bin/env don't\n#[track_caller] fn here() {}",
+        "#!/usr/bin/env run /*\n#[track_caller] fn there() {} use there as here; // */",
         "\u{feff}#![allow(unused)] #[track_caller] fn r#here() {}",
         "#[track_caller] fn there() {} pub use there as here;",
         // The second import uses the name from the first.
@@ -565,6 +566,8 @@ fn a_call_that_code_can_observe_without_running_the_function_reaches_the_package
         "fn f(_: [u8; here() as usize]) {}",
         "fn f<T>() where T: Bound<{ here() as usize }> {}",
         "fn f() { impl S { const LINE: u32 = here(); } }",
+        "fn f() { same! { impl S { const LINE: u32 = here(); } } }",
+        "fn f() { #[unsafe(no_mangle)] static LINE: u32 = here(); }",
     ] {
         if diff_beside(here, code, &format!("\n{code}")) != expected {
             missed.push(code);
@@ -667,6 +670,20 @@ fn edits_that_reach_past_runtime_coverage_say_why() {
         ("#[custom] fn f() -> u8 { 1 }", Reach::AttributeMacro),
         (
             "fn f() { impl T for u8 { const N: u8 = 1; } }",
+            Reach::LocalDeclaration,
+        ),
+        // The macro can pass its arguments on unchanged.
+        (
+            "fn f() { same! { impl T for u8 { const N: u8 = 1; } } }",
+            Reach::LocalDeclaration,
+        ),
+        (
+            "fn f() { let x = g(same! { { extern \"C\" { fn h(_: [u8; 1]); } } }); }",
+            Reach::LocalDeclaration,
+        ),
+        // Other code can read the static by its symbol.
+        (
+            "fn f() { #[unsafe(no_mangle)] static N: u8 = 1; }",
             Reach::LocalDeclaration,
         ),
     ] {

@@ -222,10 +222,18 @@ fn has_word(text: &str, word: &str) -> bool {
 }
 
 fn tokens(text: &str) -> TokenStream {
-    // The first line of a script can be no Rust.
-    let rest = || text.split_once('\n').map_or("", |(_, rest)| rest);
-    let tokens = text.parse().or_else(|_| rest().parse());
-    tokens.unwrap_or_default()
+    // The first line of a script is no Rust, and can start a comment or a string. An inner
+    // attribute starts with the same characters.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let script = text
+        .strip_prefix("#!")
+        .is_some_and(|rest| !rest.trim_start().starts_with('['));
+    let rust = if script {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text
+    };
+    rust.parse().unwrap_or_default()
 }
 
 /// The name without the prefix of a raw identifier. The compiler normalizes other letters than

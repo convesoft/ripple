@@ -6,6 +6,8 @@ mod calls;
 #[cfg(test)]
 mod constants;
 #[cfg(test)]
+mod passed_on;
+#[cfg(test)]
 mod patterns;
 #[cfg(test)]
 mod signature;
