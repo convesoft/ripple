@@ -1,0 +1,3 @@
+# By default, LLD starts a thread per core for each test program, and Cargo links many side by side.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Clink-arg=-Wl,--threads=4"]
