@@ -97,17 +97,7 @@ For approved work, you may push the issue branch, open a PR, and enable auto-mer
 
 ## Delegation
 
-Use these defaults unless the user specifies a model or reasoning level. Check the names and levels against `orchestrator_capabilities`.
-
-| Child | Provider and model | Reasoning level |
-| --- | --- | --- |
-| Worker | Claude `claude-opus-5-6` | `medium` |
-| Reviewer | Codex `gpt-6.3-astra` | `high` |
-| Explorer (read-only) | Claude `claude-sonnet-5-6` | `low` |
-| Second opinion or judge | Antigravity `gemini-4-neon` | `high` |
-| Fallback | Claude `claude-fable-5-2` | `medium` |
-
-For second opinions and judges, try the second opinion row, then the reviewer, then the fallback. Follow `$increment` for eligibility. Keep those three models distinct and use different vendors for the second opinion and reviewer.
+Delegation inherits global `AGENTS.md`.
 
 Worktree delegates start at the parent's committed `HEAD`. Merge shared prerequisites and fast-forward the parent to `origin/main` before dispatch.
 
